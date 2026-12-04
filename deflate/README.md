@@ -15,6 +15,10 @@ let compressed = encoder.finish()?;
 
 For a single slice, use `compress(input, level, options)`.
 
+Pass up to four backward byte offsets in `Options::extra_distances`.
+All levels except Ultrafast consider the supplied hints. Zeros, duplicates
+and offsets beyond the 32 KiB window are ignored.
+
 ## Internal API
 
 The optional `internals` feature exposes `internals::ScanlineOptions` and

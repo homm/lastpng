@@ -98,12 +98,18 @@ fn main() -> Result<(), Box<dyn Error>> {
         None
     };
     let mut png = Vec::new();
+    // The teacher saw bilevel Gray8 pages as packed grayscale. Preserve
+    // that representation for replay, while validating the production path.
+    let preserve_color_space = collecting
+        && format.color == ColorType::Grayscale
+        && format.depth == BitDepth::Eight
+        && row_ops::all_bilevel(&[&pixels[..frame.buffer_size()]]);
     Encoder::from_buffer(
         frame.width,
         frame.height,
         format,
         &pixels[..frame.buffer_size()],
-        Level::MaxEffort,
+        EncoderOptions { level: Level::MaxEffort, preserve_color_space },
     )?
     .write_png_with_model(&mut png, |image, source, bytes, bpp| {
         if let Some(output) = features.as_mut() {
@@ -119,7 +125,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             }
             let h = image.height as usize;
             let n = h.min(if train { 192 } else { 96 });
-            row_model::compress_with(image, source, bytes, bpp, |header, pairs| {
+            row_model::filter_with(image, source, bytes, bpp, |header, pairs| {
                 capture::Capture {
                     network: Network::new(weights, header, pairs),
                     header: *header,
@@ -131,7 +137,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         } else if row_model::fixed_filter(image) {
             None
         } else {
-            row_model::compress_with(image, source, bytes, bpp, |header, pairs| {
+            row_model::filter_with(image, source, bytes, bpp, |header, pairs| {
                 Network::new(weights, header, pairs)
             })
         }

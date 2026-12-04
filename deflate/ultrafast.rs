@@ -64,23 +64,53 @@ static PAIRS: [u32; 65536] = {
     pairs
 };
 
+// A zero run starts with a literal. Encode the remaining 0..257 zeros
+// as literals or a single length with distance one (one zero bit).
+const ZERO_TAIL: [(u32, u8); 258] = {
+    let mut table = [(0, 0); 258];
+    let mut n = 0;
+    while n < table.len() {
+        table[n] = if n <= 4 {
+            (0, n as u8 * HUFFMAN_LENGTHS[0])
+        } else {
+            let x = n - 3;
+            let extra = x.ilog2().saturating_sub(2);
+            let symbol = if n <= 10 {
+                257 + x
+            } else {
+                257 + ((extra as usize + 1) << 2) + ((x >> extra) & 3)
+            };
+            let bits = HUFFMAN_LENGTHS[symbol];
+            let code = CODES[symbol] as u32 | (((x as u32) & ((1 << extra) - 1)) << bits);
+            (code, bits + extra as u8 + 1)
+        };
+        n += 1;
+    }
+    table
+};
+
 struct Bits<'a> {
     dst: &'a mut [MaybeUninit<u8>],
-    used: usize,
+    position: usize,
     pending: u64,
-    count: u32,
 }
 
 impl Bits<'_> {
     #[inline(always)]
     fn put(&mut self, value: u64, n: u32) {
-        let bits = self.pending | (value << self.count);
-        self.dst[self.used..self.used + 8]
+        let used = self.position / 8;
+        let shift = self.position % 8;
+        let bits = self.pending | (value << shift);
+        self.dst[used..used + 8]
             .copy_from_slice(&bits.to_le_bytes().map(MaybeUninit::new));
-        let total = self.count + n;
-        self.used += (total / 8) as usize;
-        self.count = total % 8;
-        self.pending = bits >> (total & !7);
+        self.position += n as usize;
+        // Once a whole byte was written, the remaining bits come entirely
+        // from this code. Avoid a dependency on the previous pending value.
+        self.pending = if n >= 8 {
+            value >> (n as usize - self.position % 8)
+        } else {
+            bits >> ((shift + n as usize) & !7)
+        };
     }
 
     fn symbol(&mut self, symbol: usize) {
@@ -88,26 +118,18 @@ impl Bits<'_> {
     }
 
     fn zeros(&mut self, mut n: usize) {
-        self.symbol(0);
+        let mut prefix = u32::from(HUFFMAN_LENGTHS[0]);
         n -= 1;
         while n >= 258 {
-            self.put(CODES[285] as u64, HUFFMAN_LENGTHS[285] as u32 + 1);
+            self.put(
+                u64::from(CODES[285]) << prefix,
+                prefix + u32::from(HUFFMAN_LENGTHS[285]) + 1,
+            );
+            prefix = 0;
             n -= 258;
         }
-        if n <= 4 {
-            self.put(0, n as u32 * HUFFMAN_LENGTHS[0] as u32);
-            return;
-        }
-        let x = n - 3;
-        let extra = x.ilog2().saturating_sub(2);
-        let symbol = if n <= 10 {
-            257 + x
-        } else {
-            257 + ((extra as usize + 1) << 2) + ((x >> extra) & 3)
-        };
-        let code =
-            CODES[symbol] as u64 | (((x as u64) & ((1 << extra) - 1)) << HUFFMAN_LENGTHS[symbol]);
-        self.put(code, HUFFMAN_LENGTHS[symbol] as u32 + extra + 1);
+        let (code, bits) = ZERO_TAIL[n];
+        self.put(u64::from(code) << prefix, prefix + u32::from(bits));
     }
 
     fn literals(&mut self, word: u32) {
@@ -150,20 +172,26 @@ impl<W: Write> Encoder<W> {
         self.out.reserve((chunk.len() * 3).div_ceil(2) + 16);
         let mut bits = Bits {
             dst: self.out.spare_capacity_mut(),
-            used: 0,
+            position: self.count as usize,
             pending: self.pending,
-            count: self.count,
         };
         let mut input = chunk;
         while input.len() >= 4 {
             let word = u32::from_le_bytes(input[..4].try_into().unwrap());
             if word == 0 {
                 let mut n = 4;
+                while n + 32 <= input.len() && input[n..n + 32] == [0; 32] {
+                    n += 32;
+                }
                 while n + 8 <= input.len() && input[n..n + 8] == [0; 8] {
                     n += 8;
                 }
-                while n < input.len() && input[n] == 0 {
-                    n += 1;
+                if let Some(word) = input[n..].first_chunk() {
+                    n += u64::from_le_bytes(*word).trailing_zeros() as usize / 8;
+                } else {
+                    while n < input.len() && input[n] == 0 {
+                        n += 1;
+                    }
                 }
                 bits.zeros(n);
                 input = &input[n..];
@@ -177,13 +205,13 @@ impl<W: Write> Encoder<W> {
         }
         if last {
             bits.symbol(256);
-            if bits.count != 0 {
-                bits.put(0, 8 - bits.count);
+            if bits.position % 8 != 0 {
+                bits.put(0, 8 - (bits.position % 8) as u32);
             }
         }
         self.pending = bits.pending;
-        self.count = bits.count;
-        let used = bits.used;
+        self.count = (bits.position % 8) as u32;
+        let used = bits.position / 8;
         // Every put initializes the entire committed prefix, including
         // overlapping stores. No uninitialized suffix is exposed.
         unsafe { self.out.set_len(start + used) };

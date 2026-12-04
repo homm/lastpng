@@ -43,12 +43,11 @@ pub const fn length_slot(len: u16) -> usize {
 
 #[inline]
 pub fn distance_slot(distance: u16) -> usize {
-    let x = distance - 1;
-    if x < 4 {
-        return x as usize;
-    }
-    let extra = x.ilog2() - 1;
-    (2 * (extra + 1) + u32::from((x >> extra) & 1)) as usize
+    // The first four distances have no extra bits. Each subsequent
+    // pair of symbols doubles the range represented by one symbol.
+    let x = u32::from(distance) - 1;
+    let extra = (x | 3).ilog2() - 1;
+    (2 * extra + (x >> extra)) as usize
 }
 
 pub fn frequencies(tokens: &[Token]) -> ([u32; 286], [u32; 30]) {

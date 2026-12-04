@@ -123,10 +123,10 @@ pub(super) fn partition(tokens: &[bitstream::Token], spacing: usize) -> Vec<bits
         let mut dist = [0; 30];
         lit[256] = 1;
         for start in (end.saturating_sub(16)..end).rev() {
-            for (sum, n) in lit.iter_mut().zip(hist[start].0) {
+            for (sum, n) in lit.iter_mut().zip(&hist[start].0) {
                 *sum += n;
             }
-            for (sum, n) in dist.iter_mut().zip(hist[start].1) {
+            for (sum, n) in dist.iter_mut().zip(&hist[start].1) {
                 *sum += n;
             }
             lit[256] -= 1;
@@ -353,7 +353,7 @@ fn entropy_cut(left: &bitstream::Block) -> Option<(usize, usize)> {
     best_cut
 }
 
-fn relocate(
+pub(super) fn relocate(
     mut left: bitstream::Block,
     right: bitstream::Block,
     header: u8,

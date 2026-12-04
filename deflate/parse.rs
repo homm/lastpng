@@ -10,6 +10,28 @@ struct Match {
     distance: u16,
 }
 
+fn hash_six(word: u64) -> u64 {
+    (word & 0xffff_ffff_ffff).wrapping_mul(0x9e3779b97f4a7c15)
+}
+
+// Extend into literals since the last match without changing the end
+// position or the dictionary. Those bytes were already counted as literals.
+fn extend_back(
+    raw: &[u8],
+    literal_start: usize,
+    mut at: usize,
+    mut len: usize,
+    distance: usize,
+    literals: &mut [u32; 286],
+) -> (usize, usize) {
+    while at > literal_start && at > distance && len < 258 && raw[at - 1] == raw[at - 1 - distance] {
+        at -= 1;
+        len += 1;
+        literals[raw[at] as usize] -= 1;
+    }
+    (at, len)
+}
+
 #[inline(always)]
 fn match_len(data: &[u8], at: usize, distance: usize, limit: usize) -> usize {
     let left = &data[at..at + limit];
@@ -73,7 +95,7 @@ pub(super) fn reparse(raw: &[u8], blocks: &[Block], passes: usize, entropy: bool
             } else {
                 Pricing::Integer
             };
-            tokens = price(data, &matches, extra.as_deref(), None, &tokens, model, 0.5, 0);
+            tokens = price::<false>(data, &matches, extra.as_deref(), None, &tokens, model, 0.5, 0);
             let bits = super::bitstream::dynamic_bits(&tokens, 0, 15);
             if bits < best_bits { best_bits = bits; best = tokens.clone(); }
         }
@@ -144,16 +166,40 @@ fn tree_insert(
     collect: bool,
     found: &mut Vec<Match>,
 ) {
-    let mut links = [(at & 32767, 0), (at & 32767, 1)];
-    let mut prefix = [0, 0];
+    // Each window position owns two consecutive edges. Keep both open
+    // edges and their common prefix lengths in registers during the walk.
+    let children = children
+        .as_flattened_mut()
+        .first_chunk_mut::<65536>()
+        .unwrap();
+    let mut left = (at & 32767) * 2;
+    let mut right = left + 1;
+    let (mut lo, mut hi) = (0, 0);
     let limit = nice.min(258).min(raw.len() - (at - origin));
     let mut record = 2;
     for _ in 0..depth {
         if node >= at || at - node > 32768 {
             break;
         }
-        let common = prefix[0].min(prefix[1]);
-        let len = common + match_len(raw, at - origin + common, at - node, limit - common);
+        let mut common = lo.min(hi);
+        let mut side = None;
+        if limit - common >= 8 {
+            // Big-endian words give both the first differing byte and the
+            // tree direction without another dependent load from the window.
+            let a = at - origin + common;
+            let b = node - origin + common;
+            let x = u64::from_be_bytes(raw[a..a + 8].try_into().unwrap());
+            let y = u64::from_be_bytes(raw[b..b + 8].try_into().unwrap());
+            common += (x ^ y).leading_zeros() as usize / 8;
+            if x != y {
+                side = Some(usize::from(y > x));
+            }
+        }
+        let len = if side.is_some() {
+            common
+        } else {
+            common + match_len(raw, at - origin + common, at - node, limit - common)
+        };
         if collect && (len > record || (all_distances && len >= 3)) {
             record = record.max(len);
             let full = if len == limit {
@@ -166,24 +212,29 @@ fn tree_insert(
         if at - node == 32768 {
             break;
         }
-        let index = node & 32767;
+        let index = (node & 32767) * 2;
         if len == limit {
-            for side in 0..2 {
-                let (parent, edge) = links[side];
-                children[parent][edge] = children[index][side];
-            }
+            children[left & 65535] = children[index];
+            children[right & 65535] = children[index + 1];
             return;
         }
-        let side = usize::from(raw[node - origin + len] > raw[at - origin + len]);
-        let (parent, edge) = links[side];
-        children[parent][edge] = node;
-        links[side] = (index, 1 - side);
-        prefix[side] = len;
-        node = children[index][1 - side];
+        let side = side.unwrap_or_else(|| {
+            usize::from(raw[node - origin + len] > raw[at - origin + len])
+        });
+        let parent = if side == 0 { left } else { right };
+        children[parent & 65535] = node;
+        let next = index + 1 - side;
+        if side == 0 {
+            left = next;
+            lo = len;
+        } else {
+            right = next;
+            hi = len;
+        }
+        node = children[next & 65535];
     }
-    for (parent, edge) in links {
-        children[parent][edge] = usize::MAX;
-    }
+    children[left & 65535] = usize::MAX;
+    children[right & 65535] = usize::MAX;
 }
 
 enum Pricing<'a> {
@@ -193,7 +244,7 @@ enum Pricing<'a> {
     Mixed,
 }
 
-fn price(
+fn price<const FLAT: bool>(
     raw: &[u8],
     matches: &[Match],
     extra: Option<&[Match]>,
@@ -276,20 +327,28 @@ fn price(
     // All distances share the same length and suffix costs. Cache the best
     // length up to each limit so overlapping candidates only scan it once.
     let mut prefix = [(u32::MAX, 0u16); 259];
+    let matches = &matches[..raw.len()];
+    let extra = extra.map(|m| &m[..raw.len()]);
+    let alternatives =
+        alternatives.map(|(a, start)| (&a.items, &a.offsets[start..=start + raw.len()]));
     for at in (0..raw.len()).rev() {
         let mut best = literal_cost[raw[at] as usize] + costs[at + 1];
         let mut priced = 2;
         let mut long_limit = 0;
-        let others = alternatives
-            .map_or(&[][..], |(a, start)| &a.items[a.offsets[start + at]..a.offsets[start + at + 1]]);
-        let near = extra.map_or(Match::default(), |m| m[at]);
-        if matches[at].len == 0 && near.len == 0 && others.is_empty() {
+        let others = alternatives.map_or(&[][..], |(items, offsets)| {
+            &items[offsets[at]..offsets[at + 1]]
+        });
+        let (m, near) = if FLAT {
+            (others.last().copied().unwrap_or_default(), Match::default())
+        } else {
+            (matches[at], extra.map_or(Match::default(), |m| m[at]))
+        };
+        if m.len == 0 && near.len == 0 && others.is_empty() {
             costs[at] = best;
             continue;
         }
         // A single distinct match needs only the minimum, not the whole
         // prefix table. Keep the longest length on ties, as below.
-        let m = matches[at];
         let same = |other: Match| other.len == m.len && other.distance == m.distance;
         let limit = usize::from(m.len).min(raw.len() - at);
         if (3..48).contains(&limit)
@@ -298,8 +357,13 @@ fn price(
         {
             let mut min = u32::MAX;
             let mut length = 0;
-            for n in 3..=limit {
-                let cost = length_cost[n] + costs[at + n];
+            for (i, (&length_bits, &suffix)) in length_cost[3..=limit]
+                .iter()
+                .zip(&costs[at + 3..=at + limit])
+                .enumerate()
+            {
+                let n = i + 3;
+                let cost = length_bits + suffix;
                 if cost <= min {
                     min = cost;
                     length = n;
@@ -308,17 +372,30 @@ fn price(
             let cost = min + distance_cost[distance_slot(m.distance)];
             if cost <= best {
                 best = cost;
-                chosen[at] = Match { len: length as u16, distance: m.distance };
+                chosen[at] = Match {
+                    len: length as u16,
+                    distance: m.distance,
+                };
             }
             costs[at] = best;
             continue;
         }
         let mut cheapest = (u32::MAX, 0u16);
-        for m in [matches[at], near].into_iter().chain(others.iter().copied()) {
+        // Later candidates win ties. In reverse order a longer match with
+        // an equal or cheaper distance covers every length of a shorter one.
+        let mut covered = (0, u32::MAX);
+        let pair = [m, near];
+        let first = if FLAT { &pair[..0] } else { &pair[..] };
+        for &m in first.iter().chain(others).rev() {
             let limit = usize::from(m.len).min(raw.len() - at);
             if limit < 3 {
                 continue;
             }
+            let distance_bits = distance_cost[distance_slot(m.distance)];
+            if limit <= covered.0 && distance_bits >= covered.1 {
+                continue;
+            }
+            covered = (limit, distance_bits);
             if limit >= 48 {
                 // A reduction over independent sums can be vectorized. Keep
                 // the longest length on ties, as in the short prefix scan.
@@ -327,26 +404,36 @@ fn price(
                         .iter()
                         .zip(&costs[at + 3..=at + limit])
                         .map(|(length, suffix)| length + suffix);
-                    let min = sums.clone().min().unwrap();
-                    let len = limit - sums.rev().position(|cost| cost == min).unwrap();
-                    prefix[limit] = (min, len as u16);
+                    let min = sums.min().unwrap();
+                    // Only the cost is needed during the backward pass. Resolve
+                    // the winning length for positions visited during traceback.
+                    prefix[limit] = (min, limit as u16);
                     long_limit = limit;
                 }
-            } else {
-                while priced < limit {
-                    priced += 1;
-                    let cost = length_cost[priced] + costs[at + priced];
+            } else if priced < limit {
+                let start = priced + 1;
+                for (i, ((&length, &suffix), slot)) in length_cost[start..=limit]
+                    .iter()
+                    .zip(&costs[at + start..=at + limit])
+                    .zip(&mut prefix[start..=limit])
+                    .enumerate()
+                {
+                    let cost = length + suffix;
                     if cost <= cheapest.0 {
-                        cheapest = (cost, priced as u16);
+                        cheapest = (cost, (start + i) as u16);
                     }
-                    prefix[priced] = cheapest;
+                    *slot = cheapest;
                 }
+                priced = limit;
             }
             let (cost, len) = prefix[limit];
-            let cost = cost + distance_cost[distance_slot(m.distance)];
-            if cost <= best {
+            let cost = cost + distance_bits;
+            if cost < best || (cost == best && chosen[at].len == 0) {
                 best = cost;
-                chosen[at] = Match { len, distance: m.distance };
+                chosen[at] = Match {
+                    len,
+                    distance: m.distance,
+                };
             }
         }
         costs[at] = best;
@@ -354,7 +441,13 @@ fn price(
     let mut tokens = Vec::new();
     let mut at = 0;
     while at < raw.len() {
-        let Match { len, distance } = chosen[at];
+        let Match { mut len, distance } = chosen[at];
+        if len >= 48 {
+            let target = costs[at] - distance_cost[distance_slot(distance)];
+            while length_cost[usize::from(len)] + costs[at + usize::from(len)] != target {
+                len -= 1;
+            }
+        }
         if len == 0 {
             tokens.push(Token::Literal(raw[at]));
             at += 1;
@@ -444,7 +537,7 @@ impl Parser {
             skip_until: 0,
             token_start: 0,
             matches: Vec::new(),
-            near: dual.then(Vec::new),
+            near: (dual && !matches!(level, Some(Level::MaxEffort))).then(Vec::new),
             alternatives: (refine & ALTERNATIVES != 0)
                 .then(|| Alternatives { offsets: Vec::new(), items: Vec::new() }),
             seed: Vec::new(),
@@ -470,7 +563,12 @@ impl Parser {
         let word = |i: usize| u32::from_le_bytes(raw[i..i + 4].try_into().unwrap());
         // An empty head (usize::MAX) wraps to a gap beyond the available history.
         let mut insert = |i: usize, links: &mut [u16; 32768]| {
-            let key = (word(i).wrapping_mul(0x1e35a7bd) >> 16) as usize;
+            let prefix = if let Some(bytes) = raw[i..end].first_chunk() {
+                u64::from_le_bytes(*bytes)
+            } else {
+                u64::from(word(i))
+            };
+            let key = (hash_six(prefix) >> 48) as usize;
             let pos = origin + i;
             let old = std::mem::replace(&mut heads[key], pos);
             let gap = pos.wrapping_sub(old).min(32769);
@@ -482,6 +580,7 @@ impl Parser {
         let mut dist = [0; 30];
         lit[256] = 1;
         let mut at = start;
+        let mut literal_start = start;
         let mut pending: Option<(usize, usize)> = None;
         let mut minimum = 4;
         let mut triples = false;
@@ -516,7 +615,7 @@ impl Parser {
                 // A lookahead match must at least tie the pending length. Test its
                 // last required word before extending the common prefix.
                 let mut need = pending.map_or(minimum, |(n, _)| n.max(4));
-                let depth = if pending.is_some() { 8 } else { 16 };
+                let depth = if pending.is_some() { 5 } else { 10 };
                 let prefix = word(at);
                 let mut suffix = word(at + need.min(limit) - 4);
                 for _ in 0..depth {
@@ -598,11 +697,15 @@ impl Parser {
                 at += 1;
                 continue;
             }
+            let (pos, length) = extend_back(raw, literal_start, at, best, distance, &mut lit);
             let slot = distance_slot(distance as u16);
-            lit[257 + SLOTS[best]] += 1;
+            lit[257 + SLOTS[length]] += 1;
             dist[slot] += 1;
-            self.sequences.push(super::bitstream::Sequence::new(at - start, best as u16, distance as u16, slot));
+            self.sequences.push(super::bitstream::Sequence::new(
+                pos - start, length as u16, distance as u16, slot,
+            ));
             at += best;
+            literal_start = at;
             let stop = at.min(end.saturating_sub(3));
             // Repeated short periods only need their last keys and the three
             // keys that overlap the end of the match.
@@ -635,8 +738,8 @@ impl Parser {
         let origin = self.base - start;
         let end = start + len;
         let hash = |at: usize| {
-            let word = u32::from_le_bytes(raw[at..at + 4].try_into().unwrap());
-            (word.wrapping_mul(0x9e3779b1) >> 17) as usize
+            let word = u64::from_le_bytes(raw[at..at + 8].try_into().unwrap());
+            (hash_six(word) >> 49) as usize
         };
 
         let heads: &mut [u16; 32768] = self.long_heads.as_mut_slice().try_into().unwrap();
@@ -645,21 +748,21 @@ impl Parser {
         let mut dist = [0; 30];
         lit[256] = 1;
         let mut at = start;
-        let mut key = if len >= 4 { hash(at) } else { 0 };
-        while end - at >= 8 {
+        let mut literal_start = start;
+        // The last insertion reads eight bytes three positions ahead.
+        let mut key = if len >= 11 { hash(at) } else { 0 };
+        while end - at >= 11 {
             let pos = origin + at;
             let previous = std::mem::replace(&mut heads[key], pos as u16);
             key = hash(at + 1);
             let limit = (end - at).min(258);
             // Wrapped positions are safe because we verify the bytes and window.
             let mut distance = usize::from((pos as u16).wrapping_sub(previous));
-            let diff = if distance != 0 && distance <= at.min(32768) {
-                let a = u64::from_le_bytes(raw[at..at + 8].try_into().unwrap());
-                let b = u64::from_le_bytes(raw[at - distance..at - distance + 8].try_into().unwrap());
-                a ^ b
-            } else {
-                1
-            };
+            // Map stale entries to a safe load and force a mismatch.
+            let d = if distance <= at.min(32768) { distance } else { 0 };
+            let a = u64::from_le_bytes(raw[at..at + 8].try_into().unwrap());
+            let b = u64::from_le_bytes(raw[at - d..at - d + 8].try_into().unwrap());
+            let diff = (a ^ b) | u64::from(d == 0);
             if diff as u32 != 0 {
                 lit[raw[at] as usize] += 1;
                 at += 1;
@@ -677,21 +780,32 @@ impl Parser {
                     if d == distance || d > at.min(32768) || raw[at + best] != raw[at + best - d] {
                         continue;
                     }
-                    let n = match_len(raw, at, d, limit);
+                    if u64::from_le_bytes(raw[at - d..at - d + 8].try_into().unwrap()) != a {
+                        continue;
+                    }
+                    let n = 8 + match_len(raw, at + 8, d, limit - 8);
                     if n > best {
                         best = n;
                         distance = d;
                     }
                 }
+                let (begin, length) = extend_back(raw, literal_start, at, best, distance, &mut lit);
                 let slot = distance_slot(distance as u16);
-                lit[257 + SLOTS[best]] += 1;
+                lit[257 + SLOTS[length]] += 1;
                 dist[slot] += 1;
-                self.sequences.push(super::bitstream::Sequence::new(at - start, best as u16, distance as u16, slot));
+                self.sequences.push(super::bitstream::Sequence::new(
+                    begin - start, length as u16, distance as u16, slot,
+                ));
                 heads[key] = (pos + 1) as u16;
                 heads[hash(at + 2)] = (pos + 2) as u16;
                 heads[hash(at + 3)] = (pos + 3) as u16;
                 at += best;
-                if end - at >= 5 {
+                literal_start = at;
+                if end - at >= 8 {
+                    // Keys spanning the end of a copy can introduce new prefixes.
+                    heads[hash(at - 4)] = (origin + at - 4) as u16;
+                    heads[hash(at - 3)] = (origin + at - 3) as u16;
+                    heads[hash(at - 2)] = (origin + at - 2) as u16;
                     heads[hash(at - 1)] = (origin + at - 1) as u16;
                     key = hash(at);
                 }
@@ -738,6 +852,29 @@ impl Parser {
         // The caller may have lowered the block limit for any preset.
         let block_size = self.options.block_size;
         let base = self.base;
+        let (depth, nice, skip_length) = match self.preset {
+            Some(super::Level::High) => {
+                // Many short copies justify looking farther down the chain.
+                // Symbols 258..261 encode lengths 4..7. The previous block's
+                // counts stay fixed across writes, including partial rows.
+                let dense = base == 0 || self.history.as_deref().is_some_and(|(lit, _)| {
+                    lit[258..=261].iter().sum::<u32>() as usize >= block_size.div_ceil(16)
+                });
+                if dense {
+                    (depth, nice, 12)
+                } else if self.history.as_deref().is_some_and(|(lit, _)| {
+                    lit.iter().sum::<u32>() as usize * 8 < block_size
+                }) {
+                    // With fewer than one token per eight bytes, longer copies
+                    // are common and there are fewer positions to search.
+                    (2, 32, 32)
+                } else {
+                    (1, nice, 15)
+                }
+            }
+            Some(super::Level::Extra) => (depth, nice, 64),
+            _ => (depth, nice, nice),
+        };
         let available = origin + raw.len();
         let end = if last { (base + block_size).min(available) } else { base + block_size };
         let stop = if last { end } else { end.min(available.saturating_sub(257)) };
@@ -925,7 +1062,13 @@ impl Parser {
                 if len >= 3 {
                     best = Match { len: len as u16, distance: (at - closest) as u16 };
                     if cache_matches {
-                        near.as_mut().unwrap()[at - base] = best;
+                        if let Some(near) = near {
+                            near[at - base] = best;
+                        } else {
+                            // MaxEffort records every source of matches in priority order.
+                            // The longest match used for seeding is already in this list.
+                            alternatives.as_mut().unwrap().items.push(best);
+                        }
                     }
                 }
             }
@@ -937,10 +1080,14 @@ impl Parser {
                 if distance == 0 || distance > at || distance > 32768 {
                     continue;
                 }
-                if raw[at - origin] != raw[at - origin - distance] {
+                // The candidate starts at least one byte before the current
+                // triple, so its four-byte load fits even at the final triple.
+                let p = at - origin - distance;
+                let prefix = u32::from_le_bytes(raw[p..p + 4].try_into().unwrap());
+                if limit < 3 || prefix & 0x00ff_ffff != word {
                     continue;
                 }
-                let len = match_len(raw, at - origin, distance, limit);
+                let len = 3 + match_len(raw, at - origin + 3, distance, limit - 3);
                 if refine & SPECIAL != 0 && len >= 3 {
                     alternatives
                         .as_mut()
@@ -1015,6 +1162,23 @@ impl Parser {
             if cache_matches {
                 matches[at - base] = best;
             }
+            if matches!(self.preset, Some(super::Level::MaxEffort)) {
+                // Keep the last occurrence, which wins ties in the backward parse.
+                let a = alternatives.as_mut().unwrap();
+                let start = a.offsets[at - base];
+                let mut end = start;
+                for i in start..a.items.len() {
+                    let m = a.items[i];
+                    if !a.items[i + 1..]
+                        .iter()
+                        .any(|n| n.distance == m.distance && n.len >= m.len)
+                    {
+                        a.items[end] = m;
+                        end += 1;
+                    }
+                }
+                a.items.truncate(end);
+            }
             if at >= next_token {
                 token_start = at;
                 if best.len >= seed_min {
@@ -1025,7 +1189,7 @@ impl Parser {
                     next_token = at + 1;
                 }
             }
-            if usize::from(best.len) >= nice {
+            if usize::from(best.len) >= skip_length {
                 skip_until = next_token.saturating_sub(tail).max(at + 1);
             }
         }
@@ -1061,6 +1225,12 @@ impl Parser {
         mut fallback: Option<&mut Vec<Block>>,
     ) -> Vec<Block> {
         let Options { passes, entropy, refine, .. } = self.options;
+        let max_effort = matches!(self.preset, Some(super::Level::MaxEffort));
+        let price = if max_effort {
+            price::<true>
+        } else {
+            price::<false>
+        };
         let suffix = refine & SUFFIX != 0;
         let initial = (refine >> 17) & 7;
         let seed = std::mem::take(&mut self.seed);
@@ -1124,6 +1294,10 @@ impl Parser {
                     (true, 1) => &[3, 5, 6, 8, 0],
                     (true, 7) => &[3, 6, 0],
                     (true, _) => &[3, 4, 5, 6, 8],
+                    // Compare with literal prices without building another greedy parse.
+                    (false, _) if matches!(
+                        self.preset, Some(super::Level::High | super::Level::Extra)
+                    ) => &[0],
                     _ => &[3, 0],
                 };
                 if refine & SECOND_STEP != 0 {
@@ -1202,13 +1376,41 @@ impl Parser {
         // A match may start before the next boundary but cannot cross it.
         let mut start = 0;
         let mut parts = super::scanline::partition(&block.tokens, 2048);
+        if max_effort && parts.len() > 1 {
+            // Refine the coarse token grid while matches are still available.
+            // Each local parse can then learn prices on its actual interval.
+            let mut coarse = parts.into_iter();
+            let mut pending = coarse.next().unwrap();
+            parts = Vec::new();
+            for next in coarse {
+                let (ready, rest) = super::scanline::relocate(pending, next, 0, 15, None);
+                parts.extend(ready);
+                pending = rest;
+            }
+            parts.push(pending);
+        }
+        // Without a split, the global passes already estimated entropy on
+        // this interval. Only try the final Huffman prices on the winner.
+        let whole = max_effort && parts.len() == 1;
+        let original_bits = if max_effort {
+            best_bits
+        } else {
+            super::bitstream::dynamic_bits(&block.tokens, 0, 15)
+        };
         let mut total = 0;
         for part in &mut parts {
             let stop = start + part.raw_len;
-            let mut best = super::bitstream::dynamic_bits(&part.tokens, 0, 15);
+            let mut best = if whole {
+                original_bits
+            } else {
+                super::bitstream::dynamic_bits(&part.tokens, 0, 15)
+            };
             let mut current = part.tokens.clone();
             let final_price = if self.history.is_some() { Pricing::Mixed } else { Pricing::Integer };
-            for pricing in [Pricing::Entropy, final_price] {
+            for pricing in [Pricing::Entropy, final_price]
+                .into_iter()
+                .skip(usize::from(whole))
+            {
                 current = price(
                     &raw[start..stop],
                     &matches[start..stop],
@@ -1228,6 +1430,6 @@ impl Parser {
             total += best;
             start = stop;
         }
-        if total < super::bitstream::dynamic_bits(&block.tokens, 0, 15) { parts } else { vec![block] }
+        if total < original_bits { parts } else { vec![block] }
     }
 }

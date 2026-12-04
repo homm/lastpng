@@ -70,9 +70,8 @@ pub enum Level {
 /// Settings shared by one-shot and incremental compression.
 #[derive(Clone, Copy, Debug)]
 pub struct Options {
-    /// Up to four backward byte offsets to check alongside normal search.
-    /// Distance one is implicit. Fast checks these offsets to extend a hash
-    /// match. Zero and unavailable offsets are ignored.
+    /// Up to four backward byte offsets. Zeros, duplicates and offsets beyond
+    /// the 32 KiB window are ignored. Ultrafast ignores all hints.
     pub extra_distances: [usize; 4],
     /// Maximum uncompressed bytes per block, normally 2 MiB. Smaller blocks
     /// bound pending input and tokens but can change compression. The limit
@@ -102,7 +101,6 @@ pub fn compress(raw: &[u8], level: Level, options: Options) -> Vec<u8> {
 
 fn settings(level: Level) -> scanline::Options {
     let common = MERGE | DUAL | RUNS;
-    let minimum_five = 3 << 17;
     let competing_starts = 7 << 17;
     let search = common | TREE | INTEGER | BEST | SPECIAL | FINAL_SEARCH;
     let base = scanline::Options {
@@ -130,16 +128,16 @@ fn settings(level: Level) -> scanline::Options {
             depth: 5,
             nice: 9,
             tail: 1,
-            refine: common | minimum_five,
+            refine: common | competing_starts,
             ..base
         },
         Level::Extra => scanline::Options {
             header: 3,
             passes: 2,
             depth: 16,
-            nice: 64,
+            nice: 128,
             tail: 2,
-            refine: search | minimum_five,
+            refine: search | SHIFT | competing_starts,
             ..base
         },
         Level::MaxEffort => scanline::Options {
@@ -148,7 +146,6 @@ fn settings(level: Level) -> scanline::Options {
             passes: 3,
             depth: 64,
             nice: 258,
-            block_size: 262144,
             refine: search | SHIFT | LOCAL | competing_starts,
             ..base
         },
@@ -217,10 +214,15 @@ impl<W: Write> Standard<W> {
         let mut distances = [0; 4];
         let mut distance_count = 0;
         for distance in config.extra_distances {
-            if distance != 0 {
-                distances[distance_count] = distance;
-                distance_count += 1;
+            // Only Balance lacks an implicit distance-one probe.
+            if !(1..=32768).contains(&distance)
+                || (distance == 1 && !matches!(level, Level::Balance))
+                || distances[..distance_count].contains(&distance)
+            {
+                continue;
             }
+            distances[distance_count] = distance;
+            distance_count += 1;
         }
         Self {
             writer,
@@ -485,6 +487,28 @@ mod tests {
     }
 
     #[test]
+    fn short_blocks_keep_copies_inside_their_boundaries() {
+        let raw = b"abcabc123456abcabc123456abcabc123456".repeat(32);
+        for level in [Level::Fast, Level::Balance] {
+            for limit in [4, 7, 8, 10, 11, 12, 17, 31] {
+                let options = Options {
+                    max_block_bytes: std::num::NonZeroUsize::new(limit),
+                    ..Default::default()
+                };
+                let mut encoder = Compressor::new(Vec::new(), level, options);
+                for bytes in raw.chunks(7) {
+                    encoder.write(bytes).unwrap();
+                }
+                let stream = encoder.finish().unwrap();
+                assert_eq!(stream, compress(&raw, level, options));
+                let blocks = bitstream::decode_zlib(&stream).unwrap();
+                assert!(blocks.iter().all(|block| block.raw_len <= limit));
+                assert_eq!(miniz_oxide::inflate::decompress_to_vec_zlib(&stream).unwrap(), raw);
+            }
+        }
+    }
+
+    #[test]
     fn levels_preserve_filtered_bytes() {
         let rows: Vec<_> = (0..140_003usize).map(|i| (i / 257 ^ i % 19) as u8).collect();
         for level in [Level::Ultrafast, Level::Fast, Level::Balance, Level::High, Level::Extra, Level::MaxEffort] {
@@ -500,6 +524,11 @@ mod tests {
             let sparse = Options { extra_distances: [0, 4, 0, 257], ..Default::default() };
             let packed = Options { extra_distances: [4, 257, 0, 0], ..Default::default() };
             assert_eq!(compress(&rows, level, sparse), compress(&rows, level, packed));
+            let repeated = Options { extra_distances: [4, 4, 257, 32769], ..Default::default() };
+            assert_eq!(compress(&rows, level, repeated), compress(&rows, level, packed));
+            let wide = Options { extra_distances: [32769, 4, 257, 253], ..Default::default() };
+            let valid = Options { extra_distances: [4, 257, 253, 0], ..Default::default() };
+            assert_eq!(compress(&rows, level, wide), compress(&rows, level, valid));
         }
     }
 }

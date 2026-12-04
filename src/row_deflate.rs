@@ -12,7 +12,11 @@ pub(super) struct FilterProbe {
 
 impl FilterProbe {
     pub(super) fn new() -> Option<Self> {
-        let compressor = NonNull::new(unsafe { lastpng_alloc_compressor(2) })?;
+        Self::with_effort(2)
+    }
+
+    pub(super) fn with_effort(effort: i32) -> Option<Self> {
+        let compressor = NonNull::new(unsafe { lastpng_alloc_compressor(effort) })?;
         Some(Self { compressor })
     }
 
@@ -67,8 +71,7 @@ pub(crate) fn compress(
 
 #[cfg(test)]
 mod tests {
-    use super::{FilterProbe, compress, lastpng_alloc_compressor};
-    use std::ptr::NonNull;
+    use super::{FilterProbe, compress};
 
     #[test]
     fn probe_size_matches_written_stream_at_every_effort() {
@@ -83,9 +86,7 @@ mod tests {
         mixed[32_768..65_536].fill(0);
         let repeated: Vec<_> = noise.iter().map(|b| b & 3).collect();
         for effort in 1..=12 {
-            let mut probe = FilterProbe {
-                compressor: NonNull::new(unsafe { lastpng_alloc_compressor(effort) }).unwrap(),
-            };
+            let mut probe = FilterProbe::with_effort(effort).unwrap();
             for len in [0, 1, 47, 48, 256, 16_384, 65_535, 65_536, noise.len()] {
                 for data in [&noise[..len], &mixed[..len], &repeated[..len]] {
                     assert_eq!(

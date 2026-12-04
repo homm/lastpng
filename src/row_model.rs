@@ -90,7 +90,7 @@ struct Colors {
     visible: usize,
     sum: [f64; 3],
     products: [f64; 6],
-    distinct: HashSet<u64>,
+    distinct: usize,
     small_colors: [u64; 4],
 }
 
@@ -101,7 +101,7 @@ impl Colors {
             std::array::from_fn(|i| (self.products[i] - self.sum[i] * self.sum[i] / n).max(0.0));
         let mut values = [0.0; 5];
         values[0] = self.nonopaque as f32 / pixels as f32;
-        let distinct = self.distinct.len()
+        let distinct = self.distinct
             + self
                 .small_colors
                 .iter()
@@ -145,13 +145,12 @@ fn color_features(image: &RowImage<'_>) -> Option<([f32; 18], Vec<[f32; 5]>)> {
     rows.try_reserve_exact(image.height as usize).ok()?;
     let mut input = image.rows.iter().copied().peekable();
     let mut distinct = HashSet::new();
+    let mut all_colors = HashSet::new();
+    let mut bitmap = Vec::<u64>::new();
     let mut scratch = Vec::new();
     while let Some(physical) = input.next() {
         let raw = image.layout.pack(physical, &mut scratch);
-        let mut row = Colors {
-            distinct,
-            ..Colors::default()
-        };
+        let mut row = Colors::default();
         let mut last_color = u64::MAX;
         for x in 0..width {
             let sample = |c: usize| -> u32 {
@@ -220,14 +219,16 @@ fn color_features(image: &RowImage<'_>) -> Option<([f32; 18], Vec<[f32; 5]>)> {
                 let id = color_ids[v as usize] as usize;
                 row.small_colors[id / 64] |= 1 << (id % 64);
             } else {
-                let color =
-                    (u64::from(rgb[0]) << 32) | (u64::from(rgb[1]) << 16) | u64::from(rgb[2]);
+                let color = (u64::from(rgb[0]) << (2 * depth))
+                    | (u64::from(rgb[1]) << depth)
+                    | u64::from(rgb[2]);
                 if color != last_color {
-                    row.distinct.insert(color);
+                    distinct.insert(color);
                     last_color = color;
                 }
             }
         }
+        row.distinct = distinct.len();
         let features = row.finish(width);
         // Identical scanlines contribute identical features. Accumulate their
         // moments in row order to preserve floating-point rounding.
@@ -249,11 +250,27 @@ fn color_features(image: &RowImage<'_>) -> Option<([f32; 18], Vec<[f32; 5]>)> {
             for (all, used) in global.small_colors.iter_mut().zip(row.small_colors) {
                 *all |= used;
             }
+        } else if depth == 8 && (!bitmap.is_empty() || all_colors.len() >= 65_536) {
+            // Once the hash table grows large, a 2 MiB RGB bitmap bounds its cost.
+            let mark = |bitmap: &mut [u64], color: u64| {
+                let id = color as usize;
+                bitmap[id / 64] |= 1 << (id % 64);
+            };
+            if bitmap.is_empty() {
+                bitmap.resize(1 << 18, 0);
+                for color in std::mem::take(&mut all_colors) {
+                    mark(&mut bitmap, color);
+                }
+            }
+            for color in distinct.drain() {
+                mark(&mut bitmap, color);
+            }
         } else {
-            global.distinct.extend(row.distinct.drain());
+            all_colors.extend(distinct.drain());
         }
-        distinct = row.distinct;
     }
+    global.distinct = all_colors.len()
+        + bitmap.iter().map(|v| v.count_ones() as usize).sum::<usize>();
     let mut head = [0.0; 18];
     for (i, c) in [0, 2, 3, 4, 6].into_iter().enumerate() {
         head[i] = u8::from(image.color as u8 == c) as f32;
@@ -566,7 +583,7 @@ fn hidden_candidates(raw: &[u8], above: &[u8], planes: &mut [u8], recon: &mut [u
     }
 }
 
-pub(super) fn compress(
+pub(super) fn filter(
     image: &RowImage<'_>,
     source: &RowImage<'_>,
     bytes: usize,
@@ -575,7 +592,7 @@ pub(super) fn compress(
     if fixed_filter(image) {
         return None;
     }
-    compress_with(image, source, bytes, bpp, |header, pairs| {
+    filter_with(image, source, bytes, bpp, |header, pairs| {
         Network::new(&WEIGHTS, header, pairs)
     })
 }
@@ -585,7 +602,7 @@ pub(crate) fn fixed_filter(image: &RowImage<'_>) -> bool {
         && matches!(image.depth, crate::BitDepth::Two | crate::BitDepth::Four)
 }
 
-pub(crate) fn compress_with<S: Scorer>(
+pub(crate) fn filter_with<S: Scorer>(
     image: &RowImage<'_>,
     source: &RowImage<'_>,
     bytes: usize,
@@ -593,11 +610,96 @@ pub(crate) fn compress_with<S: Scorer>(
     scorer: impl FnOnce(&[f32; 18], [f32; 2]) -> S,
 ) -> Option<Vec<u8>> {
     crate::row_ops::with_paeth!(|filter_paeth| {
-        compress_with_paeth(image, source, bytes, bpp, scorer, &filter_paeth)
+        let mut filtered = filter_with_paeth(image, source, bytes, bpp, scorer, &filter_paeth)?;
+        refine_bands(image, bytes, bpp, &mut filtered, &filter_paeth);
+        Some(filtered)
     })
 }
 
-fn compress_with_paeth<S: Scorer>(
+// Compare the model with unfiltered rows and row-by-row compression trials.
+// Keep trials local so a change in image content can change the winning strategy.
+fn refine_bands(
+    image: &RowImage<'_>,
+    bytes: usize,
+    bpp: usize,
+    filtered: &mut [u8],
+    filter_paeth: &impl Fn(&[u8], &[u8], &[u8], &[u8], &mut [u8]),
+) {
+    let Some(mut probe) = crate::row_deflate::FilterProbe::with_effort(5) else {
+        return;
+    };
+    let Some(mut trials) = crate::deflate::DeflateTrials::new() else {
+        return;
+    };
+    let stride = bytes + 1;
+    let rows = (512 * 1024 / stride).max(1);
+    let history = (7 * stride).min(32_768);
+    let rgba = image.color == ColorType::Rgba && image.depth == crate::BitDepth::Eight;
+    let mut planes = vec![0; 5 * stride];
+    for (f, plane) in planes.chunks_exact_mut(stride).enumerate() {
+        plane[0] = f as u8;
+    }
+    let mut previous = vec![0; bytes];
+    let mut recon = Vec::new();
+    let mut scratch = Vec::new();
+    let capacity = filtered.len().min(rows * stride);
+    let mut plain = Vec::with_capacity(capacity);
+    let mut trial = Vec::with_capacity(capacity);
+    let mut changed = false;
+    for (band, current) in filtered.chunks_mut(rows * stride).enumerate() {
+        let start = band * rows;
+        let input = &image.rows[start..start + current.len() / stride];
+        if start > 0 {
+            previous.copy_from_slice(image.layout.pack(image.rows[start - 1], &mut scratch));
+        }
+        plain.clear();
+        trial.clear();
+        let mut use_previous = true;
+        image.layout.visit_rows(input, &[], |_, raw, above| {
+            let above = if use_previous { &previous } else { above };
+            use_previous = rgba && raw.chunks_exact(4).any(|p| p[3] == 0);
+            if use_previous {
+                recon.resize(5 * bytes, 0);
+                hidden_candidates(raw, above, &mut planes, &mut recon);
+            } else {
+                for (f, plane) in planes.chunks_exact_mut(stride).enumerate() {
+                    crate::filter_span(raw, above, bpp, f as u8, 0, &mut plane[1..], filter_paeth);
+                }
+            }
+            plain.extend_from_slice(&planes[..stride]);
+            let prefix = &trial[trial.len().saturating_sub(history)..];
+            let mut best = 0;
+            if let Some(mut checkpoint) = trials.checkpoint(prefix, stride) {
+                let mut size = usize::MAX;
+                for (f, plane) in planes.chunks_exact(stride).enumerate() {
+                    if let Some(n) = checkpoint.compressed_size(plane) && n < size {
+                        best = f;
+                        size = n;
+                    }
+                }
+            }
+            trial.extend_from_slice(&planes[best * stride..(best + 1) * stride]);
+            if use_previous {
+                previous.copy_from_slice(&recon[best * bytes..(best + 1) * bytes]);
+            }
+        });
+        let original = probe.compressed_size(current);
+        let plain_size = probe.compressed_size(&plain);
+        let trial_size = probe.compressed_size(&trial);
+        // Require a margin because the probe uses a different parser.
+        if plain_size.min(trial_size) + (original / 100).max(12) < original {
+            current.copy_from_slice(if plain_size <= trial_size { &plain } else { &trial });
+            changed = true;
+        }
+    }
+    // A different filter can change the reconstructed RGB underneath zero
+    // alpha. Carry those predictions across band boundaries in the final pass.
+    if changed && rgba {
+        super::filter_transparent_rgb(image.rows, bytes, filtered);
+    }
+}
+
+fn filter_with_paeth<S: Scorer>(
     image: &RowImage<'_>,
     source: &RowImage<'_>,
     bytes: usize,
@@ -731,7 +833,7 @@ fn compress_with_paeth<S: Scorer>(
         previous_hidden = hidden;
     });
     drop(dict);
-    Some(super::compress_idat(&filtered, stride, super::Level::MaxEffort))
+    Some(filtered)
 }
 
 #[cfg(test)]
@@ -763,6 +865,29 @@ mod tests {
         };
         assert_eq!(pair_margins(&source, 3), [-5.9391997, -6.2742815]);
         assert_eq!(pair_margins(&source, 4), [-4.247382, -4.441536]);
+    }
+
+    #[test]
+    fn rgb_features_count_distinct_colors_across_the_bitmap_transition() {
+        let mut pixels = Vec::new();
+        for i in 0..257 * 256u32 {
+            pixels.extend_from_slice(&i.to_be_bytes()[1..]);
+        }
+        let mut rows: Vec<_> = pixels.chunks_exact(256 * 3).collect();
+        rows.push(rows[0]);
+        let image = RowImage {
+            width: 256,
+            height: rows.len() as u32,
+            color: ColorType::Rgb,
+            depth: crate::BitDepth::Eight,
+            layout: crate::PixelLayout::Packed,
+            rows: &rows,
+            palette: None,
+            transparency: None,
+        };
+        let (header, features) = color_features(&image).unwrap();
+        assert_eq!(header[14], (257.0_f64 * 256.0 + 1.0).log2() as f32 / 24.0);
+        assert_eq!(features.last(), features.first());
     }
 
     #[test]
