@@ -96,8 +96,57 @@ struct Bits<'a> {
 }
 
 impl Bits<'_> {
+    // Keep the hot loop independent of the output writer so the literal
+    // and zero-run paths can be compiled together inside this crate.
+    fn encode(&mut self, mut input: &[u8]) {
+        // Four zeros already encode as four literals. Only longer runs
+        // need a scan, and the last four bytes can always use symbol().
+        while input.len() >= 5 {
+            let word = u32::from_le_bytes(input[..4].try_into().unwrap());
+            if word | u32::from(input[4]) == 0 {
+                let mut n = 5;
+                while n + 32 <= input.len() && input[n..n + 32] == [0; 32] {
+                    n += 32;
+                }
+                while n + 8 <= input.len() && input[n..n + 8] == [0; 8] {
+                    n += 8;
+                }
+                if let Some(word) = input[n..].first_chunk() {
+                    n += u64::from_le_bytes(*word).trailing_zeros() as usize / 8;
+                } else {
+                    while n < input.len() && input[n] == 0 {
+                        n += 1;
+                    }
+                }
+                self.zeros(n);
+                input = &input[n..];
+                continue;
+            }
+            let (a, n) = Self::literal_codes(word);
+            input = &input[4..];
+            if let Some(next) = input.first_chunk() {
+                let next = u32::from_le_bytes(*next);
+                if next != 0 {
+                    let (b, m) = Self::literal_codes(next);
+                    self.put_pair(a, n, b, m);
+                    input = &input[4..];
+                    continue;
+                }
+            }
+            self.put_code(a, n, true);
+        }
+        for &b in input {
+            self.symbol(b as usize);
+        }
+    }
+
     #[inline(always)]
     fn put(&mut self, value: u64, n: u32) {
+        self.put_code(value, n, false);
+    }
+
+    #[inline(always)]
+    fn put_code(&mut self, value: u64, n: u32, whole_byte: bool) {
         let used = self.position / 8;
         let shift = self.position % 8;
         let bits = self.pending | (value << shift);
@@ -106,7 +155,7 @@ impl Bits<'_> {
         self.position += n as usize;
         // Once a whole byte was written, the remaining bits come entirely
         // from this code. Avoid a dependency on the previous pending value.
-        self.pending = if n >= 8 {
+        self.pending = if whole_byte || n >= 8 {
             value >> (n as usize - self.position % 8)
         } else {
             bits >> ((shift + n as usize) & !7)
@@ -132,15 +181,30 @@ impl Bits<'_> {
         self.put(u64::from(code) << prefix, prefix + u32::from(bits));
     }
 
-    fn literals(&mut self, word: u32) {
+    fn literal_codes(word: u32) -> (u64, u32) {
         let lo = PAIRS[word as u16 as usize];
         let hi = PAIRS[(word >> 16) as usize];
         let bits = u64::from(lo & 0xffffff) | (u64::from(hi & 0xffffff) << (lo >> 24));
-        self.put(bits, (lo >> 24) + (hi >> 24));
+        (bits, (lo >> 24) + (hi >> 24))
+    }
+
+    fn put_pair(&mut self, a: u64, n: u32, b: u64, m: u32) {
+        // Each group of four literals uses 8..=48 bits. Both stores can
+        // use the original position, and only b can contribute pending bits.
+        let start = self.position / 8;
+        let shift = self.position % 8;
+        let split = shift + n as usize;
+        let lo = self.pending | (a << shift) | (b << split);
+        let hi = b >> (64 - split);
+        let dst = &mut self.dst[start..start + 16];
+        dst[..8].copy_from_slice(&lo.to_le_bytes().map(MaybeUninit::new));
+        dst[8..].copy_from_slice(&hi.to_le_bytes().map(MaybeUninit::new));
+        self.position += (n + m) as usize;
+        self.pending = b >> (m as usize - self.position % 8);
     }
 }
 
-pub(super) const BLOCK_BYTES: usize = 32768;
+pub const BLOCK_BYTES: usize = 32768;
 
 pub(super) struct Encoder<W> {
     writer: W,
@@ -175,34 +239,7 @@ impl<W: Write> Encoder<W> {
             position: self.count as usize,
             pending: self.pending,
         };
-        let mut input = chunk;
-        while input.len() >= 4 {
-            let word = u32::from_le_bytes(input[..4].try_into().unwrap());
-            if word == 0 {
-                let mut n = 4;
-                while n + 32 <= input.len() && input[n..n + 32] == [0; 32] {
-                    n += 32;
-                }
-                while n + 8 <= input.len() && input[n..n + 8] == [0; 8] {
-                    n += 8;
-                }
-                if let Some(word) = input[n..].first_chunk() {
-                    n += u64::from_le_bytes(*word).trailing_zeros() as usize / 8;
-                } else {
-                    while n < input.len() && input[n] == 0 {
-                        n += 1;
-                    }
-                }
-                bits.zeros(n);
-                input = &input[n..];
-            } else {
-                bits.literals(word);
-                input = &input[4..];
-            }
-        }
-        for &b in input {
-            bits.symbol(b as usize);
-        }
+        bits.encode(chunk);
         if last {
             bits.symbol(256);
             if bits.position % 8 != 0 {

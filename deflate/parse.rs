@@ -737,10 +737,9 @@ impl Parser {
         }
         let origin = self.base - start;
         let end = start + len;
-        let hash = |at: usize| {
-            let word = u64::from_le_bytes(raw[at..at + 8].try_into().unwrap());
-            (hash_six(word) >> 49) as usize
-        };
+        let raw = &raw[..end];
+        let load = |bytes: &[u8]| u64::from_le_bytes(bytes.first_chunk().copied().unwrap());
+        let hash = |word| (hash_six(word) >> 49) as usize;
 
         let heads: &mut [u16; 32768] = self.long_heads.as_mut_slice().try_into().unwrap();
         self.sequences.clear();
@@ -750,23 +749,23 @@ impl Parser {
         let mut at = start;
         let mut literal_start = start;
         // The last insertion reads eight bytes three positions ahead.
-        let mut key = if len >= 11 { hash(at) } else { 0 };
-        while end - at >= 11 {
+        let mut key = if len >= 11 { hash(load(&raw[at..])) } else { 0 };
+        while let Some(front) = raw[at..].first_chunk::<11>() {
             let pos = origin + at;
             let previous = std::mem::replace(&mut heads[key], pos as u16);
-            key = hash(at + 1);
-            let limit = (end - at).min(258);
+            key = hash(load(&front[1..]));
             // Wrapped positions are safe because we verify the bytes and window.
             let mut distance = usize::from((pos as u16).wrapping_sub(previous));
             // Map stale entries to a safe load and force a mismatch.
-            let d = if distance <= at.min(32768) { distance } else { 0 };
-            let a = u64::from_le_bytes(raw[at..at + 8].try_into().unwrap());
-            let b = u64::from_le_bytes(raw[at - d..at - d + 8].try_into().unwrap());
-            let diff = (a ^ b) | u64::from(d == 0);
+            let candidate = at.saturating_sub(distance);
+            let a = load(front);
+            let b = load(&raw[candidate..]);
+            let diff = (a ^ b) | u64::from(distance == 0 || distance > at.min(32768));
             if diff as u32 != 0 {
-                lit[raw[at] as usize] += 1;
+                lit[usize::from(a as u8)] += 1;
                 at += 1;
             } else {
+                let limit = (end - at).min(258);
                 let mut best = if diff != 0 {
                     diff.trailing_zeros() as usize / 8
                 } else {
@@ -797,17 +796,17 @@ impl Parser {
                     begin - start, length as u16, distance as u16, slot,
                 ));
                 heads[key] = (pos + 1) as u16;
-                heads[hash(at + 2)] = (pos + 2) as u16;
-                heads[hash(at + 3)] = (pos + 3) as u16;
+                heads[hash(load(&front[2..]))] = (pos + 2) as u16;
+                heads[hash(load(&front[3..]))] = (pos + 3) as u16;
                 at += best;
                 literal_start = at;
-                if end - at >= 8 {
+                if let Some(tail) = raw[at - 4..].first_chunk::<12>() {
                     // Keys spanning the end of a copy can introduce new prefixes.
-                    heads[hash(at - 4)] = (origin + at - 4) as u16;
-                    heads[hash(at - 3)] = (origin + at - 3) as u16;
-                    heads[hash(at - 2)] = (origin + at - 2) as u16;
-                    heads[hash(at - 1)] = (origin + at - 1) as u16;
-                    key = hash(at);
+                    heads[hash(load(tail))] = (origin + at - 4) as u16;
+                    heads[hash(load(&tail[1..]))] = (origin + at - 3) as u16;
+                    heads[hash(load(&tail[2..]))] = (origin + at - 2) as u16;
+                    heads[hash(load(&tail[3..]))] = (origin + at - 1) as u16;
+                    key = hash(load(&tail[4..]));
                 }
             }
         }

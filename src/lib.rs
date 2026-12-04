@@ -378,18 +378,28 @@ fn compress_ultrafast(
     filter: u8,
     out: &mut impl std::io::Write,
 ) -> std::io::Result<()> {
+    use lastpng_deflate::internals::ULTRAFAST_BLOCK_BYTES as BLOCK;
+
     let row_len = stride + 1;
     let mut compressor = deflate::filtered::Compressor::new(
         out,
         deflate::filtered::Level::Ultrafast,
         Default::default(),
     );
-    let mut filtered = Vec::with_capacity(row_len);
+    // Whole blocks can be borrowed directly by the compressor. Keep only
+    // the partial block when a row crosses a boundary.
+    let capacity = (BLOCK - 1 + row_len).min(row_len * image.rows.len());
+    let mut filtered = Vec::with_capacity(capacity);
     image.layout.try_visit_rows(image.rows, &[], |_, row, prev| {
-        filtered.clear();
         append_fixed_row(&mut filtered, row, prev, bpp, filter);
-        compressor.write(&filtered)
+        let ready = filtered.len() / BLOCK * BLOCK;
+        if ready != 0 {
+            compressor.write(&filtered[..ready])?;
+            filtered.drain(..ready);
+        }
+        Ok(())
     })?;
+    compressor.write(&filtered)?;
     compressor.finish()?;
     Ok(())
 }
@@ -681,9 +691,10 @@ fn filter_rows<const SAMPLED: bool>(
     above: &[u8],
 ) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len() * (stride + 1));
+    let mut previous = 0;
     row_ops::with_paeth!(|filter_paeth| {
         layout.visit_rows(data, above, |y, row, prev| {
-            append_scored_row::<SAMPLED>(&mut out, y, row, prev, bpp, &filter_paeth);
+            append_scored_row::<SAMPLED>(&mut out, y, row, prev, bpp, &filter_paeth, &mut previous);
         });
     });
     out
@@ -696,21 +707,23 @@ fn append_scored_row<const SAMPLED: bool>(
     prev: &[u8],
     bpp: usize,
     filter_paeth: &impl Fn(&[u8], &[u8], &[u8], &[u8], &mut [u8]),
+    previous: &mut usize,
 ) {
     let stride = row.len();
     if row == prev {
         out.push(2);
         out.resize(out.len() + stride, 0);
     } else {
-        let scores = if SAMPLED && stride > 128 {
+        const WINDOW: usize = 128;
+        let scores = if SAMPLED && stride > 2 * WINDOW {
             let mut total = [0; 5];
-            // Move two pixel-aligned windows across the row over eight scanlines.
-            let span = ((stride - 64) / bpp) as u64;
+            // Keep the same two sample positions for eight consecutive rows.
+            let span = ((stride - WINDOW) / bpp) as u64;
             for i in 0..2 {
-                let window = (8 * i + y % 8) as u64;
+                let window = (8 * i + (y / 8) % 8) as u64;
                 let start = (span * window / 15) as usize * bpp;
                 let scores =
-                    exact_scores(&row[start..start + 64], &prev[start..start + 64], bpp);
+                    exact_scores(&row[start..start + WINDOW], &prev[start..start + WINDOW], bpp);
                 for (sum, score) in total.iter_mut().zip(scores) {
                     *sum += score;
                 }
@@ -719,7 +732,13 @@ fn append_scored_row<const SAMPLED: bool>(
         } else {
             exact_scores(row, prev, bpp)
         };
-        let best = (0..scores.len()).min_by_key(|&k| scores[k]).unwrap();
+        let mut best = (0..scores.len()).min_by_key(|&k| scores[k]).unwrap();
+        // Stable filters help similar rows match. Give the previous choice
+        // (initially None) a 10% margin, but always honor a zero score.
+        if SAMPLED && scores[best] != 0 && scores[*previous] * 10 <= scores[best] * 11 {
+            best = *previous;
+        }
+        *previous = best;
         out.push([0, 1, 2, 4, 3][best]);
         match best {
             0 => out.extend_from_slice(row),
@@ -748,6 +767,17 @@ fn append_scored_row<const SAMPLED: bool>(
     }
 }
 
+fn opaque_rgba(row: &[u8]) -> bool {
+    // Each little-endian word contains two RGBA pixels. Check eight
+    // alpha bytes together while retaining an early exit for transparent rows.
+    const ALPHA: u64 = 0xff00_0000_ff00_0000;
+    let (groups, tail) = row.as_chunks::<32>();
+    groups.iter().all(|group| {
+        let words = group.as_chunks::<8>().0;
+        words.iter().fold(ALPHA, |a, &p| a & u64::from_le_bytes(p)) == ALPHA
+    }) && tail.chunks_exact(4).all(|p| p[3] == 255)
+}
+
 fn reduce(
     image: &RowImage<'_>,
     preserve_color_space: bool,
@@ -764,12 +794,15 @@ fn reduce(
             let width = image.width as usize;
             let mut packed = Vec::with_capacity(width.div_ceil(8) * image.height as usize);
             for row in data {
-                for group in row.chunks(8) {
-                    let mut byte = 0;
-                    for (i, v) in group.iter().enumerate() {
-                        byte |= (v & 1) << (7 - i);
-                    }
-                    packed.push(byte);
+                let (groups, tail) = row.as_chunks::<8>();
+                packed.extend(groups.iter().map(|&group| {
+                    // Each sample is 0 or 255. Gather its low bit into the
+                    // high byte, with the first pixel in the most significant bit.
+                    let bits = u64::from_le_bytes(group) & 0x0101_0101_0101_0101;
+                    (bits.wrapping_mul(0x8040_2010_0804_0201) >> 56) as u8
+                }));
+                if !tail.is_empty() {
+                    packed.push(pack_bilevel_byte(tail));
                 }
             }
             Some((ColorType::Grayscale, BitDepth::One, packed))
@@ -782,7 +815,7 @@ fn reduce(
                 channels
             };
             let pixels = data.iter().flat_map(|row| row.chunks_exact(step));
-            if channels == 4 && !pixels.clone().all(|p| p[3] == 255) {
+            if channels == 4 && !data.iter().all(|row| opaque_rgba(row)) {
                 return None;
             }
             if !preserve_color_space && pixels.clone().all(|p| p[0] == p[1] && p[1] == p[2]) {
@@ -1154,15 +1187,20 @@ fn compress(
         };
         compressor = Compressor::new(out, deflate_level, options);
         let mut filtered = Vec::with_capacity(row_len);
+        let mut previous = 0;
         row_ops::with_paeth!(|filter_paeth| {
             image.layout.try_visit_rows(image.rows, &above, |y, row, prev| {
                 filtered.clear();
                 if let Some(filter) = fixed {
                     append_fixed_row(&mut filtered, row, prev, bpp, filter);
                 } else if fast {
-                    append_scored_row::<true>(&mut filtered, y, row, prev, bpp, &filter_paeth);
+                    append_scored_row::<true>(
+                        &mut filtered, y, row, prev, bpp, &filter_paeth, &mut previous,
+                    );
                 } else {
-                    append_scored_row::<false>(&mut filtered, y, row, prev, bpp, &filter_paeth);
+                    append_scored_row::<false>(
+                        &mut filtered, y, row, prev, bpp, &filter_paeth, &mut previous,
+                    );
                 }
                 compressor.write(&filtered)
             })
@@ -1458,6 +1496,42 @@ mod tests {
                     expected
                 );
             }
+        }
+    }
+
+    #[test]
+    fn bilevel_reduction_preserves_bit_order_and_partial_bytes() {
+        let mut gray = Vec::new();
+        let mut packed = Vec::new();
+        for bits in 0..=u8::MAX {
+            for shift in (0..8).rev() {
+                gray.push(255 * ((bits >> shift) & 1));
+            }
+            gray.extend_from_slice(&[255, 0, 255]);
+            packed.extend_from_slice(&[bits, 0xa0]);
+        }
+        let encode = |depth, pixels: &[u8]| {
+            let format = PixelFormat::new(ColorType::Grayscale, depth, PixelLayout::Packed);
+            png_bytes(Encoder::from_buffer(11, 256, format, pixels, Level::Ultrafast)).unwrap()
+        };
+        assert_eq!(encode(BitDepth::Eight, &gray), encode(BitDepth::One, &packed));
+    }
+
+    #[test]
+    fn rgba_reduction_checks_every_alpha_including_the_tail() {
+        let format = PixelFormat::new(ColorType::Rgba, BitDepth::Eight, PixelLayout::Packed);
+        let color = |pixels: &[u8]| {
+            Encoder::from_buffer(33, 1, format, pixels, Level::Ultrafast)
+                .unwrap()
+                .output_info()
+                .color
+        };
+        let mut pixels = [10, 20, 30, 255].repeat(33);
+        assert_eq!(color(&pixels), ColorType::Rgb);
+        for i in (3..pixels.len()).step_by(4) {
+            pixels[i] = 254;
+            assert_eq!(color(&pixels), ColorType::Rgba);
+            pixels[i] = 255;
         }
     }
 

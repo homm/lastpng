@@ -51,6 +51,7 @@ mod scanline;
 pub mod internals {
     pub use super::checksum::adler32;
     pub use super::scanline::{Options as ScanlineOptions, compress_options};
+    pub use super::ultrafast::BLOCK_BYTES as ULTRAFAST_BLOCK_BYTES;
 }
 
 /// Presets in increasing order of compression effort.
