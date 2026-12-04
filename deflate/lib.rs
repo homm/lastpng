@@ -219,7 +219,7 @@ impl<W: Write> Standard<W> {
         let mut distances = [0; 4];
         let mut distance_count = 0;
         for distance in config.extra_distances {
-            // Only Balance lacks an implicit distance-one probe.
+            // Only Balance needs a hint to cover distance one.
             if !(1..=32768).contains(&distance)
                 || (distance == 1 && !matches!(level, Level::Balance))
                 || distances[..distance_count].contains(&distance)

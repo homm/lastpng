@@ -385,9 +385,19 @@ fn price_inner<const FLAT: bool>(
     }
     let mut costs = vec![0u32; raw.len() + 1];
     let mut chosen = vec![Match::default(); raw.len()];
-    // All distances share the same length and suffix costs. Cache the best
-    // length up to each limit so overlapping candidates only scan it once.
-    let mut prefix = [(u32::MAX, 0u16); 259];
+    // Above 256, each group of 128 consecutive distances shares a slot.
+    let mut by_distance = [0u32; 512];
+    for (i, cost) in by_distance.iter_mut().enumerate() {
+        let d = if i < 256 { i } else { (i - 256) << 7 };
+        *cost = distance_cost[distance_slot((d + 1) as u16)];
+    }
+    let distance_bits_for = |distance: u16| {
+        let d = usize::from(distance) - 1;
+        by_distance[if d < 256 { d } else { 256 + (d >> 7) }]
+    };
+    // All distances share length and suffix costs. Cache the minimum up to
+    // each limit so overlapping candidates only scan it once.
+    let mut prefix = [u32::MAX; 259];
     let matches = &matches[..raw.len()];
     let extra = extra.map(|m| &m[..raw.len()]);
     let alternatives =
@@ -430,7 +440,7 @@ fn price_inner<const FLAT: bool>(
                     length = n;
                 }
             }
-            let cost = min + distance_cost[distance_slot(m.distance)];
+            let cost = min + distance_bits_for(m.distance);
             if cost <= best {
                 best = cost;
                 chosen[at] = Match {
@@ -441,7 +451,9 @@ fn price_inner<const FLAT: bool>(
             costs[at] = best;
             continue;
         }
-        let mut cheapest = (u32::MAX, 0u16);
+        let mut best_match = u32::MAX;
+        let mut winner = Match::default();
+        let mut cheapest = u32::MAX;
         // Later candidates win ties. In reverse order a longer match with
         // an equal or cheaper distance covers every length of a shorter one.
         let mut covered = (0, u32::MAX);
@@ -452,7 +464,7 @@ fn price_inner<const FLAT: bool>(
             if limit < 3 {
                 continue;
             }
-            let distance_bits = distance_cost[distance_slot(m.distance)];
+            let distance_bits = distance_bits_for(m.distance);
             if limit <= covered.0 && distance_bits >= covered.1 {
                 continue;
             }
@@ -466,36 +478,34 @@ fn price_inner<const FLAT: bool>(
                         .zip(&costs[at + 3..=at + limit])
                         .map(|(length, suffix)| length + suffix);
                     let min = sums.min().unwrap();
-                    // Only the cost is needed during the backward pass. Resolve
-                    // the winning length for positions visited during traceback.
-                    prefix[limit] = (min, limit as u16);
+                    prefix[limit] = min;
                     long_limit = limit;
                 }
             } else if priced < limit {
                 let start = priced + 1;
-                for (i, ((&length, &suffix), slot)) in length_cost[start..=limit]
+                for ((&length, &suffix), slot) in length_cost[start..=limit]
                     .iter()
                     .zip(&costs[at + start..=at + limit])
                     .zip(&mut prefix[start..=limit])
-                    .enumerate()
                 {
-                    let cost = length + suffix;
-                    if cost <= cheapest.0 {
-                        cheapest = (cost, (start + i) as u16);
-                    }
+                    cheapest = cheapest.min(length + suffix);
                     *slot = cheapest;
                 }
                 priced = limit;
             }
-            let (cost, len) = prefix[limit];
-            let cost = cost + distance_bits;
-            if cost < best || (cost == best && chosen[at].len == 0) {
-                best = cost;
-                chosen[at] = Match {
-                    len,
+            let cost = prefix[limit] + distance_bits;
+            if cost < best_match {
+                best_match = cost;
+                winner = Match {
+                    len: limit as u16,
                     distance: m.distance,
                 };
             }
+        }
+        // A match wins a tie with a literal.
+        if best_match <= best {
+            best = best_match;
+            chosen[at] = winner;
         }
         costs[at] = best;
     }
@@ -503,8 +513,10 @@ fn price_inner<const FLAT: bool>(
     let mut at = 0;
     while at < raw.len() {
         let Match { mut len, distance } = chosen[at];
-        if len >= 48 {
-            let target = costs[at] - distance_cost[distance_slot(distance)];
+        // The stored length is exact or an upper bound. Search downward only
+        // at visited positions so equal costs retain the longest match.
+        if len != 0 {
+            let target = costs[at] - distance_bits_for(distance);
             while length_cost[usize::from(len)] + costs[at + usize::from(len)] != target {
                 len -= 1;
             }
@@ -944,6 +956,9 @@ impl Parser {
         let dual = refine & DUAL != 0;
         let tree = refine & TREE != 0;
         let short_chain = refine & SHORT_CHAIN != 0;
+        // The nearest triple already covers distance one. With a short chain,
+        // its explicit position after the chain still breaks ties.
+        let probe_one = (!dual || short_chain).then_some(1);
         let hash_shift = if refine & WIDE != 0 { 14 } else { 16 };
         let initial = (refine >> 17) & 7;
         let seed_min = match initial {
@@ -1133,7 +1148,7 @@ impl Parser {
                 }
             }
             let closest_len = usize::from(best.len);
-            for distance in std::iter::once(1).chain(extra_distances.iter().copied()) {
+            for distance in probe_one.into_iter().chain(extra_distances.iter().copied()) {
                 if refine & SPECIAL == 0 && usize::from(best.len) == limit {
                     break;
                 }
