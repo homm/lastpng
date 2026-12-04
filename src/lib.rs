@@ -1747,7 +1747,7 @@ mod tests {
     }
 
     #[test]
-    fn max_effort_uses_the_embedded_filters_on_mixed_rows() {
+    fn max_effort_selects_filters_on_mixed_rows() {
         let pixels: Vec<u8> = (0..32)
             .flat_map(|y| {
                 (0..96).map(move |x| match y {
@@ -1783,12 +1783,16 @@ mod tests {
         };
         let expected = deflate::filtered::compress(&rows, deflate::filtered::Level::MaxEffort, options);
         assert_eq!(idat, expected);
+        let mut reader = png::Decoder::new(std::io::Cursor::new(&png)).read_info().unwrap();
+        let mut decoded = vec![0; reader.output_buffer_size().unwrap()];
+        reader.next_frame(&mut decoded).unwrap();
+        assert_eq!(decoded, pixels);
         let filters: Vec<_> = rows.chunks_exact(97).map(|row| row[0]).collect();
         assert_eq!(
             filters,
             [
-                0, 4, 0, 4, 0, 4, 0, 4, 1, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 1, 2,
-                1, 2, 1, 2
+                0, 4, 0, 4, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1,
+                1, 4, 4, 4, 4, 4, 4, 4, 1, 1, 1, 1, 1, 1, 1, 1
             ]
         );
     }

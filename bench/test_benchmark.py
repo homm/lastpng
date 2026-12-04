@@ -4,7 +4,9 @@ from pathlib import Path
 import shlex
 import sqlite3
 import tempfile
+import threading
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import benchmark
@@ -12,6 +14,50 @@ from zlib_ng import zlib_ng
 
 
 class EncoderSelectionTests(unittest.TestCase):
+    def test_cpu_samples_keep_each_worker_phase_and_run(self):
+        db = sqlite3.connect(':memory:')
+        db.execute(benchmark.SERIES_SCHEMA)
+        durations = []
+        def measure(seconds):
+            durations.append(seconds)
+            return SimpleNamespace(iterations=30, elapsed_ns=int(seconds * 1e9))
+        native = SimpleNamespace(measure_cpu=measure)
+        with benchmark.ThreadPoolExecutor(2) as pool:
+            for run, phase in [(1, 'start'), (1, 'end'), (2, 'start')]:
+                durations.clear()
+                samples = benchmark.queue_cpu(pool, native, 2, startup=phase == 'start')
+                rate = benchmark.record_cpu(db, samples, [1, 2], run, phase)
+                self.assertEqual(durations, [0.5, 0.5, 1, 1] if phase == 'start' else [1, 1])
+                self.assertEqual(rate, 30)
+        rows = db.execute("""SELECT series_id, run_ns, phase, count(*),
+                             sum(iterations), sum(elapsed_ns) FROM cpu_samples
+                             GROUP BY series_id, run_ns, phase""").fetchall()
+        self.assertCountEqual(rows, [(sid, run, phase, 2, 60, 2_000_000_000)
+                                     for sid in (1, 2)
+                                     for run, phase in [(1, 'start'), (1, 'end'), (2, 'start')]])
+        db.close()
+
+    def test_tail_samples_can_finish_on_one_thread_while_another_is_busy(self):
+        db = sqlite3.connect(':memory:')
+        db.execute(benchmark.SERIES_SCHEMA)
+        release = threading.Event()
+        counts = iter([10, 30])
+        native = SimpleNamespace(measure_cpu=lambda seconds: SimpleNamespace(
+            iterations=next(counts), elapsed_ns=1_000_000_000))
+        with benchmark.ThreadPoolExecutor(2) as pool:
+            busy = pool.submit(release.wait)
+            try:
+                samples = benchmark.queue_cpu(pool, native, 2, startup=False)
+                for future in samples:
+                    future.result(timeout=5)
+                self.assertFalse(busy.done())
+                self.assertEqual(benchmark.record_cpu(db, samples, [1], 1, 'end'), 20)
+            finally:
+                release.set()
+        self.assertEqual(db.execute('SELECT count(*), count(DISTINCT worker) FROM cpu_samples').fetchone(),
+                         (2, 1))
+        db.close()
+
     def test_repeat_options_are_rejected_before_loading_native_libraries(self):
         for option in ('--repeats', '--repeat-max-mb'):
             with self.subTest(option=option), \
@@ -34,17 +80,6 @@ class EncoderSelectionTests(unittest.TestCase):
                     benchmark.main()
                 self.assertEqual(caught.exception.code, 2)
                 self.assertIn('use a positive worker count', stderr.getvalue())
-                ffi.assert_not_called()
-
-    def test_invalid_warmup_fails_before_loading_native_libraries(self):
-        for value in ('-1', 'nan', 'inf'):
-            with self.subTest(value=value), \
-                    patch('sys.argv', ['benchmark.py', '/tmp/unused.sqlite', '--warmup', value]), \
-                    patch('sys.stderr', new_callable=io.StringIO), \
-                    patch.object(benchmark, 'FFI') as ffi:
-                with self.assertRaises(SystemExit) as caught:
-                    benchmark.main()
-                self.assertEqual(caught.exception.code, 2)
                 ffi.assert_not_called()
 
     @unittest.skipUnless(hasattr(argparse.HelpFormatter, '_set_color'), 'requires argparse color support')

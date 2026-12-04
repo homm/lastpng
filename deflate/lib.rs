@@ -51,6 +51,7 @@ mod scanline;
 /// and pin the exact crate version when using it.
 #[cfg(feature = "internals")]
 pub mod internals {
+    pub use super::parse::band_probe::BandProbe;
     #[cfg(target_arch = "x86_64")]
     pub use super::x86::{Backend, backend};
     pub use super::checksum::adler32;

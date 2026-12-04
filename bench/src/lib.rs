@@ -13,16 +13,61 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 mod native;
 mod verify;
 
+#[repr(C)]
+pub struct CpuSample {
+    iterations: u64,
+    elapsed_ns: u64,
+}
+
+// Keep this workload independent of the encoders. Change its version in
+// benchmark.py if the input or the work per iteration changes.
 #[unsafe(no_mangle)]
-pub extern "C" fn warmup_cpu(seconds: f64) {
+pub extern "C" fn measure_cpu(seconds: f64) -> CpuSample {
+    let mut data = vec![0u8; 128 * 1024];
+    let mut seed = 1u32;
+    for i in 0..data.len() {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        data[i] = match (i / 4096) % 4 {
+            0 => (seed >> 24) as u8,
+            1 if i % 37 != 0 => data[i - 4096],
+            2 => (i / 32) as u8,
+            _ => (seed >> 29) as u8,
+        };
+    }
+    let mut heads = vec![u32::MAX; 32768];
+    let mut iterations = 0;
     let start = Instant::now();
-    let mut data = [1u64; 1024];
-    while start.elapsed().as_secs_f64() < seconds {
-        for value in std::hint::black_box(&mut data) {
-            *value = value.wrapping_mul(6364136223846793005).rotate_left(13);
+    loop {
+        heads.fill(u32::MAX);
+        let mut counts = [0u32; 512];
+        let mut i = 0;
+        while i + 2 < data.len() {
+            let word = u32::from_le_bytes([data[i], data[i + 1], data[i + 2], 0]);
+            let key = (word.wrapping_mul(0x1e35a7bd) >> 17) as usize;
+            let prev = heads[key] as usize;
+            heads[key] = i as u32;
+            let mut len = 0;
+            if i.wrapping_sub(prev) <= 32768 {
+                let limit = (data.len() - i).min(258);
+                while len < limit && data[prev + len] == data[i + len] {
+                    len += 1;
+                }
+            }
+            if len >= 3 {
+                counts[256 + len - 3] += 1;
+                i += len;
+            } else {
+                counts[data[i] as usize] += 1;
+                i += 1;
+            }
+        }
+        std::hint::black_box(&counts);
+        iterations += 1;
+        let elapsed = start.elapsed();
+        if elapsed.as_secs_f64() >= seconds {
+            return CpuSample { iterations, elapsed_ns: elapsed.as_nanos() as u64 };
         }
     }
-    std::hint::black_box(data);
 }
 
 // Preserve the wire representation of tRNS, including 16-bit keys for low-depth inputs.

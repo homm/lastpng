@@ -105,7 +105,9 @@ The listing shows completed, successful, unsupported, failed and missing measure
 
 Timing includes encoder setup, internal transformations, compression and output allocation. Input reading, preparation and verification are excluded; **ZopfliPNG also times PNG decoding**. Every attempt is pixel-verified: dimensions and alpha must match; RGB must match at nonzero alpha for PNG and WebP, everywhere for other formats.
 
-The CPU warms up for one second on all workers before measurements. Warmup time is excluded from results; use `--warmup SECONDS` to change the duration or `--warmup 0` to disable it.
+All workers warm up for 0.5 seconds using the CPU control workload. Once all workers finish warming up, they start a separate one-second measurement together. Only the measurement is recorded. Immediately after submitting the last encoding batch, the benchmark queues one more one-second control task per worker without another warmup. Free threads can run several samples while other threads finish encoding. Neither phase counts toward encoding time. Each lz-v1 iteration scans the same 128 KiB synthetic input, looking up matches in a 32 KiB window and counting literals and match lengths.
+
+`--list` shows mean iterations per second per sample and the change from start to end. Compare runs with the same workload, CPU, build settings and worker count. Encoding times are never rescaled. SQLite table `cpu_samples` stores iterations and elapsed_ns per series, run_ns, phase and worker (OS thread ID, not a pinned core). Presets measured together share the same samples. Resuming adds a run; overwriting replaces that series' samples. An interrupted run can have only start samples.
 
 Encoding is measured twice only when the first attempt takes less than 100 ms. The fastest verified attempt supplies both time and size.
 

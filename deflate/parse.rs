@@ -1,3 +1,7 @@
+#[cfg(feature = "internals")]
+#[path = "band_probe.rs"]
+pub(super) mod band_probe;
+
 use super::flags::*;
 use super::bitstream::{
     Block, DISTANCE_EXTRA, LENGTH_EXTRA, Token, code_lengths, distance_slot, frequencies,

@@ -625,15 +625,11 @@ fn refine_bands(
     filtered: &mut [u8],
     filter_paeth: &impl Fn(&[u8], &[u8], &[u8], &[u8], &mut [u8]),
 ) {
-    let Some(mut probe) = crate::row_deflate::FilterProbe::with_effort(5) else {
-        return;
-    };
-    let Some(mut trials) = crate::deflate::DeflateTrials::new() else {
-        return;
-    };
+    use lastpng_deflate::internals::BandProbe;
+    let mut trials = BandProbe::new();
     let stride = bytes + 1;
+    let hints = [stride, bpp];
     let rows = (512 * 1024 / stride).max(1);
-    let history = (7 * stride).min(32_768);
     let rgba = image.color == ColorType::Rgba && image.depth == crate::BitDepth::Eight;
     let mut planes = vec![0; 5 * stride];
     for (f, plane) in planes.chunks_exact_mut(stride).enumerate() {
@@ -654,6 +650,7 @@ fn refine_bands(
         }
         plain.clear();
         trial.clear();
+        let mut trial_size = 0;
         let mut use_previous = true;
         image.layout.visit_rows(input, &[], |_, raw, above| {
             let above = if use_previous { &previous } else { above };
@@ -667,25 +664,15 @@ fn refine_bands(
                 }
             }
             plain.extend_from_slice(&planes[..stride]);
-            let prefix = &trial[trial.len().saturating_sub(history)..];
-            let mut best = 0;
-            if let Some(mut checkpoint) = trials.checkpoint(prefix, stride) {
-                let mut size = usize::MAX;
-                for (f, plane) in planes.chunks_exact(stride).enumerate() {
-                    if let Some(n) = checkpoint.compressed_size(plane) && n < size {
-                        best = f;
-                        size = n;
-                    }
-                }
-            }
-            trial.extend_from_slice(&planes[best * stride..(best + 1) * stride]);
+            // The last row already scored the complete winning band.
+            let (best, size) = trials.append_best(&mut trial, &planes, stride, &hints);
+            trial_size = size;
             if use_previous {
                 previous.copy_from_slice(&recon[best * bytes..(best + 1) * bytes]);
             }
         });
-        let original = probe.compressed_size(current);
-        let plain_size = probe.compressed_size(&plain);
-        let trial_size = probe.compressed_size(&trial);
+        let original = trials.band_bytes(current, &hints);
+        let plain_size = trials.band_bytes(&plain, &hints);
         // Require a margin because the probe uses a different parser.
         if plain_size.min(trial_size) + (original / 100).max(12) < original {
             current.copy_from_slice(if plain_size <= trial_size { &plain } else { &trial });
