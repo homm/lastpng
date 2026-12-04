@@ -1,0 +1,28 @@
+# lastpng-deflate
+
+Compress bytes into a zlib stream with optional match-distance hints.
+The crate has no PNG dependency.
+
+```rust
+use lastpng_deflate::{Compressor, Level, Options};
+
+let mut encoder = Compressor::new(Vec::new(), Level::Balance, Options::default());
+encoder.write(b"first chunk")?;
+encoder.write(b"second chunk")?;
+let compressed = encoder.finish()?;
+# Ok::<(), std::io::Error>(())
+```
+
+For a single slice, use `compress(input, level, options)`.
+
+## Internal API
+
+The optional `internals` feature exposes `internals::ScanlineOptions` and
+`internals::compress_options`. These internal APIs can
+change or disappear in any release, including patch releases. Pin the
+exact version if you depend on them.
+
+```toml
+[dependencies]
+lastpng-deflate = { version = "=0.1.0", features = ["internals"] }
+```

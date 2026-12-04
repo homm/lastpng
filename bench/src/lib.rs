@@ -85,11 +85,11 @@ fn encode(encoder: &str, preset: &str, image: &mut Prepared) -> Result<(i64, Vec
     match encoder {
         "lastpng" => {
             let level = match preset {
-                "1" => lastpng::Level::Fastest,
+                "1" => lastpng::Level::Ultrafast,
                 "2" => lastpng::Level::Fast,
-                "3" => lastpng::Level::Balanced,
+                "3" => lastpng::Level::Balance,
                 "4" => lastpng::Level::High,
-                "5" => lastpng::Level::Higher,
+                "5" => lastpng::Level::Extra,
                 "6" => lastpng::Level::MaxEffort,
                 _ => return Err("unknown LastPNG level".into()),
             };
@@ -99,8 +99,8 @@ fn encode(encoder: &str, preset: &str, image: &mut Prepared) -> Result<(i64, Vec
                 w,
                 h,
                 lastpng::PixelFormat {
-                    color: frame.color_type,
-                    depth: frame.bit_depth,
+                    color: lastpng::ColorType::from_u8(frame.color_type as u8).unwrap(),
+                    depth: lastpng::BitDepth::from_u8(frame.bit_depth as u8).unwrap(),
                     layout: lastpng::PixelLayout::Packed,
                     palette,
                     transparency: trns,

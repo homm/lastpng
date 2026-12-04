@@ -1,5 +1,5 @@
 //! A single fixed-Huffman block for short filtered streams.
-use adler2::adler32_slice;
+use lastpng_deflate::internals::adler32;
 
 struct Bits {
     bytes: Vec<u8>,
@@ -113,7 +113,7 @@ pub(super) fn compress(data: &[u8], row_bytes: usize, bpp: usize) -> Vec<u8> {
         bits.bytes.extend_from_slice(data);
     }
     bits.bytes
-        .extend_from_slice(&adler32_slice(data).to_be_bytes());
+        .extend_from_slice(&adler32(data).to_be_bytes());
     bits.bytes
 }
 
@@ -159,7 +159,7 @@ mod tests {
                 bits.bytes.push(bits.pending as u8);
             }
             bits.bytes
-                .extend_from_slice(&adler32_slice(&plain).to_be_bytes());
+                .extend_from_slice(&adler32(&plain).to_be_bytes());
             let actual = decompress_to_vec_zlib_with_limit(&bits.bytes, plain.len()).unwrap();
             assert_eq!(plain, actual);
         }

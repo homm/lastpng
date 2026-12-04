@@ -4,11 +4,11 @@ LastPNG automatically chooses the palette, bit depth, and color type to save spa
 
 | Preset | Rust level | When to use it |
 |---:|---|---|
-| 1 | `Fastest` | Minimize encoding time. |
+| 1 | `Ultrafast` | Minimize encoding time. |
 | 2 | `Fast` | Favor speed while producing smaller files than level 1 on this corpus. |
-| 3 | `Balanced` | Start here for a balance between encoding time and file size. |
+| 3 | `Balance` | Start here for a balance between encoding time and file size. |
 | 4 | `High` | Favor smaller files over encoding speed. |
-| 5 | `Higher` | Use for offline encoding when file size matters more than speed. |
+| 5 | `Extra` | Use for offline encoding when file size matters more than speed. |
 | 6 | `MaxEffort` | **Experimental, still in early development.** Smallest LastPNG output on this corpus. |
 
 ## Full-corpus comparison
@@ -86,7 +86,7 @@ use std::fs::File;
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let pixels = [255, 0, 0, 0, 128, 255];
     let format = PixelFormat::new(ColorType::Rgb, BitDepth::Eight, PixelLayout::Packed);
-    let encoder = Encoder::from_buffer(2, 1, format, &pixels, Level::Balanced)?;
+    let encoder = Encoder::from_buffer(2, 1, format, &pixels, Level::Balance)?;
     encoder.write_png(File::create("output.png")?)?;
     Ok(())
 }
@@ -101,7 +101,7 @@ use std::fs::File;
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let rows: &[&[u8]] = &[&[255, 0, 0, 255], &[0, 128, 255, 128]];
     let format = PixelFormat::new(ColorType::Rgba, BitDepth::Eight, PixelLayout::Packed);
-    let encoder = Encoder::from_rows(1, 2, format, rows, Level::Balanced)?;
+    let encoder = Encoder::from_rows(1, 2, format, rows, Level::Balance)?;
     encoder.write_png(File::create("output.png")?)?;
     Ok(())
 }

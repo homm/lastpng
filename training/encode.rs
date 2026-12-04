@@ -1,7 +1,7 @@
 //! Encode one corpus PNG through the production level 6 entry point.
 // Use the library's internal scorer with a checkpoint selected at runtime.
 mod capture;
-#[allow(dead_code)]
+#[allow(dead_code, unused_imports)]
 #[path = "../src/lib.rs"]
 mod encoder;
 use encoder::*;
@@ -25,6 +25,8 @@ fn chunk<'a>(png: &'a [u8], name: &[u8; 4]) -> Option<&'a [u8]> {
 }
 
 fn visible_pixels(png: &[u8]) -> Result<(u32, u32, Vec<[u16; 4]>), Box<dyn Error>> {
+    use png::ColorType;
+
     let mut decoder = png::Decoder::new(std::io::Cursor::new(png));
     decoder.set_transformations(png::Transformations::EXPAND);
     decoder.set_limits(png::Limits { bytes: 512 << 20 });
@@ -84,8 +86,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut pixels = vec![0; reader.output_buffer_size().ok_or("invalid dimensions")?];
     let frame = reader.next_frame(&mut pixels)?;
     let format = PixelFormat {
-        color: frame.color_type,
-        depth: frame.bit_depth,
+        color: ColorType::from_u8(frame.color_type as u8).unwrap(),
+        depth: BitDepth::from_u8(frame.bit_depth as u8).unwrap(),
         layout: PixelLayout::Packed,
         palette: chunk(&input, b"PLTE"),
         transparency: chunk(&input, b"tRNS"),

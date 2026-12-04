@@ -531,7 +531,17 @@ def main():
                         help="select encoders and optional presets (repeatable; default: eight PNG encoders)\n" + PRESET_HELP)
     parser.add_argument("--overwrite", action="store_true", help="clear entire selected encoder/preset series before measuring")
     parser.add_argument("--resume", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--deflate-inputs", type=Path, help="frozen filtered scanlines for compression-only research")
+    parser.add_argument("--deflate-configs", type=Path, help="JSON compressor configurations for frozen scanlines")
+    parser.add_argument("--deflate-seconds", type=float,
+                        help="optional summed compression time budget per configuration")
     args = parser.parse_args()
+    if args.deflate_inputs is not None:
+        if args.deflate_configs is None or args.manifest is None:
+            parser.error("--deflate-inputs requires --deflate-configs and --manifest")
+        from deflate_research import run
+        run(args)
+        return
     if args.workers < 1:
         parser.error("use a positive worker count")
     if not math.isfinite(args.warmup) or args.warmup < 0:

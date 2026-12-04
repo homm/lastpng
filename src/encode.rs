@@ -6,6 +6,16 @@ use std::borrow::Cow;
 use std::error::Error;
 use std::io::Write;
 
+fn write_chunk(out: &mut impl Write, kind: &[u8; 4], data: &[u8]) -> std::io::Result<()> {
+    let mut crc = crc32fast::Hasher::new();
+    crc.update(kind);
+    crc.update(data);
+    out.write_all(&(data.len() as u32).to_be_bytes())?;
+    out.write_all(kind)?;
+    out.write_all(data)?;
+    out.write_all(&crc.finalize().to_be_bytes())
+}
+
 struct Input<'a> {
     width: u32,
     height: u32,
@@ -147,48 +157,43 @@ impl<'a> Encoder<'a> {
 
     pub(crate) fn write_png_with_model(
         self,
-        out: impl Write,
+        mut out: impl Write,
         model: impl FnOnce(&RowImage<'_>, &RowImage<'_>, usize, usize) -> Option<Vec<u8>>,
     ) -> Result<(), Box<dyn Error>> {
-        let mut enc = png::Encoder::new(out, self.info.width, self.info.height);
-        enc.set_color(self.info.color);
-        enc.set_depth(self.info.depth);
-        if let Some(p) = &self.info.palette {
-            enc.set_palette(p.as_slice());
-        }
-        if let Some(t) = &self.info.transparency {
-            enc.set_trns(t.as_slice());
-        }
-        let mut writer = enc.write_header()?;
-        let compressed = self.compress(model)?;
-        for chunk in compressed.chunks(i32::MAX as usize) {
-            writer.write_chunk(png::chunk::IDAT, chunk)?;
-        }
-        writer.finish()?;
+        out.write_all(b"\x89PNG\r\n\x1a\n")?;
+        let mut header = [0u8; 13];
+        header[..4].copy_from_slice(&self.info.width.to_be_bytes());
+        header[4..8].copy_from_slice(&self.info.height.to_be_bytes());
+        header[8] = self.info.depth as u8;
+        header[9] = self.info.color as u8;
+        // Compression, filtering and interlace methods are all zero.
+        write_chunk(&mut out, b"IHDR", &header)?;
+        self.write_image_chunks_with_model(&mut out, model)?;
+        write_chunk(&mut out, b"IEND", &[])?;
+        out.flush()?;
         Ok(())
     }
 
     /// Write optional PLTE and tRNS followed by consecutive IDAT chunks, with framing and CRCs.
     /// The caller writes the signature, IHDR, ancillary metadata and IEND.
     pub fn write_image_chunks(self, mut out: impl Write) -> Result<(), Box<dyn Error>> {
-        let mut write_chunk = |kind: &[u8; 4], data: &[u8]| -> std::io::Result<()> {
-            let mut crc = crc32fast::Hasher::new();
-            crc.update(kind);
-            crc.update(data);
-            out.write_all(&(data.len() as u32).to_be_bytes())?;
-            out.write_all(kind)?;
-            out.write_all(data)?;
-            out.write_all(&crc.finalize().to_be_bytes())
-        };
+        self.write_image_chunks_with_model(&mut out, row_model::compress)
+    }
+
+    fn write_image_chunks_with_model(
+        self,
+        out: &mut impl Write,
+        model: impl FnOnce(&RowImage<'_>, &RowImage<'_>, usize, usize) -> Option<Vec<u8>>,
+    ) -> Result<(), Box<dyn Error>> {
         if let Some(palette) = &self.info.palette {
-            write_chunk(b"PLTE", palette)?;
+            write_chunk(out, b"PLTE", palette)?;
         }
         if let Some(transparency) = &self.info.transparency {
-            write_chunk(b"tRNS", transparency)?;
+            write_chunk(out, b"tRNS", transparency)?;
         }
-        let compressed = self.compress(row_model::compress)?;
+        let compressed = self.compress(model)?;
         for data in compressed.chunks(i32::MAX as usize) {
-            write_chunk(b"IDAT", data)?;
+            write_chunk(out, b"IDAT", data)?;
         }
         Ok(())
     }

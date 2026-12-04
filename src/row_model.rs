@@ -731,7 +731,7 @@ fn compress_with_paeth<S: Scorer>(
         previous_hidden = hidden;
     });
     drop(dict);
-    crate::row_deflate::compress(&filtered, stride, 11).ok()
+    Some(super::compress_idat(&filtered, stride, super::Level::MaxEffort))
 }
 
 #[cfg(test)]

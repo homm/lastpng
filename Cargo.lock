@@ -69,11 +69,18 @@ dependencies = [
 name = "lastpng"
 version = "0.3.0"
 dependencies = [
- "adler2",
  "cc",
  "crc32fast",
+ "lastpng-deflate",
  "miniz_oxide 0.9.1",
  "png",
+]
+
+[[package]]
+name = "lastpng-deflate"
+version = "0.1.0"
+dependencies = [
+ "miniz_oxide 0.9.1",
 ]
 
 [[package]]

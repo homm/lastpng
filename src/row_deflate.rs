@@ -1,24 +1,11 @@
 use std::{ffi::c_void, ptr::NonNull};
 
 unsafe extern "C" {
-    fn lastpng_adler32(initial: u32, src: *const u8, len: usize) -> u32;
     fn lastpng_alloc_compressor(effort: std::ffi::c_int) -> *mut c_void;
     fn lastpng_free_compressor(compressor: *mut c_void);
     fn lastpng_probe_size(compressor: *mut c_void, src: *const u8, len: usize) -> usize;
-    fn lastpng_row_bound(len: usize) -> usize;
-    fn lastpng_compress_rows(
-        effort: std::ffi::c_int,
-        src: *const u8,
-        len: usize,
-        stride: usize,
-        dst: *mut u8,
-        capacity: usize,
-    ) -> usize;
 }
 
-pub(super) fn adler32(initial: u32, data: &[u8]) -> u32 {
-    unsafe { lastpng_adler32(initial, data.as_ptr(), data.len()) }
-}
 pub(super) struct FilterProbe {
     compressor: NonNull<c_void>,
 }
@@ -40,11 +27,24 @@ impl Drop for FilterProbe {
     }
 }
 
+// Training, research and tests still use the native encoder as a reference.
+#[allow(dead_code)]
 pub(crate) fn compress(
     filtered: &[u8],
     row_bytes: usize,
     effort: i32,
 ) -> Result<Vec<u8>, &'static str> {
+    unsafe extern "C" {
+        fn lastpng_row_bound(len: usize) -> usize;
+        fn lastpng_compress_rows(
+            effort: std::ffi::c_int,
+            src: *const u8,
+            len: usize,
+            stride: usize,
+            dst: *mut u8,
+            capacity: usize,
+        ) -> usize;
+    }
     // The bound is computed for this exact input length. Both slices stay
     // alive for the synchronous call, and C owns its per-call compressor.
     let mut output = vec![0; unsafe { lastpng_row_bound(filtered.len()) }];
