@@ -254,6 +254,67 @@ fn price<const FLAT: bool>(
     prior: f64,
     initial: u32,
 ) -> Vec<Token> {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: The shared backend checks the corresponding CPU feature.
+    unsafe {
+        match super::x86::backend() {
+            super::x86::Backend::Avx2 => {
+                return price_avx2::<FLAT>(
+                    raw, matches, extra, alternatives, seed, pricing, prior, initial,
+                );
+            }
+            super::x86::Backend::Sse41 => {
+                return price_sse41::<FLAT>(
+                    raw, matches, extra, alternatives, seed, pricing, prior, initial,
+                );
+            }
+            super::x86::Backend::Scalar => {}
+        }
+    }
+    price_inner::<FLAT>(raw, matches, extra, alternatives, seed, pricing, prior, initial)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn price_avx2<const FLAT: bool>(
+    raw: &[u8],
+    matches: &[Match],
+    extra: Option<&[Match]>,
+    alternatives: Option<(&Alternatives, usize)>,
+    seed: &[Token],
+    pricing: Pricing<'_>,
+    prior: f64,
+    initial: u32,
+) -> Vec<Token> {
+    price_inner::<FLAT>(raw, matches, extra, alternatives, seed, pricing, prior, initial)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
+unsafe fn price_sse41<const FLAT: bool>(
+    raw: &[u8],
+    matches: &[Match],
+    extra: Option<&[Match]>,
+    alternatives: Option<(&Alternatives, usize)>,
+    seed: &[Token],
+    pricing: Pricing<'_>,
+    prior: f64,
+    initial: u32,
+) -> Vec<Token> {
+    price_inner::<FLAT>(raw, matches, extra, alternatives, seed, pricing, prior, initial)
+}
+
+#[inline(always)]
+fn price_inner<const FLAT: bool>(
+    raw: &[u8],
+    matches: &[Match],
+    extra: Option<&[Match]>,
+    alternatives: Option<(&Alternatives, usize)>,
+    seed: &[Token],
+    pricing: Pricing<'_>,
+    prior: f64,
+    initial: u32,
+) -> Vec<Token> {
     let (mut lit, mut dist) = if initial == 1 || initial == 2 {
         let mut lit = [0; 286];
         lit[256] = 1;

@@ -8,7 +8,7 @@ pub fn adler32(bytes: &[u8]) -> u32 {
     state.checksum()
 }
 
-pub(super) struct Adler32(u32);
+pub(super) struct Adler32(pub(super) u32);
 
 impl Adler32 {
     pub fn new() -> Self {
@@ -51,6 +51,8 @@ impl Adler32 {
         } else {
             bytes
         };
+        #[cfg(target_arch = "x86_64")]
+        let bytes = self.write_x86(bytes);
         if !bytes.is_empty() {
             self.write_scalar(bytes);
         }
@@ -185,7 +187,7 @@ fn incremental_checksum_matches_scalar_at_vector_and_batch_edges() {
     let mut actual = Adler32::new();
     let mut scalar = Adler32::new();
     let (mut a, mut b) = (1u32, 0u32);
-    for len in (0..=128).chain([4095, 4096, 4097, 5503, 5504, 5505, 5551, 5552, 5553, 131072]) {
+    for len in (0..=128).chain([4095, 4096, 4097, 5503, 5504, 5505, 5535, 5536, 5537, 5551, 5552, 5553, 131072]) {
         for bytes in [vec![255; len], (0..len).map(|i| i as u8).collect()] {
             actual.write_slice(&bytes);
             scalar.write_scalar(&bytes);

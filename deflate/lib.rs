@@ -4,6 +4,8 @@ use std::io::{self, Write};
 
 mod bitstream;
 mod checksum;
+#[cfg(target_arch = "x86_64")]
+mod x86;
 use checksum::Adler32;
 mod parse;
 mod ultrafast;
@@ -49,6 +51,8 @@ mod scanline;
 /// and pin the exact crate version when using it.
 #[cfg(feature = "internals")]
 pub mod internals {
+    #[cfg(target_arch = "x86_64")]
+    pub use super::x86::{Backend, backend};
     pub use super::checksum::adler32;
     pub use super::scanline::{Options as ScanlineOptions, compress_options};
     pub use super::ultrafast::BLOCK_BYTES as ULTRAFAST_BLOCK_BYTES;
