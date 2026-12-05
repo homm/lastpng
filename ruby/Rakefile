@@ -1,0 +1,31 @@
+# frozen_string_literal: true
+
+require_relative "ext/lastpng/vendor_crate"
+
+# The gem compiles the repository crate, so copy it into the extension before
+# the gemspec lists files. In an unpacked source gem the copy already exists.
+LastPNGVendor.copy
+
+require "bundler/gem_tasks"
+require "rake/testtask"
+require "rb_sys/extensiontask"
+
+desc "Copy the LastPNG crate from the repository root into ext/lastpng/vendor"
+task(:vendor) { LastPNGVendor.copy }
+
+GEMSPEC = Gem::Specification.load(File.expand_path("lastpng.gemspec", __dir__))
+
+RbSys::ExtensionTask.new("lastpng_ruby", GEMSPEC) do |ext|
+  ext.lib_dir = "lib/lastpng"
+  # Precompiled gems need none of the Rust or C sources.
+  ext.cross_compiling { |spec| spec.files.reject! { |path| path.start_with?("ext/") } }
+end
+
+Rake::TestTask.new(:test) do |t|
+  t.libs << "test"
+  t.test_files = FileList["test/**/test_*.rb"]
+  t.warning = true
+end
+
+task test: :compile
+task default: :test

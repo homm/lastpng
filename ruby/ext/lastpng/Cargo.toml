@@ -1,0 +1,15 @@
+[package]
+name = "lastpng_ruby"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+# `rake vendor` copies the repository crate here so the gem builds on its own.
+lastpng = { path = "vendor/lastpng" }
+magnus = { version = "0.8", features = ["rb-sys"] }
+rb-sys = "0.9"

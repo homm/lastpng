@@ -1,0 +1,10 @@
+/Gemfile.lock
+/pkg/
+/tmp/
+/ext/lastpng/target/
+/ext/lastpng/vendor/
+/lib/lastpng/*.bundle
+/lib/lastpng/*.so
+/lib/lastpng/*.dll
+/lib/lastpng/[0-9]*/
+/target/

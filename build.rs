@@ -1,5 +1,5 @@
 fn main() {
-    let root = std::path::Path::new(file!()).parent().unwrap();
+    let root = std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
     let native = root.join("native/row_deflate.c");
     let vendor = root.join("vendor/libdeflate");
     println!("cargo:rerun-if-changed={}", native.display());

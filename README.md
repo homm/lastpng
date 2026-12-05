@@ -130,3 +130,15 @@ with Image.open("input.png") as image:
 ```
 
 See the [Pillow plugin documentation](python/README.md).
+
+## Ruby gem
+
+The `lastpng` gem encodes raw pixels and `Vips::Image` objects. It can also replace libvips' PNG saver in `image_processing`, which speeds up Active Storage PNG variants with no app changes.
+
+```ruby
+require "lastpng/image_processing"
+
+user.avatar.variant(resize_to_limit: [256, 256], format: :png) # now encoded by LastPNG
+```
+
+See the [Ruby gem documentation](ruby/README.md).

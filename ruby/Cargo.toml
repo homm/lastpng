@@ -1,0 +1,13 @@
+[workspace]
+members = ["ext/lastpng"]
+# A copy of the repository crate made by `rake vendor`; a dependency, not a member.
+exclude = ["ext/lastpng/vendor"]
+resolver = "3"
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+
+# Preserve the Mach-O string table for Apple's linker and dynamic loader.
+[profile.release.package.lastpng]
+strip = "none"

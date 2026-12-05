@@ -1,0 +1,232 @@
+name: Ruby
+
+on: [push]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    working-directory: ruby
+
+jobs:
+  test:
+    name: Test / ${{ matrix.os }} / Ruby ${{ matrix.ruby }} / image_processing ${{ matrix.image_processing }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+        ruby: ['3.2', '3.3', '3.4', '4.0']
+        image_processing: ['~> 2.0']
+        include:
+          - { os: ubuntu-24.04, ruby: '3.4', image_processing: '~> 1.12' }
+    env:
+      IMAGE_PROCESSING_VERSION: ${{ matrix.image_processing }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install libvips
+        working-directory: .
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            sudo apt-get update && sudo apt-get install -y --no-install-recommends libvips42
+          else
+            brew install vips
+          fi
+      - uses: oxidize-rb/actions/setup-ruby-and-rust@v1
+        with:
+          ruby-version: ${{ matrix.ruby }}
+          bundler-cache: true
+          cargo-cache: true
+          working-directory: ruby
+      - run: bundle exec rake test
+      - name: Check that ruby/Cargo.lock is current
+        run: git diff --exit-code Cargo.lock || { echo "::error::Commit the refreshed ruby/Cargo.lock"; exit 1; }
+
+  source-gem:
+    name: Build / source gem
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: oxidize-rb/actions/setup-ruby-and-rust@v1
+        with:
+          ruby-version: '3.4'
+          bundler-cache: true
+          cargo-cache: false
+          working-directory: ruby
+      - run: bundle exec rake build
+      - name: Install libvips
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libvips42
+      # Catches files missing from spec.files: compile from the packaged gem alone
+      # and run every test file against it, outside Bundler and the checkout's lib/.
+      - name: Install the source gem and run all tests against it
+        run: |
+          gem install --no-document pkg/lastpng-*.gem
+          gem install --no-document minitest:"~> 5.25" ruby-vips image_processing
+          LASTPNG_EXPECT=source ruby -Itest -e 'ARGV.each { |f| require File.expand_path(f) }' test/test_*.rb
+      - uses: actions/upload-artifact@v7
+        with:
+          name: gem-source
+          path: ruby/pkg/*.gem
+          if-no-files-found: error
+
+  git-install:
+    name: Test / Bundler git source
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: .
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: lastpng
+          fetch-depth: 0
+      - uses: oxidize-rb/actions/setup-ruby-and-rust@v1
+        with:
+          ruby-version: '3.4'
+          bundler-cache: false
+          cargo-cache: false
+      # The README advertises `gem "lastpng", github: ...`; Bundler runs extconf.rb
+      # in the checkout without the Rakefile.
+      - name: Install through a git source and run the core tests
+        run: |
+          mkdir app && cd app
+          cat > Gemfile <<EOF
+          source "https://rubygems.org"
+          gem "lastpng", git: "file://$GITHUB_WORKSPACE/lastpng", ref: "$GITHUB_SHA"
+          gem "minitest", "~> 5.25"
+          EOF
+          bundle install
+          LASTPNG_EXPECT=source bundle exec ruby -I../lastpng/ruby/test ../lastpng/ruby/test/test_lastpng.rb
+
+  native-gems:
+    name: Build / ${{ matrix.platform }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - x86_64-linux
+          - x86_64-linux-musl
+          - aarch64-linux
+          - aarch64-linux-musl
+          - x86_64-darwin
+          - arm64-darwin
+          - x64-mingw-ucrt
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '3.4'
+      # rb-sys-dock mounts only ruby/, so copy the crate in before entering the container.
+      - name: Vendor the LastPNG crate
+        run: |
+          bundle install
+          bundle exec rake vendor
+      - uses: oxidize-rb/actions/cross-gem@v1
+        id: cross-gem
+        with:
+          platform: ${{ matrix.platform }}
+          ruby-versions: '3.2,3.3,3.4,4.0'
+          working-directory: ruby
+      - uses: actions/upload-artifact@v7
+        with:
+          name: gem-${{ matrix.platform }}
+          path: ${{ steps.cross-gem.outputs.gem-path }}
+          if-no-files-found: error
+
+  test-linux-gems:
+    name: Test / ${{ matrix.image }} / ${{ matrix.platform }}
+    needs: native-gems
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: x86_64-linux, runner: ubuntu-24.04, image: 'ruby:3.2-slim' }
+          - { platform: x86_64-linux, runner: ubuntu-24.04, image: 'ruby:4.0-slim' }
+          - { platform: x86_64-linux-musl, runner: ubuntu-24.04, image: 'ruby:3.4-alpine' }
+          - { platform: aarch64-linux, runner: ubuntu-24.04-arm, image: 'ruby:3.4-slim' }
+          - { platform: aarch64-linux-musl, runner: ubuntu-24.04-arm, image: 'ruby:3.4-alpine' }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: gem-${{ matrix.platform }}
+          path: ruby/pkg
+      # The images have no Rust toolchain, so only a working precompiled gem passes.
+      - name: Install the precompiled gem and run the core tests
+        run: |
+          docker run --rm -v "$PWD:/src:ro" -w /src -e LASTPNG_EXPECT=precompiled '${{ matrix.image }}' sh -euc '
+            gem install --local --no-document pkg/*.gem
+            gem install --no-document minitest -v "~> 5.25"
+            ruby -Itest test/test_lastpng.rb
+          '
+
+  test-host-gems:
+    name: Test / ${{ matrix.platform }} / Ruby ${{ matrix.ruby }}
+    needs: native-gems
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: arm64-darwin, runner: macos-15, ruby: '3.4' }
+          - { platform: arm64-darwin, runner: macos-15, ruby: '4.0' }
+          - { platform: x86_64-darwin, runner: macos-15-intel, ruby: '3.2' }
+          - { platform: x64-mingw-ucrt, runner: windows-2022, ruby: '3.4' }
+    defaults:
+      run:
+        shell: bash
+        working-directory: ruby
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: ${{ matrix.ruby }}
+      - uses: actions/download-artifact@v8
+        with:
+          name: gem-${{ matrix.platform }}
+          path: ruby/pkg
+      # Installing the platform gem file never compiles, even though runners have Rust.
+      - name: Install the precompiled gem and run the core tests
+        env:
+          LASTPNG_EXPECT: precompiled
+        run: |
+          gem install --local --no-document pkg/*.gem
+          gem install --no-document minitest -v "~> 5.25"
+          ruby -Itest test/test_lastpng.rb
+
+  publish:
+    name: Publish to RubyGems
+    if: startsWith(github.ref, 'refs/tags/ruby-v')
+    needs: [test, source-gem, git-install, test-linux-gems, test-host-gems]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    environment: rubygems
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '3.4'
+      - name: Check that the tag matches LastPNG::VERSION
+        run: |
+          version=$(ruby -Ilib -e 'require "lastpng/version"; print LastPNG::VERSION')
+          test "${GITHUB_REF_NAME#ruby-v}" = "$version" || { echo "::error::tag $GITHUB_REF_NAME does not match version $version"; exit 1; }
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: gem-*
+          path: pkg
+          merge-multiple: true
+      - uses: rubygems/configure-rubygems-credentials@v1
+      - name: Push gems
+        working-directory: .
+        run: for gem in pkg/*.gem; do gem push "$gem"; done
