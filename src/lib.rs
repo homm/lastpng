@@ -181,7 +181,7 @@ impl PixelLayout {
         buffer
     }
 
-    // The initial previous row is already packed, including at probe band boundaries.
+    // The initial previous row is already packed.
     fn visit_rows(
         self,
         rows: &[&[u8]],
@@ -282,11 +282,20 @@ fn filter_transparent_rgb(pixels: &[&[u8]], stride: usize, filtered: &mut [u8]) 
     if start_row > 0 {
         above.copy_from_slice(pixels[start_row - 1]);
     }
+    repair_transparent_rows(
+        &pixels[start_row..],
+        &mut filtered[start_row * (stride + 1)..],
+        &mut above,
+    );
+}
+
+fn repair_transparent_rows(pixels: &[&[u8]], filtered: &mut [u8], above: &mut Vec<u8>) {
+    let stride = above.len();
     let mut row = vec![0; stride];
-    for (raw, out) in pixels[start_row..]
+    for (raw, out) in pixels
         .iter()
         .copied()
-        .zip(filtered[start_row * (stride + 1)..].chunks_exact_mut(stride + 1))
+        .zip(filtered.chunks_exact_mut(stride + 1))
     {
         row.copy_from_slice(raw);
         let filter = out[0];
@@ -319,7 +328,7 @@ fn filter_transparent_rgb(pixels: &[&[u8]], stride: usize, filtered: &mut [u8]) 
             4 => apply(paeth),
             _ => unreachable!(),
         }
-        std::mem::swap(&mut row, &mut above);
+        std::mem::swap(&mut row, above);
     }
 }
 
@@ -390,15 +399,17 @@ fn compress_ultrafast(
     // the partial block when a row crosses a boundary.
     let capacity = (BLOCK - 1 + row_len).min(row_len * image.rows.len());
     let mut filtered = Vec::with_capacity(capacity);
-    image.layout.try_visit_rows(image.rows, &[], |_, row, prev| {
-        append_fixed_row(&mut filtered, row, prev, bpp, filter);
-        let ready = filtered.len() / BLOCK * BLOCK;
-        if ready != 0 {
-            compressor.write(&filtered[..ready])?;
-            filtered.drain(..ready);
-        }
-        Ok(())
-    })?;
+    image
+        .layout
+        .try_visit_rows(image.rows, &[], |_, row, prev| {
+            append_fixed_row(&mut filtered, row, prev, bpp, filter);
+            let ready = filtered.len() / BLOCK * BLOCK;
+            if ready != 0 {
+                compressor.write(&filtered[..ready])?;
+                filtered.drain(..ready);
+            }
+            Ok(())
+        })?;
     compressor.write(&filtered)?;
     compressor.finish()?;
     Ok(())
@@ -722,8 +733,11 @@ fn append_scored_row<const SAMPLED: bool>(
             for i in 0..2 {
                 let window = (8 * i + (y / 8) % 8) as u64;
                 let start = (span * window / 15) as usize * bpp;
-                let scores =
-                    exact_scores(&row[start..start + WINDOW], &prev[start..start + WINDOW], bpp);
+                let scores = exact_scores(
+                    &row[start..start + WINDOW],
+                    &prev[start..start + WINDOW],
+                    bpp,
+                );
                 for (sum, score) in total.iter_mut().zip(scores) {
                     *sum += score;
                 }
@@ -1124,9 +1138,8 @@ fn prepare(
 
 fn compress(
     image: &RowImage<'_>,
-    source: &RowImage<'_>,
     level: Level,
-    model: impl FnOnce(&RowImage<'_>, &RowImage<'_>, usize, usize) -> Option<Vec<u8>>,
+    model: impl FnMut(usize, usize, &row_model::Inputs) -> usize,
     out: &mut impl std::io::Write,
 ) -> Result<(), Box<dyn Error>> {
     let height = image.height as usize;
@@ -1178,7 +1191,10 @@ fn compress(
             probe_fixed(image, stride, bpp)
         }
     };
-    if fast || matches!(level, Level::Balance) {
+    if matches!(level, Level::MaxEffort) && !row_model::fixed_filter(image) {
+        compressor = Compressor::new(out, deflate_level, options);
+        row_model::filter(image, stride, bpp, model, |row| compressor.write(row))?;
+    } else if fast || matches!(level, Level::Balance | Level::MaxEffort) {
         let fixed = if fast { None } else { choose_fixed() };
         let above = if fixed.is_some() {
             Vec::new()
@@ -1189,42 +1205,48 @@ fn compress(
         let mut filtered = Vec::with_capacity(row_len);
         let mut previous = 0;
         row_ops::with_paeth!(|filter_paeth| {
-            image.layout.try_visit_rows(image.rows, &above, |y, row, prev| {
-                filtered.clear();
-                if let Some(filter) = fixed {
-                    append_fixed_row(&mut filtered, row, prev, bpp, filter);
-                } else if fast {
-                    append_scored_row::<true>(
-                        &mut filtered, y, row, prev, bpp, &filter_paeth, &mut previous,
-                    );
-                } else {
-                    append_scored_row::<false>(
-                        &mut filtered, y, row, prev, bpp, &filter_paeth, &mut previous,
-                    );
-                }
-                compressor.write(&filtered)
-            })
+            image
+                .layout
+                .try_visit_rows(image.rows, &above, |y, row, prev| {
+                    filtered.clear();
+                    if let Some(filter) = fixed {
+                        append_fixed_row(&mut filtered, row, prev, bpp, filter);
+                    } else if fast {
+                        append_scored_row::<true>(
+                            &mut filtered,
+                            y,
+                            row,
+                            prev,
+                            bpp,
+                            &filter_paeth,
+                            &mut previous,
+                        );
+                    } else {
+                        append_scored_row::<false>(
+                            &mut filtered,
+                            y,
+                            row,
+                            prev,
+                            bpp,
+                            &filter_paeth,
+                            &mut previous,
+                        );
+                    }
+                    compressor.write(&filtered)
+                })
         })?;
     } else {
-        let predicted = if matches!(level, Level::MaxEffort) {
-            model(image, source, stride, bpp)
-        } else {
-            None
+        let fixed = choose_fixed();
+        let mut filtered = match fixed {
+            Some(filter) => fixed_rows(image.layout, image.rows, stride, bpp, filter, None),
+            None => filter_rows::<false>(image.layout, image.rows, stride, bpp, &vec![0; stride]),
         };
-        let filtered = predicted.unwrap_or_else(|| {
-            let fixed = choose_fixed();
-            let mut filtered = match fixed {
-                Some(filter) => fixed_rows(image.layout, image.rows, stride, bpp, filter, None),
-                None => filter_rows::<false>(image.layout, image.rows, stride, bpp, &vec![0; stride]),
-            };
-            if fixed != Some(0) {
-                refine_filters(image, stride, bpp, &mut filtered, level);
-            }
-            if image.color == ColorType::Rgba && image.depth == BitDepth::Eight {
-                filter_transparent_rgb(image.rows, stride, &mut filtered);
-            }
-            filtered
-        });
+        if fixed != Some(0) {
+            refine_filters(image, stride, bpp, &mut filtered, level);
+        }
+        if image.color == ColorType::Rgba && image.depth == BitDepth::Eight {
+            filter_transparent_rgb(image.rows, stride, &mut filtered);
+        }
         compressor = Compressor::new(out, deflate_level, options);
         for row in filtered.chunks(row_len) {
             compressor.write(row)?;
@@ -1269,8 +1291,11 @@ mod tests {
                 compress_ultrafast(&image, stride, 1, filter, &mut stream).unwrap();
                 assert_eq!(
                     stream,
-                    deflate::filtered::compress(&filtered, deflate::filtered::Level::Ultrafast,
-                        Default::default())
+                    deflate::filtered::compress(
+                        &filtered,
+                        deflate::filtered::Level::Ultrafast,
+                        Default::default()
+                    )
                 );
             }
         }
@@ -1512,9 +1537,19 @@ mod tests {
         }
         let encode = |depth, pixels: &[u8]| {
             let format = PixelFormat::new(ColorType::Grayscale, depth, PixelLayout::Packed);
-            png_bytes(Encoder::from_buffer(11, 256, format, pixels, Level::Ultrafast)).unwrap()
+            png_bytes(Encoder::from_buffer(
+                11,
+                256,
+                format,
+                pixels,
+                Level::Ultrafast,
+            ))
+            .unwrap()
         };
-        assert_eq!(encode(BitDepth::Eight, &gray), encode(BitDepth::One, &packed));
+        assert_eq!(
+            encode(BitDepth::Eight, &gray),
+            encode(BitDepth::One, &packed)
+        );
     }
 
     #[test]
@@ -1677,9 +1712,13 @@ mod tests {
         }
         let format = PixelFormat::new(ColorType::Grayscale, BitDepth::Eight, PixelLayout::Packed);
         for preserve_color_space in [false, true] {
-            let options = EncoderOptions { level: Level::MaxEffort, preserve_color_space };
-            let encoder = Encoder::from_buffer(width as u32, height as u32, format, &pixels, options)
-                .unwrap();
+            let options = EncoderOptions {
+                level: Level::MaxEffort,
+                preserve_color_space,
+            };
+            let encoder =
+                Encoder::from_buffer(width as u32, height as u32, format, &pixels, options)
+                    .unwrap();
             let info = encoder.output_info();
             assert_eq!(info.depth, BitDepth::One);
             if preserve_color_space {
@@ -1714,7 +1753,8 @@ mod tests {
             .collect();
         for level in [Level::Ultrafast, Level::Fast, Level::Balance] {
             let encode = || {
-                let format = PixelFormat::new(ColorType::Grayscale, BitDepth::Eight, PixelLayout::Packed);
+                let format =
+                    PixelFormat::new(ColorType::Grayscale, BitDepth::Eight, PixelLayout::Packed);
                 Encoder::from_buffer(1024, 640, format, &pixels, level).unwrap()
             };
             let mut png = Vec::new();
@@ -1781,9 +1821,12 @@ mod tests {
             extra_distances: [97, 1, 0, 0],
             ..Default::default()
         };
-        let expected = deflate::filtered::compress(&rows, deflate::filtered::Level::MaxEffort, options);
+        let expected =
+            deflate::filtered::compress(&rows, deflate::filtered::Level::MaxEffort, options);
         assert_eq!(idat, expected);
-        let mut reader = png::Decoder::new(std::io::Cursor::new(&png)).read_info().unwrap();
+        let mut reader = png::Decoder::new(std::io::Cursor::new(&png))
+            .read_info()
+            .unwrap();
         let mut decoded = vec![0; reader.output_buffer_size().unwrap()];
         reader.next_frame(&mut decoded).unwrap();
         assert_eq!(decoded, pixels);
@@ -1791,16 +1834,16 @@ mod tests {
         assert_eq!(
             filters,
             [
-                0, 4, 0, 4, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1,
-                1, 4, 4, 4, 4, 4, 4, 4, 1, 1, 1, 1, 1, 1, 1, 1
+                0, 0, 0, 0, 0, 0, 1, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+                1, 1, 1, 1
             ]
         );
     }
 
     #[test]
     fn max_effort_preserves_alpha_and_visible_colors_on_mixed_rgba_rows() {
-        // The taller case crosses a filter trial band boundary.
-        for height in [32usize, 1400] {
+        // Exercise continuous transparency and a return to opaque rows across bands.
+        for height in [32usize, 1400, 2800] {
             let mut pixels = Vec::new();
             for y in 0..height {
                 for x in 0..96 {
@@ -1808,7 +1851,11 @@ mod tests {
                         x as u8,
                         y as u8,
                         (x * y) as u8,
-                        [0, 127, 255][(x + y) % 3],
+                        if height == 2800 && (1364..1370).contains(&y) {
+                            255
+                        } else {
+                            [0, 127, 255][(x + y) % 3]
+                        },
                     ]);
                 }
             }

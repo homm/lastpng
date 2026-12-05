@@ -1,16 +1,9 @@
-//! Encode one corpus PNG through the production level 6 entry point.
-// Use the library's internal scorer with a checkpoint selected at runtime.
-mod capture;
+//! Run the production encoder with sampled, forced or deterministic row choices.
 #[allow(dead_code, unused_imports)]
 #[path = "../src/lib.rs"]
 mod encoder;
 use encoder::*;
-use row_model::Network;
-use std::{
-    error::Error,
-    fs,
-    io::{BufWriter, Write},
-};
+use std::error::Error;
 
 fn chunk<'a>(png: &'a [u8], name: &[u8; 4]) -> Option<&'a [u8]> {
     let mut chunks = png.get(8..)?;
@@ -58,97 +51,201 @@ fn visible_pixels(png: &[u8]) -> Result<(u32, u32, Vec<[u16; 4]>), Box<dyn Error
     Ok((frame.width, frame.height, pixels))
 }
 
-fn main() -> Result<(), Box<dyn Error>> {
-    let mut args = std::env::args().skip(1);
-    let mode = args.next().ok_or("expected train, replay or validate")?;
-    let bytes = fs::read(args.next().ok_or("expected a checkpoint")?)?;
-    let mut weights: Vec<_> = bytes
-        .chunks_exact(4)
-        .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
-        .collect();
-    if bytes.len() != weights.len() * 4 || !weights.iter().all(|v| v.is_finite()) {
-        return Err("invalid checkpoint".into());
-    }
-    let collecting = match mode.as_str() {
-        "train" | "replay" => true,
-        "validate" => false,
-        _ => return Err("unknown mode".into()),
-    };
-    if collecting && weights.len() == 64 * 24 {
-        weights.splice(62 * 24..62 * 24, [0.; 48]);
-    }
-    let weights: &[f32; 1584] = weights.as_slice().try_into()?;
-    let path = args.next().ok_or("expected an input PNG")?;
-    let input = fs::read(path)?;
+fn sample(scores: [f32; 5], seed: u64, pos: usize, temperature: f32) -> (usize, [f32; 5]) {
+    let logits = scores.map(|v| v / temperature);
+    let max = logits.into_iter().fold(f32::NEG_INFINITY, f32::max);
+    let weights = logits.map(|v| (v - max).exp());
+    let total = weights.iter().sum::<f32>();
+    let probabilities = weights.map(|v| v / total);
+    // SplitMix64 with a fresh trajectory seed and the absolute row index.
+    let mut bits = (seed as u64).wrapping_add((pos as u64).wrapping_mul(0x9e3779b97f4a7c15));
+    bits = (bits ^ (bits >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    bits = (bits ^ (bits >> 27)).wrapping_mul(0x94d049bb133111eb);
+    bits ^= bits >> 31;
+    let mut draw = (bits >> 40) as f32 / 16777216.;
+    let chosen = (0..5)
+        .find(|&i| {
+            draw -= probabilities[i];
+            draw < 0.
+        })
+        .unwrap_or(4);
+    (
+        chosen,
+        std::array::from_fn(|i| (f32::from(i == chosen) - probabilities[i]) / temperature),
+    )
+}
+
+struct Image {
+    input: Vec<u8>,
+    pixels: Vec<u8>,
+    frame: png::OutputInfo,
+}
+
+fn decode(input: Vec<u8>) -> Result<Image, Box<dyn Error>> {
     let mut decoder = png::Decoder::new(std::io::Cursor::new(&input));
     decoder.set_limits(png::Limits { bytes: 512 << 20 });
     let mut reader = decoder.read_info()?;
     let mut pixels = vec![0; reader.output_buffer_size().ok_or("invalid dimensions")?];
     let frame = reader.next_frame(&mut pixels)?;
+
+    Ok(Image {
+        input,
+        pixels,
+        frame,
+    })
+}
+
+// The Python owner keeps this immutable handle alive until all workers finish.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn row_open(data: *const u8, len: usize, height: &mut usize) -> *mut Image {
+    match decode(unsafe { std::slice::from_raw_parts(data, len) }.to_vec()) {
+        Ok(image) => {
+            *height = image.frame.height as usize;
+            Box::into_raw(Box::new(image))
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            std::ptr::null_mut()
+        }
+    }
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn row_close(image: *mut Image) {
+    drop(unsafe { Box::from_raw(image) });
+}
+
+// Mode 4 returns five scores per row. Other modes return features and
+// gradients for first..end. Modes 2 and 5 read forced tags before writing.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn row_encode_trial(
+    image: &Image,
+    model: *const u8,
+    model_count: usize,
+    mode: u8,
+    seed: u64,
+    temperature: f32,
+    first: usize,
+    end: usize,
+    tags: *mut u8,
+    trace: *mut f32,
+    count: &mut usize,
+) -> usize {
+    assert!(model_count == row_model::WEIGHT_COUNT || model_count == row_model::WEIGHT_COUNT + 156);
+    let data = unsafe { std::slice::from_raw_parts(model, model_count * 4) };
+    let weights: Vec<f32> = data
+        .chunks_exact(4)
+        .map(|v| f32::from_le_bytes(v.try_into().unwrap()))
+        .collect();
+    let height = image.frame.height as usize;
+    let tags = unsafe { std::slice::from_raw_parts_mut(tags, height) };
+    assert!(first <= end && end <= height);
+    let width = if mode == 4 { 5 } else { 1055 };
+    let trace = unsafe { std::slice::from_raw_parts_mut(trace, (end - first) * width) };
+    match encode(
+        image,
+        &weights,
+        mode,
+        seed,
+        temperature,
+        first..end,
+        tags,
+        trace,
+        count,
+    ) {
+        Ok(size) => size,
+        Err(e) => {
+            eprintln!("{e}");
+            0
+        }
+    }
+}
+
+fn predict(inputs: &row_model::Inputs, weights: &[f32]) -> [f32; 5] {
+    if weights.len() == row_model::WEIGHT_COUNT {
+        return row_model::predict(inputs, weights.try_into().unwrap());
+    }
+    fn affine(x: &[f32], w: &[f32], out: &mut [f32]) {
+        for (&v, row) in x.iter().zip(w.chunks_exact(out.len())) {
+            if v != 0. {
+                for (y, &weight) in out.iter_mut().zip(row) {
+                    *y += v * weight;
+                }
+            }
+        }
+    }
+    let mut local = [0.; 40];
+    for (x, out) in inputs.iter().zip(local.chunks_exact_mut(8)) {
+        let z: [f32; 210] =
+            std::array::from_fn(|i| ((x[i] - weights[i]) * weights[210 + i]).clamp(-5., 5.));
+        affine(&z, &weights[420..2100], out);
+    }
+    let mut h: [f32; 12] = weights[2580..2592].try_into().unwrap();
+    affine(&local.map(|v| v.max(0.)), &weights[2100..2580], &mut h);
+    let mut extra: [f32; 12] = weights[2736..2748].try_into().unwrap();
+    affine(&h.map(|v| v.max(0.)), &weights[2592..2736], &mut extra);
+    let mut scores: [f32; 5] = weights[2808..2813].try_into().unwrap();
+    affine(&extra.map(|v| v.max(0.)), &weights[2748..2808], &mut scores);
+    for f in 0..5 {
+        scores[f] += (-0.55 * inputs[f][0]).max(-12.);
+    }
+    scores
+}
+
+fn encode(
+    image: &Image,
+    weights: &[f32],
+    mode: u8,
+    seed: u64,
+    temperature: f32,
+    window: std::ops::Range<usize>,
+    tags: &mut [u8],
+    trace: &mut [f32],
+    count: &mut usize,
+) -> Result<usize, Box<dyn Error>> {
+    let Image {
+        input,
+        pixels,
+        frame,
+    } = image;
     let format = PixelFormat {
         color: ColorType::from_u8(frame.color_type as u8).unwrap(),
         depth: BitDepth::from_u8(frame.bit_depth as u8).unwrap(),
         layout: PixelLayout::Packed,
-        palette: chunk(&input, b"PLTE"),
-        transparency: chunk(&input, b"tRNS"),
+        palette: chunk(input, b"PLTE"),
+        transparency: chunk(input, b"tRNS"),
     };
-    let mut features = if collecting {
-        Some(BufWriter::new(fs::File::create("features.bin")?))
-    } else {
-        None
-    };
+
     let mut png = Vec::new();
-    // The teacher saw bilevel Gray8 pages as packed grayscale. Preserve
-    // that representation for replay, while validating the production path.
-    let preserve_color_space = collecting
-        && format.color == ColorType::Grayscale
-        && format.depth == BitDepth::Eight
-        && row_ops::all_bilevel(&[&pixels[..frame.buffer_size()]]);
     Encoder::from_buffer(
         frame.width,
         frame.height,
         format,
         &pixels[..frame.buffer_size()],
-        EncoderOptions { level: Level::MaxEffort, preserve_color_space },
+        Level::MaxEffort,
     )?
-    .write_png_with_model(&mut png, |image, source, bytes, bpp| {
-        if let Some(output) = features.as_mut() {
-            // Four-bit indexed rows were eligible when collecting the teacher's samples.
-            if image.color == ColorType::Indexed && image.depth == BitDepth::Two {
-                return None;
-            }
-            let train = mode == "train";
-            if train {
-                row_ops::with_paeth!(|filter_paeth| {
-                    capture::label_bands(image, bytes, bpp, &filter_paeth).unwrap();
-                });
-            }
-            let h = image.height as usize;
-            let n = h.min(if train { 192 } else { 96 });
-            row_model::filter_with(image, source, bytes, bpp, |header, pairs| {
-                capture::Capture {
-                    network: Network::new(weights, header, pairs),
-                    header: *header,
-                    pairs,
-                    samples: (0..n).map(|i| (2 * i + 1) * h / (2 * n)).collect(),
-                    output,
-                }
-            })
-        } else if row_model::fixed_filter(image) {
-            None
-        } else {
-            row_model::filter_with(image, source, bytes, bpp, |header, pairs| {
-                Network::new(weights, header, pairs)
-            })
+    .write_png_with_model(&mut png, |pos, greedy, x| {
+        let scores = predict(x, weights);
+        let (chosen, grad) = match mode {
+            1 if window.contains(&pos) => sample(scores, seed, pos, temperature),
+            2 => (tags[pos] as usize, [0.; 5]),
+            5 if window.contains(&pos) => (tags[pos] as usize, [0.; 5]),
+            0 | 1 | 3 | 4 | 5 => (row_model::winner(greedy, scores), [0.; 5]),
+            _ => panic!("unknown mode"),
+        };
+        tags[pos] = chosen as u8;
+        *count = pos + 1;
+        if mode == 4 {
+            trace[pos * 5..][..5].copy_from_slice(&scores);
+        } else if window.contains(&pos) {
+            let row = &mut trace[(pos - window.start) * 1055..][..1055];
+            row[..1050].copy_from_slice(x.as_flattened());
+            row[1050..].copy_from_slice(&grad);
         }
+        chosen
     })?;
-    if let Some(mut file) = features {
-        file.flush()?;
-    } else {
-        if visible_pixels(&input)? != visible_pixels(&png)? {
-            return Err("level 6 changed dimensions, alpha or visible samples".into());
-        }
-        std::io::stdout().lock().write_all(&png)?;
+    if mode == 3 && visible_pixels(input)? != visible_pixels(&png)? {
+        return Err("visible pixels changed".into());
     }
-    Ok(())
+
+    Ok(png.len())
 }

@@ -5,10 +5,10 @@ edition = "2024"
 publish = false
 build = "../build.rs"
 
-[[bin]]
-name = "row-model"
+[lib]
+name = "row_model"
+crate-type = ["cdylib"]
 path = "encode.rs"
-test = false
 
 [dependencies]
 lastpng-deflate = { path = "../deflate", features = ["internals"] }

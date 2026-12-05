@@ -16,19 +16,44 @@ mod filtered_tests {
         let mut random = 13u32;
         for i in 0..70000 {
             random = random.wrapping_mul(1664525).wrapping_add(1013904223);
-            raw.push(if i > 33000 && i % 257 != 0 { raw[i - 32768] }
-                     else if i % 4096 < 2048 { (i % 7) as u8 }
-                     else { (random >> 24) as u8 });
+            raw.push(if i > 33000 && i % 257 != 0 {
+                raw[i - 32768]
+            } else if i % 4096 < 2048 {
+                (i % 7) as u8
+            } else {
+                (random >> 24) as u8
+            });
         }
         for effort in [0, 5, 12] {
             for refine in [0, 3, 12] {
-                let options = Options { header: 2, max_bits: 2, passes: 1,
-                    entropy: true, depth: 16, nice: 64, tail: 8,
-                    block_size: 16384, max_block_bytes: usize::MAX, split: 512, refine, compare_local: false };
-                let seed = (effort != 0).then(|| crate::row_deflate::compress(&raw, 257, effort).unwrap());
-                let compressed = compress_options(&raw, &[3, 257, 254, 260], options,
-                    seed.map(|s| (s, &[3, 257][..])), &[3, 257, 254, 256, 260, 258, 514]).unwrap();
-                assert_eq!(miniz_oxide::inflate::decompress_to_vec_zlib(&compressed).unwrap(), raw);
+                let options = Options {
+                    header: 2,
+                    max_bits: 2,
+                    passes: 1,
+                    entropy: true,
+                    depth: 16,
+                    nice: 64,
+                    tail: 8,
+                    block_size: 16384,
+                    max_block_bytes: usize::MAX,
+                    split: 512,
+                    refine,
+                    compare_local: false,
+                };
+                let seed =
+                    (effort != 0).then(|| crate::row_deflate::compress(&raw, 257, effort).unwrap());
+                let compressed = compress_options(
+                    &raw,
+                    &[3, 257, 254, 260],
+                    options,
+                    seed.map(|s| (s, &[3, 257][..])),
+                    &[3, 257, 254, 256, 260, 258, 514],
+                )
+                .unwrap();
+                assert_eq!(
+                    miniz_oxide::inflate::decompress_to_vec_zlib(&compressed).unwrap(),
+                    raw
+                );
             }
         }
     }

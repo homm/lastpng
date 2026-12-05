@@ -195,13 +195,14 @@ impl<'a> Encoder<'a> {
 
     /// Write a complete PNG to a sequential destination.
     pub fn write_png(self, out: impl Write) -> Result<(), Box<dyn Error>> {
-        self.write_png_with_model(out, row_model::filter)
+        let model = row_model::choose(self.level)?;
+        self.write_png_with_model(out, model)
     }
 
     pub(crate) fn write_png_with_model(
         self,
         mut out: impl Write,
-        model: impl FnOnce(&RowImage<'_>, &RowImage<'_>, usize, usize) -> Option<Vec<u8>>,
+        model: impl FnMut(usize, usize, &row_model::Inputs) -> usize,
     ) -> Result<(), Box<dyn Error>> {
         out.write_all(b"\x89PNG\r\n\x1a\n")?;
         let mut header = [0u8; 13];
@@ -220,13 +221,14 @@ impl<'a> Encoder<'a> {
     /// Write optional PLTE and tRNS followed by consecutive IDAT chunks, with framing and CRCs.
     /// The caller writes the signature, IHDR, ancillary metadata and IEND.
     pub fn write_image_chunks(self, mut out: impl Write) -> Result<(), Box<dyn Error>> {
-        self.write_image_chunks_with_model(&mut out, row_model::filter)
+        let model = row_model::choose(self.level)?;
+        self.write_image_chunks_with_model(&mut out, model)
     }
 
     fn write_image_chunks_with_model(
         self,
         out: &mut impl Write,
-        model: impl FnOnce(&RowImage<'_>, &RowImage<'_>, usize, usize) -> Option<Vec<u8>>,
+        model: impl FnMut(usize, usize, &row_model::Inputs) -> usize,
     ) -> Result<(), Box<dyn Error>> {
         if let Some(palette) = &self.info.palette {
             write_chunk(out, b"PLTE", palette)?;
@@ -254,7 +256,7 @@ impl<'a> Encoder<'a> {
             out,
             pending: Vec::new(),
         };
-        compress(&image, &source, self.level, model, &mut idat)?;
+        compress(&image, self.level, model, &mut idat)?;
         idat.emit()?;
         Ok(())
     }

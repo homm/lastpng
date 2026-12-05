@@ -11,6 +11,8 @@ LastPNG automatically chooses the palette, bit depth, and color type to save spa
 | 5 | `Extra` | Use for offline encoding when file size matters more than speed. |
 | 6 | `MaxEffort` | **Experimental, still in early development.** Smallest LastPNG output on this corpus. |
 
+MaxEffort uses the embedded model by default. Set `LASTPNG_MAX_EFFORT_MODEL` to an exported `.f32le` file to override it without rebuilding.
+
 ## Full-corpus comparison
 
 The **Practical frontier** consists of Pareto-optimal presets that reduce file size by at least 1% per doubling of total encoding time. Candidates are considered from fastest to slowest, with each compared against the last retained preset. **Encode (s)** is the total encoding time across all images. **MB** is the total output size in decimal megabytes.
