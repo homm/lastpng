@@ -185,9 +185,12 @@ fn encode(encoder: &str, preset: &str, image: &mut Prepared) -> Result<(i64, Vec
             elapsed = start.elapsed();
             output = buf;
         }
-        "oxipng" => {
+        "oxipng" | "oxipng-zopfli" => {
             let mut opts = oxipng::Options::from_preset(preset.parse()?);
             opts.optimize_alpha = true;
+            if encoder == "oxipng-zopfli" {
+                opts.deflater = oxipng::Deflater::Zopfli(oxipng::ZopfliOptions::default());
+            }
             let depth = oxipng::BitDepth::try_from(frame.bit_depth as u8)?;
             let start = Instant::now();
             let key = |bytes: &[u8], at| u16::from_be_bytes([bytes[at], bytes[at + 1]]);
@@ -256,7 +259,7 @@ unsafe fn read_source(source: *const c_char) -> Result<Prepared> {
 pub unsafe extern "C" fn encoder_version(encoder: *const c_char) -> *const c_char {
     match unsafe { CStr::from_ptr(encoder) }.to_bytes() {
         b"rust-png" => concat!(env!("BENCH_PNG_VERSION"), "\0").as_ptr().cast(),
-        b"oxipng" => concat!(env!("BENCH_OXIPNG_VERSION"), "\0").as_ptr().cast(),
+        b"oxipng" | b"oxipng-zopfli" => concat!(env!("BENCH_OXIPNG_VERSION"), "\0").as_ptr().cast(),
         b"lastpng" => concat!(env!("BENCH_LASTPNG_VERSION"), "\0").as_ptr().cast(),
         b"jixel" => concat!(env!("BENCH_JIXEL_VERSION"), "\0").as_ptr().cast(),
         _ => std::ptr::null(),
@@ -342,7 +345,7 @@ pub unsafe extern "C" fn encode_prepared_png(
 ) -> i64 {
     unsafe {
         ffi_result(error, error_len, || {
-            if CStr::from_ptr(encoder).to_bytes() == b"oxipng" {
+            if matches!(CStr::from_ptr(encoder).to_bytes(), b"oxipng" | b"oxipng-zopfli") {
                 return Err("OxiPNG requires an owned pixel buffer".into());
             }
             encode_buffer(encoder, preset, &mut *source, data, size)

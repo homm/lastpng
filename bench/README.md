@@ -14,7 +14,7 @@ git submodule update --init corpus
 uv sync --project bench --locked
 bash bench/build/build.sh
 uv run --project bench bench/benchmark.py /tmp/lastpng-linux.sqlite \
-    --encoder lastpng png-zlib png-ng spng-miniz spng-ng rust-png oxipng \
+    --encoder lastpng png-zlib png-ng spng-miniz spng-ng rust-png oxipng oxipng-zopfli \
     zopflipng imagezero fnbli webp avif-aom jxl jixel qoi
 ```
 
@@ -52,7 +52,7 @@ python benchmark.py fnbli-amd64.sqlite --encoder fnbli
 
 ## Encoders and selection
 
-`--encoder` accepts multiple names with optional presets, for example `lastpng:1,2,3 webp:5,6`. Omitted, it selects the eight PNG encoders. A name without presets selects all listed levels except those marked explicit. Use `NAME:all` (for example, `jxl:all` or `avif-aom:all`) to select every supported preset, including explicit levels. Add `:all` to apply this to every named encoder, for example `jxl jixel :all`. Used alone, `:all` selects every listed encoder with every preset; it is the only accepted form without an encoder name. In `plot.py`, both shortcuts select saved presets instead of supported presets.
+`--encoder` accepts multiple names with optional presets, for example `lastpng:1,2,3 webp:5,6`. Omitted, it selects the nine PNG encoders. A name without presets selects all listed levels except those marked explicit. Use `NAME:all` (for example, `jxl:all` or `avif-aom:all`) to select every supported preset, including explicit levels. Add `:all` to apply this to every named encoder, for example `jxl jixel :all`. Used alone, `:all` selects every listed encoder with every preset; it is the only accepted form without an encoder name. In `plot.py`, both shortcuts select saved presets instead of supported presets.
 
 | Encoder | Presets | Settings / limits |
 |---|---|---|
@@ -60,7 +60,8 @@ python benchmark.py fnbli-amd64.sqlite --encoder fnbli
 | png-zlib / png-ng | 1–9 | libpng with zlib / zlib-ng; adaptive filters |
 | spng-miniz / spng-ng | 1–9; explicit 0 | libspng 0.7.4 with miniz 3.1.2 / zlib-ng 2.3.3; default filter selection |
 | rust-png | fastest, fast, 1–5, balanced, 7–8, high | balanced = 6; high = 9 |
-| oxipng | 0–2; explicit 3–6 | Hidden-color optimization enabled |
+| oxipng | 0–2; explicit 3–6 | libdeflate; hidden-color optimization enabled |
+| oxipng-zopfli | 0–2; explicit 3–6 | OxiPNG with Zopfli (15 iterations); hidden-color optimization enabled |
 | zopflipng | default, 5 (explicit) | Default: 15 iterations on small images, 5 on large; preset 5: always 5. Lossy transparent enabled; lossy 8-bit disabled |
 | imagezero | default | Opaque RGB/RGBA8 only; dimensions ≤16,384 |
 | fnbli | default | Linux amd64 with AVX2; opaque RGB/Gray8; dimensions ≤32,000 |

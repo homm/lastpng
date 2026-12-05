@@ -120,8 +120,8 @@ class EncoderSelectionTests(unittest.TestCase):
                          {e: p for e, p in benchmark.DEFAULT_PRESETS.items() if e not in benchmark.NON_PNG})
         self.assertEqual(benchmark.select_encoders(['avif-aom', 'jxl']),
                          {'avif-aom': ('7', '8', '9'), 'jxl': tuple(map(str, range(1, 8)))})
-        self.assertEqual(benchmark.select_encoders(['oxipng', 'webp']),
-                         {'oxipng': ('0', '1', '2'), 'webp': tuple(map(str, range(9)))})
+        self.assertEqual(benchmark.select_encoders(['oxipng', 'oxipng-zopfli', 'webp']),
+                         {'oxipng': ('0', '1', '2'), 'oxipng-zopfli': ('0', '1', '2'), 'webp': tuple(map(str, range(9)))})
         self.assertEqual(benchmark.select_encoders(['avif-aom:9', 'jxl:11']),
                          {'avif-aom': ('9',), 'jxl': ('11',)})
         self.assertEqual(benchmark.select_encoders(['fnbli']), {'fnbli': ('default',)})
@@ -130,6 +130,8 @@ class EncoderSelectionTests(unittest.TestCase):
         self.assertEqual(benchmark.select_encoders(['zopflipng']), {'zopflipng': ('default',)})
         self.assertEqual(benchmark.select_encoders(['zopflipng:default']), {'zopflipng': ('default',)})
         self.assertEqual(benchmark.select_encoders(['zopflipng:5']), {'zopflipng': ('5',)})
+        self.assertEqual(benchmark.select_encoders(['oxipng-zopfli:3,4,5,6']),
+                         {'oxipng-zopfli': ('3', '4', '5', '6')})
         self.assertEqual(benchmark.select_encoders(['oxipng:3,4,5,6', 'webp:9', 'avif-aom:0,6', 'jxl:8,9,10']),
                          {'oxipng': ('3', '4', '5', '6'), 'webp': ('9',), 'avif-aom': ('0', '6'), 'jxl': ('8', '9', '10')})
         for encoder in ('spng-miniz', 'spng-ng'):

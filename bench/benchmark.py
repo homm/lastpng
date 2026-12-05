@@ -580,7 +580,7 @@ def main():
     parser.add_argument("--raw-bytes-below", type=int, help="only measure inputs with fewer packed pixel bytes")
     parser.add_argument("--encoder", nargs="+", action="extend",
                         metavar=ENCODER_METAVAR,
-                        help="select encoders and optional presets (repeatable; default: eight PNG encoders)\n" + PRESET_HELP)
+                        help="select encoders and optional presets (repeatable; default: nine PNG encoders)\n" + PRESET_HELP)
     parser.add_argument("--overwrite", action="store_true", help="clear entire selected encoder/preset series before measuring")
     parser.add_argument("--resume", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
@@ -630,7 +630,7 @@ def main():
     adapters = {e: NativeAdapter(ffi, rust, library, e) for e, library in native.items()}
     ffi.cdef("const char *encoder_version(const char *);")
     worker = threading.local()
-    rust_encoders = ("rust-png", "oxipng", "lastpng")
+    rust_encoders = ("rust-png", "oxipng", "oxipng-zopfli", "lastpng")
     ffi.cdef("""long long encode_png_bytes(const char *, const char *, const char *,
                 unsigned char **, size_t *, char *, size_t);
                 long long prepare_png(const char *, void **, char *, size_t);

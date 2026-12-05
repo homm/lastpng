@@ -271,6 +271,7 @@ class PlotTests(unittest.TestCase):
                     'avif-aom': ('7', '8', '9'),
                     'jxl': tuple(map(str, range(1, 8))),
                     'oxipng': ('0', '1', '2'),
+                    'oxipng-zopfli': ('0', '1', '2'),
                     'webp': tuple(map(str, range(9))),
                     'zopflipng': ('default',)}
         with tempfile.TemporaryDirectory() as directory:
