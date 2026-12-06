@@ -50,6 +50,26 @@ fn count_log(n: u32) -> i64 {
     i64::from(n) * i64::from(k) + 2 * i64::from(n - (1 << k))
 }
 
+#[inline(always)]
+fn residual<const F: u8, const RGBA: bool>(raw: &[u8], above: &[u8], bpp: usize, i: usize) -> u8 {
+    // Future hidden RGB is replaced by its predictor; visible neighbours
+    // still use the original rows because their reconstruction is unknown.
+    if RGBA && i % 4 != 3 && raw[i / 4 * 4 + 3] == 0 {
+        return 0;
+    }
+    if F == 0 {
+        return raw[i];
+    }
+    let left = if F != 2 && i >= bpp { raw[i - bpp] } else { 0 };
+    let up = if F >= 2 { above[i] } else { 0 };
+    let corner = if F == 4 && i >= bpp {
+        above[i - bpp]
+    } else {
+        0
+    };
+    raw[i].wrapping_sub(super::hidden_predict::<F>(left, up, corner))
+}
+
 impl Counts {
     fn new() -> Self {
         Self {
@@ -58,6 +78,155 @@ impl Counts {
         }
     }
 
+    fn describe_row(&mut self, raw: &[u8], above: &[u8], bpp: usize, rgba: bool) -> RowFeatures {
+        let mut features = RowFeatures::default();
+        let mut scores = [[0i64; 3]; 5];
+        let mut any = false;
+        macro_rules! describe {
+            ($rgba:literal) => {
+                any |=
+                    self.describe_filter::<0, $rgba>(raw, above, bpp, &mut features, &mut scores);
+                self.describe_filter::<1, $rgba>(raw, above, bpp, &mut features, &mut scores);
+                self.describe_filter::<2, $rgba>(raw, above, bpp, &mut features, &mut scores);
+                self.describe_filter::<3, $rgba>(raw, above, bpp, &mut features, &mut scores);
+                self.describe_filter::<4, $rgba>(raw, above, bpp, &mut features, &mut scores);
+            };
+        }
+        if rgba && raw.chunks_exact(4).any(|pixel| pixel[3] == 0) {
+            describe!(true);
+        } else {
+            describe!(false);
+        }
+        let bytes = raw.len();
+        let stride = bytes + 1;
+        for f in 0..5 {
+            let [one, distinct, two] = scores[f];
+            features.entropy[f] = [
+                (count_log(stride as u32) - one) as f32 / (stride * 8) as f32,
+                (count_log(bytes as u32) - two) as f32 / (bytes * 16) as f32,
+                -distinct as f32 / bytes as f32,
+            ];
+        }
+        for j in 0..3 {
+            let mut best = 0;
+            for f in 1..5 {
+                if scores[f][j] > scores[best][j] {
+                    best = f;
+                }
+            }
+            features.vote[j] = if any { best } else { 0 };
+            for f in 0..5 {
+                features.gap[f][j] =
+                    ((scores[best][j] - scores[f][j]) as f64 / stride as f64) as f32;
+            }
+        }
+        features
+    }
+
+    fn describe_filter<const F: u8, const RGBA: bool>(
+        &mut self,
+        raw: &[u8],
+        above: &[u8],
+        bpp: usize,
+        features: &mut RowFeatures,
+        scores: &mut [[i64; 3]; 5],
+    ) -> bool {
+        let bytes = raw.len();
+        let stride = bytes + 1;
+        let f = F as usize;
+        let residual = |i| residual::<F, RGBA>(raw, above, bpp, i);
+        let any = (0..bytes).any(|i| residual(i) != 0);
+        if !any {
+            let tagged = usize::from(F != 0);
+            scores[f] = [
+                count_log((stride - tagged) as u32),
+                -1 - i64::from(F != 0 && bytes > 1),
+                count_log((bytes - tagged) as u32),
+            ];
+            features.sample[f] = [0., 1.];
+            return false;
+        }
+        if self.base > u32::MAX - stride as u32 {
+            self.pairs.fill(0);
+            self.base = 0;
+        }
+        let mut counts = [0u32; 256];
+        counts[f] = 1;
+        let mut previous = F;
+        let mut distinct = 0i64;
+        let mut two = 0i64;
+        macro_rules! count {
+            ($value:expr) => {{
+                let value = $value;
+                counts[value as usize] += 1;
+                let key = u16::from_ne_bytes([previous, value]);
+                let entry = &mut self.pairs[usize::from(key)];
+                let old = entry.saturating_sub(self.base);
+                let unseen = i64::from(old == 0);
+                *entry = self.base + old + 1;
+                distinct -= unseen;
+                // count_log(old + 1) - count_log(old), including old == 0.
+                two += i64::from(33 - old.leading_zeros()) - unseen;
+                previous = value;
+            }};
+        }
+        if RGBA {
+            let mut left = &[0; 4];
+            let mut corner = &[0; 4];
+            for (pixel, up) in raw.as_chunks::<4>().0.iter().zip(above.as_chunks::<4>().0) {
+                let hidden = pixel[3] == 0;
+                for c in 0..4 {
+                    count!(if hidden && c < 3 {
+                        0
+                    } else {
+                        pixel[c].wrapping_sub(super::hidden_predict::<F>(left[c], up[c], corner[c]))
+                    });
+                }
+                left = pixel;
+                corner = up;
+            }
+        } else {
+            let prefix = bytes.min(bpp);
+            for (&value, &up) in raw[..prefix].iter().zip(&above[..prefix]) {
+                count!(value.wrapping_sub(super::hidden_predict::<F>(0, up, 0)));
+            }
+            for ((&value, &up), (&left, &corner)) in raw[prefix..]
+                .iter()
+                .zip(&above[prefix..])
+                .zip(raw.iter().zip(above))
+            {
+                count!(value.wrapping_sub(super::hidden_predict::<F>(left, up, corner)));
+            }
+        }
+        self.base += stride as u32;
+        scores[f] = [counts.iter().copied().map(count_log).sum(), distinct, two];
+        let width = bytes.min(12);
+        let patches = if width == bytes { 1 } else { 8 };
+        let (mut magnitude, mut zeros) = (0u32, 0u32);
+        for a in 0..patches {
+            let start = (2 * a + 1) * (bytes - width) / 16;
+            for i in start..start + width {
+                let value = residual(i);
+                magnitude += u32::from(value.min(value.wrapping_neg()));
+                zeros += u32::from(value == 0);
+            }
+        }
+        features.sample[f] = [
+            magnitude as f32 / (patches * width * 128) as f32,
+            zeros as f32 / (patches * width) as f32,
+        ];
+        for k in 0..8 {
+            let mut sample = [0; 4];
+            let start = (2 * k + 1) * bytes.saturating_sub(4) / 16;
+            for (j, value) in sample[..bytes.min(4)].iter_mut().enumerate() {
+                *value = residual(start + j);
+            }
+            features.signature[f][k] = u32::from_le_bytes(sample);
+        }
+        true
+    }
+
+    #[cfg(test)]
     fn describe(&mut self, planes: &[u8], stride: usize) -> RowFeatures {
         let bytes = stride - 1;
         let width = bytes.min(12);
@@ -150,33 +319,6 @@ impl Counts {
     }
 }
 
-// Each filter reconstructs its own RGB values beneath fully transparent pixels.
-fn hidden_candidates(raw: &[u8], above: &[u8], planes: &mut [u8], recon: &mut [u8]) {
-    for (f, (plane, row)) in planes
-        .chunks_exact_mut(raw.len() + 1)
-        .zip(recon.chunks_exact_mut(raw.len()))
-        .enumerate()
-    {
-        for x in 0..raw.len() {
-            let left = if x >= 4 { row[x - 4] } else { 0 };
-            let corner = if x >= 4 { above[x - 4] } else { 0 };
-            let pred = match f {
-                0 => 0,
-                1 => left,
-                2 => above[x],
-                3 => ((left as u16 + above[x] as u16) / 2) as u8,
-                _ => crate::paeth(left, above[x], corner),
-            };
-            row[x] = if x % 4 != 3 && raw[x | 3] == 0 {
-                pred
-            } else {
-                raw[x]
-            };
-            plane[x + 1] = row[x].wrapping_sub(pred);
-        }
-    }
-}
-
 pub(crate) fn fixed_filter(image: &RowImage<'_>) -> bool {
     image.color == ColorType::Indexed
         && matches!(image.depth, crate::BitDepth::Two | crate::BitDepth::Four)
@@ -203,7 +345,6 @@ struct Lookahead {
     next: usize,
     packed: Vec<u8>,
     above: Vec<u8>,
-    planes: Vec<Vec<u8>>,
     signals: Vec<[[f32; 10]; 5]>,
     moments: Vec<[[f64; 20]; 5]>,
 }
@@ -218,19 +359,12 @@ impl Lookahead {
             next: 0,
             packed: Vec::new(),
             above: vec![0; bytes],
-            planes: vec![Vec::new(); height.min(256)],
             signals: vec![[[0.; 10]; 5]; window],
             moments: vec![[[0.; 20]; 5]; window],
         }
     }
 
-    fn advance(
-        &mut self,
-        image: &RowImage<'_>,
-        end: usize,
-        bpp: usize,
-        paeth: &impl Fn(&[u8], &[u8], &[u8], &[u8], &mut [u8]),
-    ) {
+    fn advance(&mut self, image: &RowImage<'_>, end: usize, bpp: usize) {
         let window = self.moments.len();
         while self.next < end {
             let y = self.next;
@@ -241,18 +375,15 @@ impl Lookahead {
                 &self.above
             };
             let repeated = raw == above;
-            let slot = y % self.planes.len();
-            let planes = &mut self.planes[slot];
             let current = if repeated && self.repeated {
-                planes.clear();
                 self.previous.clone()
             } else {
-                planes.resize(5 * (raw.len() + 1), 0);
-                for (f, plane) in planes.chunks_exact_mut(raw.len() + 1).enumerate() {
-                    plane[0] = f as u8;
-                    crate::filter_span(raw, above, bpp, f as u8, 0, &mut plane[1..], paeth);
-                }
-                self.counts.describe(planes, raw.len() + 1)
+                self.counts.describe_row(
+                    raw,
+                    above,
+                    bpp,
+                    image.color == ColorType::Rgba && image.depth == crate::BitDepth::Eight,
+                )
             };
             let slot = y % window;
             let [prev, next] = self
@@ -359,14 +490,12 @@ pub(super) fn filter(
         let stride = bytes + 1;
         let hints = [stride, bpp];
         let rgba = image.color == ColorType::Rgba && image.depth == crate::BitDepth::Eight;
-        let mut planes = vec![0; 5 * stride];
-        for (f, plane) in planes.chunks_exact_mut(stride).enumerate() {
-            plane[0] = f as u8;
-        }
         let mut previous = vec![0; bytes];
         let mut recon = Vec::new();
+        let mut hidden = super::HiddenPixels::default();
         let height = image.rows.len();
         let mut trial = Vec::new();
+        let mut candidates = vec![0; 5 * stride];
         let mut lookahead = Lookahead::new(bytes, height);
         let window = lookahead.moments.len();
         let mut last = 0;
@@ -380,22 +509,17 @@ pub(super) fn filter(
             .layout
             .try_visit_rows(image.rows, &[], |pos, raw, above| {
                 trials.trim_history(&mut trial);
-                lookahead.advance(image, height.min(pos + 256), bpp, &filter_paeth);
-                let cached = &lookahead.planes[pos % lookahead.planes.len()];
+                lookahead.advance(image, height.min(pos + 256), bpp);
+                let original_above = above;
                 let reconstructed_above = use_previous && pos > 0;
                 let above = if use_previous { &previous } else { above };
-                use_previous = rgba && raw.chunks_exact(4).any(|p| p[3] == 0);
-                let candidates = if use_previous {
-                    recon.resize(5 * bytes, 0);
-                    hidden_candidates(raw, above, &mut planes, &mut recon);
-                    &planes
-                } else if !reconstructed_above && !cached.is_empty() {
-                    cached
-                } else {
-                    for (f, plane) in planes.chunks_exact_mut(stride).enumerate() {
+                {
+                    let original_above = if pos == 0 { above } else { original_above };
+                    for (f, plane) in candidates.chunks_exact_mut(stride).enumerate() {
+                        plane[0] = f as u8;
                         crate::filter_span(
                             raw,
-                            above,
+                            original_above,
                             bpp,
                             f as u8,
                             0,
@@ -403,11 +527,45 @@ pub(super) fn filter(
                             &filter_paeth,
                         );
                     }
-                    &planes
-                };
+                }
+                if rgba && (reconstructed_above || raw.chunks_exact(4).any(|p| p[3] == 0)) {
+                    hidden.prepare(raw, reconstructed_above.then_some(original_above), above);
+                    use_previous = hidden.any;
+                    if hidden.any || hidden.above_changed {
+                        recon.resize(5 * bytes, 0);
+                        for (f, (plane, row)) in candidates
+                            .chunks_exact_mut(stride)
+                            .zip(recon.chunks_exact_mut(bytes))
+                            .enumerate()
+                        {
+                            match f {
+                                0 => {
+                                    super::patch_hidden::<0>(raw, above, plane, row, &hidden, true)
+                                }
+                                1 => {
+                                    super::patch_hidden::<1>(raw, above, plane, row, &hidden, true)
+                                }
+                                2 => {
+                                    super::patch_hidden::<2>(raw, above, plane, row, &hidden, true)
+                                }
+                                3 => {
+                                    super::patch_hidden::<3>(raw, above, plane, row, &hidden, true)
+                                }
+                                4 => {
+                                    super::patch_hidden::<4>(raw, above, plane, row, &hidden, true)
+                                }
+                                _ => unreachable!(),
+                            }
+                        }
+                    }
+                } else {
+                    use_previous = false;
+                }
+                let candidates = &*candidates;
+                let moments = &lookahead.moments;
+                let signals = &lookahead.signals;
 
                 let (best, _) = trials.select(&mut trial, candidates, stride, &hints, |g, x| {
-                    let moments = &lookahead.moments;
                     let mut inputs = [[0f32; 210]; 5];
                     for f in 0..5 {
                         let z = &mut inputs[f];
@@ -450,7 +608,7 @@ pub(super) fn filter(
                         z[36] = freq[f] as f32;
                         z[37] = drift[f] as f32;
                         drift[f] = drift[f] * 0.875 + 0.125 * log_gap;
-                        let current = &lookahead.signals[pos % window][f];
+                        let current = &signals[pos % window][f];
                         z[38..48].copy_from_slice(current);
                         z[48] = f32::from(image.transparency.is_some());
                         z[49] = (image.palette.map_or(0, |p| p.len() / 3) as f32) / 256.;
@@ -485,7 +643,28 @@ pub(super) fn filter(
                 });
                 last = best;
                 if use_previous {
-                    previous.copy_from_slice(&recon[best * bytes..(best + 1) * bytes]);
+                    let row = &mut recon[best * bytes..(best + 1) * bytes];
+                    for (dst, src) in row[..hidden.tail * 4]
+                        .chunks_exact_mut(4)
+                        .zip(raw.chunks_exact(4))
+                    {
+                        if src[3] != 0 {
+                            dst[..3].copy_from_slice(&src[..3]);
+                        }
+                        dst[3] = src[3];
+                    }
+                    match best {
+                        0 => super::reconstruct_hidden_tail::<0>(row, above, hidden.tail),
+                        1 => super::reconstruct_hidden_tail::<1>(row, above, hidden.tail),
+                        2 => super::reconstruct_hidden_tail::<2>(row, above, hidden.tail),
+                        3 => super::reconstruct_hidden_tail::<3>(row, above, hidden.tail),
+                        4 => super::reconstruct_hidden_tail::<4>(row, above, hidden.tail),
+                        _ => unreachable!(),
+                    }
+                    use_previous = row != raw;
+                    if use_previous {
+                        previous.copy_from_slice(row);
+                    }
                 }
                 write(&candidates[best * stride..][..stride])
             })
@@ -495,6 +674,79 @@ pub(super) fn filter(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_statistics_match_filtered_bytes_with_hidden_rgb_zeroed() {
+        for bpp in [1, 2, 3, 4, 6, 8] {
+            for pixels in [1, 2, 3, 4, 13, 31, 128] {
+                for pattern in 0..5 {
+                    let bytes = pixels * bpp;
+                    let raw: Vec<u8> = (0..bytes)
+                        .map(|i| match pattern {
+                            0 => 0,
+                            1 => 1,
+                            4 if i < bytes / 2 => 0,
+                            _ => (i * 73 + i / 7 * 19) as u8,
+                        })
+                        .collect();
+                    let above: Vec<u8> = if pattern == 4 {
+                        vec![0; bytes]
+                    } else if pattern == 3 {
+                        raw.clone()
+                    } else {
+                        (0..bytes).map(|i| (i * 37 + 11) as u8).collect()
+                    };
+                    for rgba in [false, true] {
+                        if rgba && bpp != 4 {
+                            continue;
+                        }
+                        let mut raw = raw.clone();
+                        if rgba {
+                            for (i, pixel) in raw.chunks_exact_mut(4).enumerate() {
+                                pixel[3] = if pattern != 0 && i % 3 == 0 { 0 } else { 255 };
+                            }
+                        }
+                        let stride = bytes + 1;
+                        let mut planes = vec![0; 5 * stride];
+                        crate::row_ops::with_paeth!(|filter_paeth| {
+                            for (f, plane) in planes.chunks_exact_mut(stride).enumerate() {
+                                plane[0] = f as u8;
+                                crate::filter_span(
+                                    &raw,
+                                    &above,
+                                    bpp,
+                                    f as u8,
+                                    0,
+                                    &mut plane[1..],
+                                    &filter_paeth,
+                                );
+                                if rgba {
+                                    for (pixel, residual) in
+                                        raw.chunks_exact(4).zip(plane[1..].chunks_exact_mut(4))
+                                    {
+                                        if pixel[3] == 0 {
+                                            residual[..3].fill(0);
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                        let mut expected = Counts::new();
+                        let mut actual = Counts::new();
+                        expected.base = u32::MAX - stride as u32;
+                        actual.base = expected.base;
+                        let expected = expected.describe(&planes, stride);
+                        let actual = actual.describe_row(&raw, &above, bpp, rgba);
+                        assert_eq!(actual.entropy, expected.entropy);
+                        assert_eq!(actual.signature, expected.signature);
+                        assert_eq!(actual.sample, expected.sample);
+                        assert_eq!(actual.gap, expected.gap);
+                        assert_eq!(actual.vote, expected.vote);
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn pair_entropy_survives_counter_wrap_between_filters() {

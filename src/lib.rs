@@ -289,46 +289,134 @@ fn filter_transparent_rgb(pixels: &[&[u8]], stride: usize, filtered: &mut [u8]) 
     );
 }
 
+#[derive(Default)]
+struct HiddenPixels {
+    tail: usize,
+    any: bool,
+    above_changed: bool,
+}
+
+impl HiddenPixels {
+    fn prepare(&mut self, raw: &[u8], original_above: Option<&[u8]>, above: &[u8]) {
+        let raw = raw.as_chunks::<4>().0;
+        self.any = raw.iter().any(|p| p[3] == 0);
+        self.tail = raw.iter().rposition(|p| p[3] != 0).map_or(0, |x| x + 1);
+        self.above_changed = original_above.is_some_and(|original| original != above);
+    }
+}
+
+#[inline]
+fn hidden_predict<const F: u8>(left: u8, above: u8, corner: u8) -> u8 {
+    match F {
+        0 => 0,
+        1 => left,
+        2 => above,
+        3 => ((left as u16 + above as u16) / 2) as u8,
+        4 => paeth(left, above, corner),
+        _ => unreachable!(),
+    }
+}
+
+// The input residuals already contain the exact alpha bytes. Only RGB changes.
+fn patch_hidden<const F: u8>(
+    raw: &[u8],
+    above: &[u8],
+    out: &mut [u8],
+    row: &mut [u8],
+    pixels: &HiddenPixels,
+    defer_tail: bool,
+) {
+    let raw = raw.as_chunks::<4>().0;
+    let above = above.as_chunks::<4>().0;
+    let row = row.as_chunks_mut::<4>().0;
+    let out = out[1..].as_chunks_mut::<4>().0;
+    if defer_tail {
+        for pixel in &mut out[pixels.tail..] {
+            *pixel = (u32::from_le_bytes(*pixel) & 0xff000000).to_le_bytes();
+        }
+    }
+    let end = if defer_tail { pixels.tail } else { raw.len() };
+    for x in 0..end {
+        let hidden = raw[x][3] == 0;
+        let left_hidden = x > 0 && raw[x - 1][3] == 0;
+        if !hidden && !((F == 1 || F >= 3) && left_hidden) && !(F >= 2 && pixels.above_changed) {
+            continue;
+        }
+        let left = if (F == 1 || F >= 3) && x > 0 {
+            if left_hidden { row[x - 1] } else { raw[x - 1] }
+        } else {
+            [0; 4]
+        };
+        let up = if F >= 2 { above[x] } else { [0; 4] };
+        let corner = if F == 4 && x > 0 {
+            above[x - 1]
+        } else {
+            [0; 4]
+        };
+        for k in 0..3 {
+            let prediction = hidden_predict::<F>(left[k], up[k], corner[k]);
+            if hidden {
+                row[x][k] = prediction;
+                out[x][k] = 0;
+            } else {
+                out[x][k] = raw[x][k].wrapping_sub(prediction);
+            }
+        }
+    }
+}
+
+fn reconstruct_hidden_tail<const F: u8>(row: &mut [u8], above: &[u8], start: usize) {
+    let row = row.as_chunks_mut::<4>().0;
+    let above = above.as_chunks::<4>().0;
+    if F == 0 {
+        row[start..].fill([0; 4]);
+    } else if F == 1 {
+        let mut left = if start == 0 { [0; 4] } else { row[start - 1] };
+        left[3] = 0;
+        row[start..].fill(left);
+    } else if F == 2 {
+        for (dst, src) in row[start..].iter_mut().zip(&above[start..]) {
+            *dst = (u32::from_le_bytes(*src) & 0x00ffffff).to_le_bytes();
+        }
+    } else {
+        for x in start..row.len() {
+            let left = if x == 0 { [0; 4] } else { row[x - 1] };
+            let corner = if x == 0 { [0; 4] } else { above[x - 1] };
+            for k in 0..3 {
+                row[x][k] = hidden_predict::<F>(left[k], above[x][k], corner[k]);
+            }
+            row[x][3] = 0;
+        }
+    }
+}
+
 fn repair_transparent_rows(pixels: &[&[u8]], filtered: &mut [u8], above: &mut Vec<u8>) {
     let stride = above.len();
     let mut row = vec![0; stride];
+    let mut hidden = HiddenPixels::default();
+    let mut original_above = None;
+    let mut above_changed = false;
     for (raw, out) in pixels
         .iter()
         .copied()
         .zip(filtered.chunks_exact_mut(stride + 1))
     {
         row.copy_from_slice(raw);
-        let filter = out[0];
-        let mut apply = |predict: fn(u8, u8, u8) -> u8| {
-            for x in (0..stride).step_by(4) {
-                let hidden = raw[x + 3] == 0;
-                if !hidden
-                    && (x == 0 || raw[x - 1] != 0)
-                    && above[x + 3] != 0
-                    && (x == 0 || above[x - 1] != 0)
-                {
-                    continue;
-                }
-                for i in x..x + 3 {
-                    let left = if x == 0 { 0 } else { row[i - 4] };
-                    let corner = if x == 0 { 0 } else { above[i - 4] };
-                    let prediction = predict(left, above[i], corner);
-                    if hidden {
-                        row[i] = prediction;
-                    }
-                    out[i + 1] = row[i].wrapping_sub(prediction);
-                }
+        let has_hidden = raw.chunks_exact(4).any(|p| p[3] == 0);
+        if above_changed || has_hidden {
+            hidden.prepare(raw, original_above.filter(|_| above_changed), above);
+            match out[0] {
+                0 => patch_hidden::<0>(raw, above, out, &mut row, &hidden, false),
+                1 => patch_hidden::<1>(raw, above, out, &mut row, &hidden, false),
+                2 => patch_hidden::<2>(raw, above, out, &mut row, &hidden, false),
+                3 => patch_hidden::<3>(raw, above, out, &mut row, &hidden, false),
+                4 => patch_hidden::<4>(raw, above, out, &mut row, &hidden, false),
+                _ => unreachable!(),
             }
-        };
-        match filter {
-            0 => apply(|_, _, _| 0),
-            1 => apply(|l, _, _| l),
-            2 => apply(|_, a, _| a),
-            3 => apply(|l, a, _| ((l as u16 + a as u16) / 2) as u8),
-            4 => apply(paeth),
-            _ => unreachable!(),
         }
+        above_changed = has_hidden && row != raw;
         std::mem::swap(&mut row, above);
+        original_above = Some(raw);
     }
 }
 
@@ -1834,7 +1922,7 @@ mod tests {
         assert_eq!(
             filters,
             [
-                0, 0, 0, 0, 0, 0, 1, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+                0, 4, 0, 4, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
                 1, 1, 1, 1
             ]
         );
@@ -1842,7 +1930,7 @@ mod tests {
 
     #[test]
     fn max_effort_preserves_alpha_and_visible_colors_on_mixed_rgba_rows() {
-        // Exercise continuous transparency and a return to opaque rows across bands.
+        // Exercise continuous transparency across the lookahead cache and history window.
         for height in [32usize, 1400, 2800] {
             let mut pixels = Vec::new();
             for y in 0..height {
@@ -1881,6 +1969,138 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn transparent_candidates_match_scalar_reference() {
+        row_ops::with_paeth!(|filter_paeth| {
+            for width in [1, 2, 3, 4, 5, 15, 16, 17, 65] {
+                let bytes = width * 4;
+                for pattern in 0..7 {
+                    let mut raw: Vec<_> = (0..bytes).map(|i| (i * 71 + 19) as u8).collect();
+                    let original: Vec<_> = (0..bytes).map(|i| (i * 23 + 7) as u8).collect();
+                    let mut above = original.clone();
+                    for x in 0..width {
+                        raw[4 * x + 3] = match pattern {
+                            0 => 255,
+                            1 => 0,
+                            2 if x % 2 == 0 => 0,
+                            3 if x >= width / 2 => 0,
+                            4 if x < width / 2 => 0,
+                            5 if x % 4 == 0 => 0,
+                            _ => {
+                                if x % 2 == 0 {
+                                    1
+                                } else {
+                                    254
+                                }
+                            }
+                        };
+                        if (x + pattern) % 3 == 0 {
+                            above[4 * x..4 * x + 3].fill(0);
+                        }
+                    }
+                    let mut hidden = HiddenPixels::default();
+                    hidden.prepare(&raw, Some(&original), &above);
+                    for f in 0..5 {
+                        let mut expected = vec![0; bytes + 1];
+                        let mut reconstructed = vec![0; bytes];
+                        expected[0] = f;
+                        for i in 0..bytes {
+                            let left = if i >= 4 { reconstructed[i - 4] } else { 0 };
+                            let corner = if i >= 4 { above[i - 4] } else { 0 };
+                            let pred = match f {
+                                0 => 0,
+                                1 => left,
+                                2 => above[i],
+                                3 => ((left as u16 + above[i] as u16) / 2) as u8,
+                                _ => paeth(left, above[i], corner),
+                            };
+                            reconstructed[i] = if i % 4 != 3 && raw[i | 3] == 0 {
+                                pred
+                            } else {
+                                raw[i]
+                            };
+                            expected[i + 1] = reconstructed[i].wrapping_sub(pred);
+                        }
+                        for defer in [false, true] {
+                            let mut actual = vec![0; bytes + 1];
+                            actual[0] = f;
+                            filter_span(&raw, &original, 4, f, 0, &mut actual[1..], &filter_paeth);
+                            let mut row = raw.clone();
+                            match f {
+                                0 => patch_hidden::<0>(
+                                    &raw,
+                                    &above,
+                                    &mut actual,
+                                    &mut row,
+                                    &hidden,
+                                    defer,
+                                ),
+                                1 => patch_hidden::<1>(
+                                    &raw,
+                                    &above,
+                                    &mut actual,
+                                    &mut row,
+                                    &hidden,
+                                    defer,
+                                ),
+                                2 => patch_hidden::<2>(
+                                    &raw,
+                                    &above,
+                                    &mut actual,
+                                    &mut row,
+                                    &hidden,
+                                    defer,
+                                ),
+                                3 => patch_hidden::<3>(
+                                    &raw,
+                                    &above,
+                                    &mut actual,
+                                    &mut row,
+                                    &hidden,
+                                    defer,
+                                ),
+                                4 => patch_hidden::<4>(
+                                    &raw,
+                                    &above,
+                                    &mut actual,
+                                    &mut row,
+                                    &hidden,
+                                    defer,
+                                ),
+                                _ => unreachable!(),
+                            }
+                            if defer {
+                                match f {
+                                    0 => {
+                                        reconstruct_hidden_tail::<0>(&mut row, &above, hidden.tail)
+                                    }
+                                    1 => {
+                                        reconstruct_hidden_tail::<1>(&mut row, &above, hidden.tail)
+                                    }
+                                    2 => {
+                                        reconstruct_hidden_tail::<2>(&mut row, &above, hidden.tail)
+                                    }
+                                    3 => {
+                                        reconstruct_hidden_tail::<3>(&mut row, &above, hidden.tail)
+                                    }
+                                    4 => {
+                                        reconstruct_hidden_tail::<4>(&mut row, &above, hidden.tail)
+                                    }
+                                    _ => unreachable!(),
+                                }
+                            }
+                            assert_eq!(
+                                actual, expected,
+                                "filter {f}, width {width}, pattern {pattern}"
+                            );
+                            assert_eq!(row, reconstructed);
+                        }
+                    }
+                }
+            }
+        });
     }
 
     #[test]
