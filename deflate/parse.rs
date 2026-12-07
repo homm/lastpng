@@ -406,7 +406,9 @@ fn price_inner<const FLAT: bool>(
     let extra = extra.map(|m| &m[..raw.len()]);
     let alternatives =
         alternatives.map(|(a, start)| (&a.items, &a.offsets[start..=start + raw.len()]));
-    for at in (0..raw.len()).rev() {
+    let mut at = raw.len();
+    while at != 0 {
+        at -= 1;
         let mut best = literal_cost[raw[at] as usize] + costs[at + 1];
         let mut priced = 2;
         let mut long_limit = 0;
@@ -420,6 +422,21 @@ fn price_inner<const FLAT: bool>(
         };
         if m.len == 0 && near.len == 0 && others.is_empty() {
             costs[at] = best;
+            // Skipped match searches leave runs of literal-only positions.
+            if FLAT && let Some((_, offsets)) = alternatives {
+                let end = offsets[at];
+                while at != 0 && offsets[at - 1] == end {
+                    at -= 1;
+                    best += literal_cost[raw[at] as usize];
+                    costs[at] = best;
+                }
+            } else if !FLAT && alternatives.is_none() && let Some(extra) = extra {
+                while at != 0 && (matches[at - 1].len | extra[at - 1].len) == 0 {
+                    at -= 1;
+                    best += literal_cost[raw[at] as usize];
+                    costs[at] = best;
+                }
+            }
             continue;
         }
         // A single distinct match needs only the minimum, not the whole
@@ -538,6 +555,78 @@ fn price_inner<const FLAT: bool>(
 
 use super::scanline::{Histogram, Options};
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn literal_runs_preserve_primary_and_extra_match_boundaries() {
+        let raw = b"abcabcabcXYZXYZXYZ!";
+        let expected = vec![
+            Token::Literal(b'a'), Token::Literal(b'b'), Token::Literal(b'c'),
+            Token::Match { len: 6, distance: 3 },
+            Token::Literal(b'X'), Token::Literal(b'Y'), Token::Literal(b'Z'),
+            Token::Match { len: 6, distance: 3 }, Token::Literal(b'!'),
+        ];
+        let mut matches = vec![Match::default(); raw.len()];
+        let mut extra = matches.clone();
+        matches[3] = Match { len: 6, distance: 3 };
+        extra[12] = Match { len: 6, distance: 3 };
+        let alternatives = Alternatives { offsets: vec![0; raw.len() + 1], items: Vec::new() };
+        for alternatives in [None, Some((&alternatives, 0))] {
+            assert_eq!(
+                price::<false>(raw, &matches, Some(&extra), alternatives, &expected, Pricing::Integer, 0.5, 0),
+                expected,
+            );
+        }
+        matches[3] = Match::default();
+        extra[12] = Match::default();
+        assert_eq!(
+            price::<false>(raw, &matches, Some(&extra), None, &expected, Pricing::Integer, 0.5, 0),
+            raw.iter().copied().map(Token::Literal).collect::<Vec<_>>(),
+        );
+    }
+
+    #[test]
+    fn flat_candidates_preserve_distance_ties_and_empty_ranges() {
+        let raw = b"aaaaaaaaaaaaaaaaaaaaaaaa!";
+        let longest = Match { len: 6, distance: 4 };
+        let closest = Match { len: 6, distance: 3 };
+        let mut matches = vec![Match::default(); raw.len()];
+        let mut extra = matches.clone();
+        let mut alternatives = Alternatives { offsets: Vec::new(), items: Vec::new() };
+        let mut flat = Alternatives { offsets: Vec::new(), items: Vec::new() };
+        for at in 0..raw.len() {
+            alternatives.offsets.push(alternatives.items.len());
+            flat.offsets.push(flat.items.len());
+            if at == 4 || at == 13 {
+                matches[at] = longest;
+                extra[at] = closest;
+                alternatives.items.push(longest);
+                flat.items.extend([closest, longest]);
+            }
+        }
+        alternatives.offsets.push(alternatives.items.len());
+        flat.offsets.push(flat.items.len());
+        let seed = [
+            Token::Literal(b'a'), Token::Literal(b'!'),
+            Token::Match { len: 6, distance: 3 }, Token::Match { len: 6, distance: 4 },
+        ];
+        for entropy in [false, true] {
+            let legacy = price::<false>(
+                raw, &matches, Some(&extra), Some((&alternatives, 0)), &seed,
+                if entropy { Pricing::Entropy } else { Pricing::Integer }, 0.5, 0,
+            );
+            let flattened = price::<true>(
+                raw, &matches, None, Some((&flat, 0)), &seed,
+                if entropy { Pricing::Entropy } else { Pricing::Integer }, 0.5, 0,
+            );
+            assert!(legacy.contains(&Token::Match { len: 6, distance: 4 }));
+            assert_eq!(flattened, legacy);
+        }
+    }
+}
+
 pub(super) struct Parser {
     options: Options,
     preset: Option<super::Level>,
@@ -614,7 +703,7 @@ impl Parser {
             skip_until: 0,
             token_start: 0,
             matches: Vec::new(),
-            near: (dual && !matches!(level, Some(Level::MaxEffort))).then(Vec::new),
+            near: (dual && !matches!(level, Some(Level::Extra | Level::MaxEffort))).then(Vec::new),
             alternatives: (refine & ALTERNATIVES != 0)
                 .then(|| Alternatives { offsets: Vec::new(), items: Vec::new() }),
             seed: Vec::new(),
@@ -1144,7 +1233,7 @@ impl Parser {
                         if let Some(near) = near {
                             near[at - base] = best;
                         } else {
-                            // MaxEffort records every source of matches in priority order.
+                            // Extra and MaxEffort record all matches in priority order.
                             // The longest match used for seeding is already in this list.
                             alternatives.as_mut().unwrap().items.push(best);
                         }
@@ -1305,7 +1394,7 @@ impl Parser {
     ) -> Vec<Block> {
         let Options { passes, entropy, refine, .. } = self.options;
         let max_effort = matches!(self.preset, Some(super::Level::MaxEffort));
-        let price = if max_effort {
+        let price = if matches!(self.preset, Some(super::Level::Extra | super::Level::MaxEffort)) {
             price::<true>
         } else {
             price::<false>
