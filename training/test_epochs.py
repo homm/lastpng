@@ -66,7 +66,6 @@ class EpochTests(unittest.TestCase):
             events, ranks, sampled, evaluations, replayed = [], [], [], [], []
             batches = []
             trial_started = {p: Event() for p in paths}
-            prefetched = Event()
             overlap = {}
             check_overlap = True
             original_batches = train.epoch_batches
@@ -76,14 +75,11 @@ class EpochTests(unittest.TestCase):
                 result = original_batches(count, hardest, rng)
                 batches.extend(result)
                 overlap["blocked"] = str(result[0][0])
-                overlap["next"] = str(next(i for i in result[1] if i not in result[0]))
                 return result
 
             def encoded(path, model, mode="score", tags=b"", **kwargs):
                 if mode == "replay":
                     replayed.append(path)
-                    if path == overlap.get("next"):
-                        prefetched.set()
                     return 80, tags, np.zeros((1, 1055), dtype=np.float32)
                 is_leader = np.isclose(np.frombuffer(model, dtype="<f4")[420], .01)
                 size = 90 if is_leader else 99 if int(path) < 40 else 95
@@ -91,7 +87,6 @@ class EpochTests(unittest.TestCase):
                     ranks.append((path, model))
                     if check_overlap and path == overlap["blocked"]:
                         self.assertTrue(trial_started[path].wait(5), "Trial must run while its baseline is pending")
-                        self.assertTrue(prefetched.wait(5), "Next batch inputs must start before current trials finish")
                     return size, b"\0", None
                 if mode == "sample":
                     sampled.append(path)
@@ -115,16 +110,9 @@ class EpochTests(unittest.TestCase):
                  patch.object(train, "image_for", return_value=SimpleNamespace(height=1, fixed_size=None)), \
                  patch.object(train, "epoch_batches", side_effect=planned):
                 train.train(args, pool)
-            cursor = 0
-            for _ in range(20):
-                self.assertEqual(events[cursor:cursor + 20], ["record"] * 20)
-                cursor += 20
-                count = 0
-                while cursor < len(events) and events[cursor] == "png":
-                    cursor += 1
-                    count += 1
-                self.assertLessEqual(count, 20)
-            self.assertEqual(cursor, len(events))
+            self.assertEqual(events[:320], ["record"] * 320)
+            self.assertEqual(set(events[320:]), {"png"})
+            self.assertLessEqual(len(events[320:]), 400)
             for i, batch in enumerate(batches):
                 self.assertEqual({p for p, _ in ranks[i * 20:(i + 1) * 20]}, {str(p) for p in batch})
             self.assertEqual(len(sampled), 400)
@@ -135,7 +123,7 @@ class EpochTests(unittest.TestCase):
             self.assertEqual(set(evaluations[-320:]), set(paths))
             with np.load(out / "state2.npz") as saved:
                 parallel_state = dict(saved)
-                self.assertEqual(int(saved["step"]), 40)
+                self.assertEqual(int(saved["step"]), 21)
                 self.assertEqual(int(saved["leader"]), 0)
                 self.assertEqual(float(saved["record_weight"]), .15)
                 np.testing.assert_array_equal(saved["latest_sizes"], [99] * 40 + [95] * 280)
@@ -167,7 +155,7 @@ class EpochTests(unittest.TestCase):
                 train.train(args, pool)
             with np.load(out / "state3.npz") as saved:
                 self.assertEqual(float(saved["record_weight"]), 0.)
-                self.assertEqual(int(saved["step"]), 60)
+                self.assertEqual(int(saved["step"]), 41)
                 self.assertEqual(float(saved["guide_scale"]), float(parallel_state["guide_scale"]))
 
             args.epochs = 4

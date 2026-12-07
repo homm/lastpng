@@ -41,6 +41,7 @@ class ResumeTests(unittest.TestCase):
                     with np.load(run / f"state{epoch}.npz") as saved:
                         self.assertEqual(int(saved["rollback_stage"]), stage)
                         self.assertEqual(int(saved["step"]), 20)
+                        self.assertEqual(float(saved["record_weight"]), .4)
                         self.assertAlmostEqual(float(saved["lr"]), rate)
                         np.testing.assert_array_equal(saved["theta"], 0)
                 args.epochs = 18
