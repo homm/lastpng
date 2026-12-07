@@ -6,6 +6,59 @@ use std::borrow::Cow;
 use std::error::Error;
 use std::io::Write;
 
+fn write_chunk(out: &mut impl Write, kind: &[u8; 4], data: &[u8]) -> std::io::Result<()> {
+    let mut crc = crc32fast::Hasher::new();
+    crc.update(kind);
+    crc.update(data);
+    out.write_all(&(data.len() as u32).to_be_bytes())?;
+    out.write_all(kind)?;
+    out.write_all(data)?;
+    out.write_all(&crc.finalize().to_be_bytes())
+}
+
+pub(crate) const IDAT_SIZE: usize = 256 * 1024;
+
+struct IdatWriter<'a, W> {
+    out: &'a mut W,
+    pending: Vec<u8>,
+}
+
+impl<W: Write> IdatWriter<'_, W> {
+    fn emit(&mut self) -> std::io::Result<()> {
+        if !self.pending.is_empty() {
+            write_chunk(self.out, b"IDAT", &self.pending)?;
+            self.pending.clear();
+        }
+        Ok(())
+    }
+}
+
+impl<W: Write> Write for IdatWriter<'_, W> {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if self.pending.is_empty() && data.len() >= IDAT_SIZE {
+            write_chunk(self.out, b"IDAT", &data[..IDAT_SIZE])?;
+            return Ok(IDAT_SIZE);
+        }
+        let n = data.len().min(IDAT_SIZE - self.pending.len());
+        if self.pending.len() + n > self.pending.capacity() {
+            let capacity = (self.pending.capacity() * 2)
+                .max(self.pending.len() + n)
+                .min(IDAT_SIZE);
+            self.pending.reserve_exact(capacity - self.pending.len());
+        }
+        self.pending.extend_from_slice(&data[..n]);
+        if self.pending.len() == IDAT_SIZE {
+            self.emit()?;
+        }
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.emit()?;
+        self.out.flush()
+    }
+}
+
 struct Input<'a> {
     width: u32,
     height: u32,
@@ -43,8 +96,8 @@ pub struct OutputInfo {
 /// A prepared single-image encoder. Each output method consumes the encoder.
 pub struct Encoder<'a> {
     source: Input<'a>,
-    pixels: Option<Vec<u8>>,
-    info: OutputInfo,
+    pub(crate) pixels: Option<Vec<u8>>,
+    pub(crate) info: OutputInfo,
     level: Level,
 }
 
@@ -142,61 +195,47 @@ impl<'a> Encoder<'a> {
 
     /// Write a complete PNG to a sequential destination.
     pub fn write_png(self, out: impl Write) -> Result<(), Box<dyn Error>> {
-        self.write_png_with_model(out, row_model::compress)
+        let model = row_model::choose(self.level)?;
+        self.write_png_with_model(out, model)
     }
 
     pub(crate) fn write_png_with_model(
         self,
-        out: impl Write,
-        model: impl FnOnce(&RowImage<'_>, &RowImage<'_>, usize, usize) -> Option<Vec<u8>>,
+        mut out: impl Write,
+        model: impl FnMut(usize, usize, &row_model::Inputs) -> usize,
     ) -> Result<(), Box<dyn Error>> {
-        let mut enc = png::Encoder::new(out, self.info.width, self.info.height);
-        enc.set_color(self.info.color);
-        enc.set_depth(self.info.depth);
-        if let Some(p) = &self.info.palette {
-            enc.set_palette(p.as_slice());
-        }
-        if let Some(t) = &self.info.transparency {
-            enc.set_trns(t.as_slice());
-        }
-        let mut writer = enc.write_header()?;
-        let compressed = self.compress(model)?;
-        for chunk in compressed.chunks(i32::MAX as usize) {
-            writer.write_chunk(png::chunk::IDAT, chunk)?;
-        }
-        writer.finish()?;
+        out.write_all(b"\x89PNG\r\n\x1a\n")?;
+        let mut header = [0u8; 13];
+        header[..4].copy_from_slice(&self.info.width.to_be_bytes());
+        header[4..8].copy_from_slice(&self.info.height.to_be_bytes());
+        header[8] = self.info.depth as u8;
+        header[9] = self.info.color as u8;
+        // Compression, filtering and interlace methods are all zero.
+        write_chunk(&mut out, b"IHDR", &header)?;
+        self.write_image_chunks_with_model(&mut out, model)?;
+        write_chunk(&mut out, b"IEND", &[])?;
+        out.flush()?;
         Ok(())
     }
 
     /// Write optional PLTE and tRNS followed by consecutive IDAT chunks, with framing and CRCs.
     /// The caller writes the signature, IHDR, ancillary metadata and IEND.
     pub fn write_image_chunks(self, mut out: impl Write) -> Result<(), Box<dyn Error>> {
-        let mut write_chunk = |kind: &[u8; 4], data: &[u8]| -> std::io::Result<()> {
-            let mut crc = crc32fast::Hasher::new();
-            crc.update(kind);
-            crc.update(data);
-            out.write_all(&(data.len() as u32).to_be_bytes())?;
-            out.write_all(kind)?;
-            out.write_all(data)?;
-            out.write_all(&crc.finalize().to_be_bytes())
-        };
-        if let Some(palette) = &self.info.palette {
-            write_chunk(b"PLTE", palette)?;
-        }
-        if let Some(transparency) = &self.info.transparency {
-            write_chunk(b"tRNS", transparency)?;
-        }
-        let compressed = self.compress(row_model::compress)?;
-        for data in compressed.chunks(i32::MAX as usize) {
-            write_chunk(b"IDAT", data)?;
-        }
-        Ok(())
+        let model = row_model::choose(self.level)?;
+        self.write_image_chunks_with_model(&mut out, model)
     }
 
-    fn compress(
+    fn write_image_chunks_with_model(
         self,
-        model: impl FnOnce(&RowImage<'_>, &RowImage<'_>, usize, usize) -> Option<Vec<u8>>,
-    ) -> Result<Vec<u8>, Box<dyn Error>> {
+        out: &mut impl Write,
+        model: impl FnMut(usize, usize, &row_model::Inputs) -> usize,
+    ) -> Result<(), Box<dyn Error>> {
+        if let Some(palette) = &self.info.palette {
+            write_chunk(out, b"PLTE", palette)?;
+        }
+        if let Some(transparency) = &self.info.transparency {
+            write_chunk(out, b"tRNS", transparency)?;
+        }
         let source = self.source.view();
         let rows;
         let mut image = if let Some(pixels) = &self.pixels {
@@ -213,6 +252,30 @@ impl<'a> Encoder<'a> {
             source
         };
         image.transparency = self.info.transparency.as_deref();
-        compress(&image, &source, self.level, model)
+        let mut idat = IdatWriter {
+            out,
+            pending: Vec::new(),
+        };
+        compress(&image, self.level, model, &mut idat)?;
+        idat.emit()?;
+        Ok(())
+    }
+}
+
+#[test]
+fn exact_idat_boundary_has_no_empty_trailing_chunk() {
+    let data = vec![42; IDAT_SIZE];
+    let mut expected = Vec::new();
+    write_chunk(&mut expected, b"IDAT", &data).unwrap();
+    for split in [0, 17] {
+        let mut bytes = Vec::new();
+        let mut writer = IdatWriter {
+            out: &mut bytes,
+            pending: Vec::new(),
+        };
+        writer.write_all(&data[..split]).unwrap();
+        writer.write_all(&data[split..]).unwrap();
+        writer.emit().unwrap();
+        assert_eq!(bytes, expected);
     }
 }

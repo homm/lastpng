@@ -342,6 +342,7 @@ jobs:
 
   publish:
     name: Publish to PyPI
+    if: github.ref == 'refs/heads/main'
     needs: [test-linux, test-macos, test-windows, test-python]
     runs-on: ubuntu-24.04
     timeout-minutes: 5

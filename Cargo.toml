@@ -1,3 +1,15 @@
+[workspace]
+members = ["deflate"]
+default-members = [".", "deflate"]
+exclude = ["bench", "training", "python/decoder"]
+resolver = "3"
+
+[workspace.lints.clippy]
+items_after_test_module = "deny"
+
+[lints]
+workspace = true
+
 [package]
 name = "lastpng"
 version = "0.3.0"
@@ -8,11 +20,8 @@ repository = "https://github.com/homm/lastpng"
 publish = ["crates-io"]
 include = [
     "/src/",
-    "/native/",
     "/include/",
-    "/vendor/",
     "/models/",
-    "/build.rs",
     "/README.md",
     "/LICENSE",
     "!.DS_Store",
@@ -26,12 +35,9 @@ crate-type = ["rlib", "cdylib", "staticlib"]
 strip = "none"
 
 [dependencies]
+lastpng-deflate = { path = "deflate", version = "=0.1.0", features = ["internals"] }
 crc32fast = "1"
-adler2 = "=2.0.1"
-png = "=0.18.1"
 
 [dev-dependencies]
+png = "=0.18.1"
 miniz_oxide = "=0.9.1"
-
-[build-dependencies]
-cc = "1"

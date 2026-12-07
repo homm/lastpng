@@ -14,7 +14,7 @@ Requires Python ≥3.10 and Pillow ≥11, ≤13.0.0.
 pip install lastpng
 ```
 
-Wheels bundle the native libraries; no separate libdeflate or Windows VC Redistributable installation is needed.
+Wheels bundle the native libraries; no separate Windows VC Redistributable installation is needed.
 
 ## Usage
 

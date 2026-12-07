@@ -3,7 +3,6 @@ import argparse
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import fcntl
 import json
-import math
 import os
 from pathlib import Path
 import platform
@@ -15,7 +14,7 @@ import struct
 import subprocess
 import sys
 import threading
-from time import monotonic
+from time import monotonic, time_ns
 import zlib
 from cffi import FFI
 from tqdm import tqdm
@@ -65,7 +64,8 @@ def select_encoders(values):
 
 
 NATIVE_CDEF = """
-    void warmup_cpu(double seconds);
+    typedef struct { uint64_t iterations, elapsed_ns; } CpuSample;
+    CpuSample measure_cpu(double seconds);
     typedef struct { const unsigned char *data; size_t size; } BufferView;
     typedef struct {
         uint32_t width, height, depth, color;
@@ -207,6 +207,48 @@ def check_series(saved, selected):
     return warnings
 
 
+def queue_cpu(pool, native, workers, *, startup):
+    barrier = threading.Barrier(workers) if startup else None
+
+    def sample():
+        if barrier is not None:
+            barrier.wait()
+            try:
+                native.measure_cpu(0.5)
+            except Exception:
+                barrier.abort()
+                raise
+            barrier.wait()
+        result = native.measure_cpu(1.0)
+        return threading.get_native_id(), result.iterations, result.elapsed_ns
+
+    return [pool.submit(sample) for _ in range(workers)]
+
+
+def record_cpu(db, futures, series_ids, run_ns, phase):
+    samples = [future.result() for future in futures]
+    with db:
+        # Earlier databases allowed only one sample per thread and phase.
+        migrate = any(col[1] == "worker" and col[5] for col in db.execute("PRAGMA table_info(cpu_samples)"))
+        if migrate:
+            db.execute("BEGIN")
+            db.execute("ALTER TABLE cpu_samples RENAME TO old_cpu_samples")
+        db.execute("""CREATE TABLE IF NOT EXISTS cpu_samples(
+            series_id INTEGER NOT NULL REFERENCES benchmark_series(id) ON DELETE CASCADE,
+            run_ns INTEGER NOT NULL, workload TEXT NOT NULL, phase TEXT NOT NULL,
+            worker INTEGER NOT NULL, iterations INTEGER NOT NULL, elapsed_ns INTEGER NOT NULL)""")
+        if migrate:
+            db.execute("INSERT INTO cpu_samples SELECT * FROM old_cpu_samples")
+            db.execute("DROP TABLE old_cpu_samples")
+        db.executemany("INSERT INTO cpu_samples VALUES (?,?,?,?,?,?,?)",
+                       ((sid, run_ns, "lz-v1", phase, *s) for sid in series_ids for s in samples))
+    rates = [n * 1e9 / ns for _, n, ns in samples]
+    mean = sum(rates) / len(rates)
+    tqdm.write(f"CPU {phase}: {mean:.1f} iterations/s per sample "
+               f"(min {min(rates):.1f}, max {max(rates):.1f})")
+    return mean
+
+
 def list_series(db, database, external_corpus=None, manifest=None):
     saved = read_series(db)
     if not saved:
@@ -237,6 +279,16 @@ def list_series(db, database, external_corpus=None, manifest=None):
         ])
         if errors or missing:
             incomplete.append((environment, series))
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='cpu_samples'").fetchone():
+        print("CPU control (iterations/s per sample)")
+        for name, run, workload, workers, start, end in db.execute("""
+                SELECT s.encoder || ':' || s.preset, run_ns, workload, sum(phase='start'),
+                       avg(CASE WHEN phase='start' THEN iterations*1e9/elapsed_ns END),
+                       avg(CASE WHEN phase='end' THEN iterations*1e9/elapsed_ns END)
+                FROM cpu_samples JOIN benchmark_series s ON s.id=series_id
+                GROUP BY series_id,run_ns,workload ORDER BY run_ns,series_id"""):
+            delta = f"{end:.1f} ({end/start-1:+.2%})" if end else "incomplete"
+            print(f"{name} {run} {workload} {workers} workers: {start:.1f} -> {delta}")
     for (corpus, operating_system, arch, cpu), rows in groups.items():
         print(f"\n{corpus} | {operating_system}/{arch} | {cpu}")
         table = [["Encoder:preset", "OK Done total", "OK", "Unsupported", "Errors", "Missing",
@@ -369,6 +421,8 @@ def prepare_series(db, selected, overwrite):
                 series_id = existing["id"]
                 if overwrite:
                     db.execute("DELETE FROM measurements WHERE series_id=?", (series_id,))
+                    if db.execute("SELECT 1 FROM sqlite_master WHERE name='cpu_samples'").fetchone():
+                        db.execute("DELETE FROM cpu_samples WHERE series_id=?", (series_id,))
                     db.execute("UPDATE benchmark_series SET " + ",".join(f"{k}=?" for k in SERIES_COLUMNS)
                                + " WHERE id=?", (*[row[k] for k in SERIES_COLUMNS], series_id))
             else:
@@ -522,20 +576,16 @@ def main():
     parser.add_argument("--list", action="store_true", help="list saved series and commands to resume incomplete measurements without modifying the database")
     parser.add_argument("--linkage-only", action="store_true", help="record libpng adapter dependencies without measuring images")
     parser.add_argument("--workers", type=int, default=4)
-    parser.add_argument("--warmup", type=float, default=1, metavar="SECONDS",
-                        help="warm up all workers before measuring (default: 1 second)")
     parser.add_argument("--min-pixels", type=int, default=0, help="minimum width times height (inclusive)")
     parser.add_argument("--raw-bytes-below", type=int, help="only measure inputs with fewer packed pixel bytes")
     parser.add_argument("--encoder", nargs="+", action="extend",
                         metavar=ENCODER_METAVAR,
-                        help="select encoders and optional presets (repeatable; default: eight PNG encoders)\n" + PRESET_HELP)
+                        help="select encoders and optional presets (repeatable; default: nine PNG encoders)\n" + PRESET_HELP)
     parser.add_argument("--overwrite", action="store_true", help="clear entire selected encoder/preset series before measuring")
     parser.add_argument("--resume", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.workers < 1:
         parser.error("use a positive worker count")
-    if not math.isfinite(args.warmup) or args.warmup < 0:
-        parser.error("--warmup must be a finite nonnegative number of seconds")
     if (args.corpus is None) != (args.corpus_id is None):
         parser.error("use --corpus and --corpus-id together")
     if args.corpus is not None:
@@ -580,7 +630,7 @@ def main():
     adapters = {e: NativeAdapter(ffi, rust, library, e) for e, library in native.items()}
     ffi.cdef("const char *encoder_version(const char *);")
     worker = threading.local()
-    rust_encoders = ("rust-png", "oxipng", "lastpng")
+    rust_encoders = ("rust-png", "oxipng", "oxipng-zopfli", "lastpng")
     ffi.cdef("""long long encode_png_bytes(const char *, const char *, const char *,
                 unsigned char **, size_t *, char *, size_t);
                 long long prepare_png(const char *, void **, char *, size_t);
@@ -705,19 +755,21 @@ def main():
     with (ThreadPoolExecutor(args.workers) as pool,
           tqdm(total=complete + len(jobs), initial=complete, unit="obs",
                desc="Measurements", smoothing=0.03) as progress):
-        if jobs and args.warmup:
-            progress.write(f"Warming up {args.workers} workers for {args.warmup:g} seconds")
-            for _ in range(args.workers):
-                pool.submit(rust.warmup_cpu, args.warmup)
+        if jobs:
+            run_ns = time_ns()
+            start_samples = queue_cpu(pool, rust, args.workers, startup=True)
+            start_rate = record_cpu(db, start_samples, series_ids.values(), run_ns, "start")
+        tail_samples = []
+        job = next(pending, None)
         futures = set()
         buffered = []
         deadline = 0
         while True:
-            while not stopped and len(futures) < args.workers:
+            while not stopped and job is not None and len(futures) < args.workers:
+                futures.add(pool.submit(run_batch, job))
                 job = next(pending, None)
                 if job is None:
-                    break
-                futures.add(pool.submit(run_batch, job))
+                    tail_samples = queue_cpu(pool, rust, args.workers, startup=False)
             timeout = max(0, deadline - monotonic()) if buffered else None
             done, futures = wait(futures, timeout=timeout, return_when=FIRST_COMPLETED)
             for future in done:
@@ -753,6 +805,9 @@ def main():
                 buffered.clear()
             if not done and not futures:
                 break
+        if tail_samples and not stopped:
+            end_rate = record_cpu(db, tail_samples, series_ids.values(), run_ns, "end")
+            progress.write(f"CPU throughput change: {end_rate/start_rate-1:+.2%}")
     db.close()
     lockfile.close()
     summary = f"{len(rows)} images, {written} measurements written, {errors} errors"

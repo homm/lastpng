@@ -29,6 +29,29 @@ mod x86;
 pub(crate) use x86::*;
 
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+pub(crate) use neon::{filter_paeth, is_bilevel};
+#[cfg(not(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_feature = "neon")
+)))]
+pub(crate) use scalar::{filter_paeth, is_bilevel};
+
+#[cfg(not(target_arch = "x86_64"))]
+macro_rules! with_paeth {
+    (|$filter:ident| $body:block) => {{
+        let $filter = $crate::row_ops::filter_paeth;
+        $body
+    }};
+}
+#[cfg(not(target_arch = "x86_64"))]
+pub(crate) use with_paeth;
+
+#[cfg(not(target_arch = "x86_64"))]
+pub(crate) fn all_bilevel(rows: &[&[u8]]) -> bool {
+    rows.iter().all(|row| is_bilevel(row))
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 mod neon {
     use super::scalar;
     use std::arch::aarch64::*;
@@ -135,27 +158,4 @@ mod neon {
             }
         }
     }
-}
-
-#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-pub(crate) use neon::{filter_paeth, is_bilevel};
-#[cfg(not(any(
-    target_arch = "x86_64",
-    all(target_arch = "aarch64", target_feature = "neon")
-)))]
-pub(crate) use scalar::{filter_paeth, is_bilevel};
-
-#[cfg(not(target_arch = "x86_64"))]
-macro_rules! with_paeth {
-    (|$filter:ident| $body:block) => {{
-        let $filter = $crate::row_ops::filter_paeth;
-        $body
-    }};
-}
-#[cfg(not(target_arch = "x86_64"))]
-pub(crate) use with_paeth;
-
-#[cfg(not(target_arch = "x86_64"))]
-pub(crate) fn all_bilevel(rows: &[&[u8]]) -> bool {
-    rows.iter().all(|row| is_bilevel(row))
 }

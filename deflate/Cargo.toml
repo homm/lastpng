@@ -1,0 +1,19 @@
+[package]
+name = "lastpng-deflate"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Streaming zlib compression with optional match-distance hints"
+repository = "https://github.com/homm/lastpng"
+
+[lints]
+workspace = true
+
+[lib]
+path = "lib.rs"
+
+[features]
+internals = []
+
+[dev-dependencies]
+miniz_oxide = "=0.9.1"

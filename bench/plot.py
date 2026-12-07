@@ -157,7 +157,7 @@ def place_labels(fig, ax, groups, colors, speed=False):
                     distance = min(distance, math.hypot(x - ax - fraction * dx, y - ay - fraction * dy))
         return distance
 
-    names = {'lastpng': 'LastPNG', 'imagezero': 'ImageZero', 'fnbli': 'fNBLI', 'oxipng': 'OxiPNG', 'zopflipng': 'ZopfliPNG'}
+    names = {'lastpng': 'LastPNG', 'imagezero': 'ImageZero', 'fnbli': 'fNBLI', 'png-zlib': 'libpng+zlib', 'png-ng': 'libpng+zlib-ng', 'oxipng': 'OxiPNG', 'oxipng-zopfli': 'OxiPNG+Zopfli', 'zopflipng': 'ZopfliPNG'}
     for encoder in sorted(groups, key=lambda name: len(groups[name])):
         artist = ax.text(0, 0, names.get(encoder, encoder), fontsize=16, weight='bold',
                          color=colors[encoder], ha='center', va='center')

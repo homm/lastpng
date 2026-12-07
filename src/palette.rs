@@ -109,7 +109,6 @@ pub(super) fn try_index(image: &RowImage<'_>) -> Option<Indexed> {
     if image.depth != BitDepth::Eight || image.transparency.is_some() {
         return None;
     }
-    let channels = image.color.samples();
     let limit = match image.color {
         ColorType::Grayscale => 16,
         ColorType::Rgb | ColorType::Rgba => 256,
@@ -121,45 +120,70 @@ pub(super) fn try_index(image: &RowImage<'_>) -> Option<Indexed> {
     }
     let mut colors = Vec::new();
     let mut alpha = Vec::new();
-    let mut keys = [0u32; 256];
-    let mut slots = [u16::MAX; 512];
     let mut indices = Vec::with_capacity(count.min(16384));
-    let step = if image.layout == crate::PixelLayout::Rgbx {
-        4
-    } else {
-        channels
-    };
-    for p in image.rows.iter().flat_map(|row| row.chunks_exact(step)) {
-        let rgba = match channels {
-            1 => [p[0], p[0], p[0], 255],
-            3 => [p[0], p[1], p[2], 255],
-            _ if p[3] == 0 => [0; 4],
-            _ => [p[0], p[1], p[2], p[3]],
-        };
-        let key = u32::from_le_bytes(rgba);
-        let mut slot = ((key ^ (key >> 16)).wrapping_mul(0x9e3779b1) >> 23) as usize;
-        loop {
-            let index = slots[slot] as usize;
-            if index == u16::MAX as usize {
-                let next = alpha.len();
-                if next == limit {
-                    return None;
+    if image.color == ColorType::Grayscale {
+        let mut lut = [u8::MAX; 256];
+        for row in image.rows {
+            for &gray in *row {
+                let index = &mut lut[usize::from(gray)];
+                if *index == u8::MAX {
+                    let next = colors.len() / 3;
+                    if next == limit {
+                        return None;
+                    }
+                    *index = next as u8;
+                    colors.extend_from_slice(&[gray; 3]);
                 }
-                slots[slot] = next as u16;
-                keys[next] = key;
-                colors.extend_from_slice(&rgba[..3]);
-                alpha.push(rgba[3]);
-                indices.push(next as u8);
-                break;
+                indices.push(*index);
             }
-            if keys[index] == key {
-                indices.push(index as u8);
-                break;
+        }
+    } else {
+        let mut keys = [0u32; 256];
+        let mut slots = [u16::MAX; 512];
+        let mut add = |rgba: [u8; 4]| {
+            let key = u32::from_le_bytes(rgba);
+            let mut slot = ((key ^ (key >> 16)).wrapping_mul(0x9e3779b1) >> 23) as usize;
+            loop {
+                let index = slots[slot] as usize;
+                if index == u16::MAX as usize {
+                    let next = alpha.len();
+                    if next == limit {
+                        return None;
+                    }
+                    slots[slot] = next as u16;
+                    keys[next] = key;
+                    colors.extend_from_slice(&rgba[..3]);
+                    alpha.push(rgba[3]);
+                    return Some(next as u8);
+                }
+                if keys[index] == key {
+                    return Some(index as u8);
+                }
+                slot = (slot + 1) & 511;
             }
-            slot = (slot + 1) & 511;
+        };
+        for row in image.rows {
+            match (image.color, image.layout) {
+                (ColorType::Rgb, crate::PixelLayout::Rgbx) => {
+                    for &[r, g, b, _] in row.as_chunks::<4>().0 {
+                        indices.push(add([r, g, b, 255])?);
+                    }
+                }
+                (ColorType::Rgb, _) => {
+                    for run in row.as_chunks::<3>().0.chunk_by(|a, b| a == b) {
+                        let [r, g, b] = run[0];
+                        indices.resize(indices.len() + run.len(), add([r, g, b, 255])?);
+                    }
+                }
+                _ => {
+                    for &rgba in row.as_chunks::<4>().0 {
+                        indices.push(add(if rgba[3] == 0 { [0; 4] } else { rgba })?);
+                    }
+                }
+            }
         }
     }
-    let depth = match alpha.len() {
+    let depth = match colors.len() / 3 {
         1..=2 => BitDepth::One,
         3..=4 => BitDepth::Two,
         5..=16 => BitDepth::Four,
@@ -230,6 +254,115 @@ mod tests {
         for (&index, &gray) in indexed.pixels.iter().zip(&pixels) {
             let offset = usize::from(index) * 3;
             assert_eq!(indexed.colors[offset..offset + 3], [gray; 3]);
+        }
+    }
+
+    #[test]
+    fn gray_palette_preserves_order_depth_and_row_padding() {
+        let shades = [
+            255, 0, 127, 1, 254, 128, 64, 32, 16, 8, 4, 2, 63, 190, 203, 250,
+        ];
+        for (count, depth, packed) in [
+            (1, BitDepth::One, vec![0, 0, 0]),
+            (2, BitDepth::One, vec![0x55, 0x55, 0]),
+            (3, BitDepth::Two, vec![0x18, 0x61, 0x86, 0x18, 0x40]),
+            (4, BitDepth::Two, vec![0x1b, 0x1b, 0x1b, 0x1b, 0]),
+            (
+                5,
+                BitDepth::Four,
+                vec![0x01, 0x23, 0x40, 0x12, 0x34, 0x01, 0x23, 0x40, 0x10],
+            ),
+            (
+                16,
+                BitDepth::Four,
+                vec![0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0],
+            ),
+        ] {
+            let row: Vec<_> = (0..17).map(|x| shades[x % count]).collect();
+            let rows = vec![row.as_slice(); 16];
+            let indexed = try_index(&RowImage {
+                width: 17,
+                height: 16,
+                color: ColorType::Grayscale,
+                depth: BitDepth::Eight,
+                layout: crate::PixelLayout::Packed,
+                rows: &rows,
+                palette: None,
+                transparency: None,
+            })
+            .unwrap();
+            assert_eq!(indexed.depth, depth);
+            assert_eq!(
+                indexed.colors,
+                shades[..count]
+                    .iter()
+                    .flat_map(|&v| [v; 3])
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(indexed.pixels, packed.repeat(16));
+            assert!(indexed.alpha.is_empty());
+        }
+    }
+
+    #[test]
+    fn gray_palette_rejects_the_seventeenth_shade() {
+        for position in [16, 17 * 16 - 1] {
+            let mut pixels: Vec<_> = (0..17 * 16).map(|i| (i % 16) as u8).collect();
+            pixels[position] = 255;
+            assert!(
+                try_index(&RowImage {
+                    width: 17,
+                    height: 16,
+                    color: ColorType::Grayscale,
+                    depth: BitDepth::Eight,
+                    layout: crate::PixelLayout::Packed,
+                    rows: &pixels
+                        .as_chunks::<17>()
+                        .0
+                        .iter()
+                        .map(|row| row.as_slice())
+                        .collect::<Vec<_>>(),
+                    palette: None,
+                    transparency: None,
+                })
+                .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn rgb_runs_preserve_palette_order_and_pixel_count_across_rows_and_rgbx_padding() {
+        let indices: Vec<u8> = (0..16)
+            .flat_map(|y| (0..17).map(move |x| ((x / 3 + y * 3) % 32) as u8))
+            .collect();
+        let colors: Vec<u8> = (0..32u8).flat_map(|v| [v, v * 7, 255 - v]).collect();
+        for (layout, step) in [
+            (crate::PixelLayout::Packed, 3),
+            (crate::PixelLayout::Rgbx, 4),
+        ] {
+            let mut pixels = Vec::new();
+            for (i, &index) in indices.iter().enumerate() {
+                let start = index as usize * 3;
+                pixels.extend_from_slice(&colors[start..start + 3]);
+                if step == 4 {
+                    pixels.push(i as u8);
+                }
+            }
+            let indexed = try_index(&RowImage {
+                width: 17,
+                height: 16,
+                color: ColorType::Rgb,
+                depth: BitDepth::Eight,
+                layout,
+                rows: &pixels.chunks_exact(17 * step).collect::<Vec<_>>(),
+                palette: None,
+                transparency: None,
+            })
+            .unwrap();
+            assert_eq!(indexed.depth, BitDepth::Eight);
+            assert_eq!(indexed.colors, colors);
+            assert_eq!(indexed.pixels, indices);
+            assert!(indexed.alpha.is_empty());
         }
     }
 

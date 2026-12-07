@@ -1,31 +1,7 @@
-use std::{arch::x86_64::*, sync::OnceLock};
+pub(crate) use lastpng_deflate::internals::{Backend, backend};
+use std::arch::x86_64::*;
 
 use super::scalar;
-
-#[derive(Clone, Copy)]
-pub(crate) enum Backend {
-    Scalar,
-    Sse41,
-    Avx2,
-}
-
-pub(crate) fn backend() -> Backend {
-    static BACKEND: OnceLock<Backend> = OnceLock::new();
-    *BACKEND.get_or_init(|| {
-        if std::env::var_os("LASTPNG_DISABLE_AVX2").as_deref() != Some(std::ffi::OsStr::new("1"))
-            && is_x86_feature_detected!("avx2")
-        {
-            Backend::Avx2
-        } else if std::env::var_os("LASTPNG_DISABLE_SSE41").as_deref()
-            != Some(std::ffi::OsStr::new("1"))
-            && is_x86_feature_detected!("sse4.1")
-        {
-            Backend::Sse41
-        } else {
-            Backend::Scalar
-        }
-    })
-}
 
 // The caller must establish the selected CPU feature before constructing this closure.
 pub(crate) unsafe fn simd_paeth<const AVX2: bool>() -> impl Fn(&[u8], &[u8], &[u8], &[u8], &mut [u8])

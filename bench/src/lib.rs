@@ -13,16 +13,61 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 mod native;
 mod verify;
 
+#[repr(C)]
+pub struct CpuSample {
+    iterations: u64,
+    elapsed_ns: u64,
+}
+
+// Keep this workload independent of the encoders. Change its version in
+// benchmark.py if the input or the work per iteration changes.
 #[unsafe(no_mangle)]
-pub extern "C" fn warmup_cpu(seconds: f64) {
+pub extern "C" fn measure_cpu(seconds: f64) -> CpuSample {
+    let mut data = vec![0u8; 128 * 1024];
+    let mut seed = 1u32;
+    for i in 0..data.len() {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        data[i] = match (i / 4096) % 4 {
+            0 => (seed >> 24) as u8,
+            1 if i % 37 != 0 => data[i - 4096],
+            2 => (i / 32) as u8,
+            _ => (seed >> 29) as u8,
+        };
+    }
+    let mut heads = vec![u32::MAX; 32768];
+    let mut iterations = 0;
     let start = Instant::now();
-    let mut data = [1u64; 1024];
-    while start.elapsed().as_secs_f64() < seconds {
-        for value in std::hint::black_box(&mut data) {
-            *value = value.wrapping_mul(6364136223846793005).rotate_left(13);
+    loop {
+        heads.fill(u32::MAX);
+        let mut counts = [0u32; 512];
+        let mut i = 0;
+        while i + 2 < data.len() {
+            let word = u32::from_le_bytes([data[i], data[i + 1], data[i + 2], 0]);
+            let key = (word.wrapping_mul(0x1e35a7bd) >> 17) as usize;
+            let prev = heads[key] as usize;
+            heads[key] = i as u32;
+            let mut len = 0;
+            if i.wrapping_sub(prev) <= 32768 {
+                let limit = (data.len() - i).min(258);
+                while len < limit && data[prev + len] == data[i + len] {
+                    len += 1;
+                }
+            }
+            if len >= 3 {
+                counts[256 + len - 3] += 1;
+                i += len;
+            } else {
+                counts[data[i] as usize] += 1;
+                i += 1;
+            }
+        }
+        std::hint::black_box(&counts);
+        iterations += 1;
+        let elapsed = start.elapsed();
+        if elapsed.as_secs_f64() >= seconds {
+            return CpuSample { iterations, elapsed_ns: elapsed.as_nanos() as u64 };
         }
     }
-    std::hint::black_box(data);
 }
 
 // Preserve the wire representation of tRNS, including 16-bit keys for low-depth inputs.
@@ -85,11 +130,11 @@ fn encode(encoder: &str, preset: &str, image: &mut Prepared) -> Result<(i64, Vec
     match encoder {
         "lastpng" => {
             let level = match preset {
-                "1" => lastpng::Level::Fastest,
+                "1" => lastpng::Level::Ultrafast,
                 "2" => lastpng::Level::Fast,
-                "3" => lastpng::Level::Balanced,
+                "3" => lastpng::Level::Balance,
                 "4" => lastpng::Level::High,
-                "5" => lastpng::Level::Higher,
+                "5" => lastpng::Level::Extra,
                 "6" => lastpng::Level::MaxEffort,
                 _ => return Err("unknown LastPNG level".into()),
             };
@@ -99,8 +144,8 @@ fn encode(encoder: &str, preset: &str, image: &mut Prepared) -> Result<(i64, Vec
                 w,
                 h,
                 lastpng::PixelFormat {
-                    color: frame.color_type,
-                    depth: frame.bit_depth,
+                    color: lastpng::ColorType::from_u8(frame.color_type as u8).unwrap(),
+                    depth: lastpng::BitDepth::from_u8(frame.bit_depth as u8).unwrap(),
                     layout: lastpng::PixelLayout::Packed,
                     palette,
                     transparency: trns,
@@ -140,9 +185,12 @@ fn encode(encoder: &str, preset: &str, image: &mut Prepared) -> Result<(i64, Vec
             elapsed = start.elapsed();
             output = buf;
         }
-        "oxipng" => {
+        "oxipng" | "oxipng-zopfli" => {
             let mut opts = oxipng::Options::from_preset(preset.parse()?);
             opts.optimize_alpha = true;
+            if encoder == "oxipng-zopfli" {
+                opts.deflater = oxipng::Deflater::Zopfli(oxipng::ZopfliOptions::default());
+            }
             let depth = oxipng::BitDepth::try_from(frame.bit_depth as u8)?;
             let start = Instant::now();
             let key = |bytes: &[u8], at| u16::from_be_bytes([bytes[at], bytes[at + 1]]);
@@ -211,7 +259,7 @@ unsafe fn read_source(source: *const c_char) -> Result<Prepared> {
 pub unsafe extern "C" fn encoder_version(encoder: *const c_char) -> *const c_char {
     match unsafe { CStr::from_ptr(encoder) }.to_bytes() {
         b"rust-png" => concat!(env!("BENCH_PNG_VERSION"), "\0").as_ptr().cast(),
-        b"oxipng" => concat!(env!("BENCH_OXIPNG_VERSION"), "\0").as_ptr().cast(),
+        b"oxipng" | b"oxipng-zopfli" => concat!(env!("BENCH_OXIPNG_VERSION"), "\0").as_ptr().cast(),
         b"lastpng" => concat!(env!("BENCH_LASTPNG_VERSION"), "\0").as_ptr().cast(),
         b"jixel" => concat!(env!("BENCH_JIXEL_VERSION"), "\0").as_ptr().cast(),
         _ => std::ptr::null(),
@@ -297,7 +345,7 @@ pub unsafe extern "C" fn encode_prepared_png(
 ) -> i64 {
     unsafe {
         ffi_result(error, error_len, || {
-            if CStr::from_ptr(encoder).to_bytes() == b"oxipng" {
+            if matches!(CStr::from_ptr(encoder).to_bytes(), b"oxipng" | b"oxipng-zopfli") {
                 return Err("OxiPNG requires an owned pixel buffer".into());
             }
             encode_buffer(encoder, preset, &mut *source, data, size)
@@ -341,15 +389,55 @@ pub unsafe extern "C" fn inflate_idat(
     dst: *mut u8,
     len: usize,
 ) -> bool {
-    thread_local! {
-        static DECODER: std::cell::RefCell<libdeflater::Decompressor> = std::cell::RefCell::new(libdeflater::Decompressor::new());
-    }
     unsafe {
-        DECODER.with_borrow_mut(|d| {
-            d.zlib_decompress(
-                std::slice::from_raw_parts(src, size),
-                std::slice::from_raw_parts_mut(dst, len),
-            ) == Ok(len)
-        })
+        miniz_oxide::inflate::decompress_slice_iter_to_slice(
+            std::slice::from_raw_parts_mut(dst, len),
+            std::iter::once(std::slice::from_raw_parts(src, size)),
+            true,
+            false,
+        ) == Ok(len)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::inflate_idat;
+
+    #[test]
+    fn idat_inflate_checks_checksum_and_exact_output_length() {
+        let mut input = [
+            120, 156, 243, 72, 205, 201, 201, 215, 81, 168, 202, 201, 76, 82, 4, 0, 27, 101, 4, 19,
+        ];
+        let mut output = [0; 13];
+        unsafe {
+            assert!(inflate_idat(
+                input.as_ptr(),
+                input.len(),
+                output.as_mut_ptr(),
+                12
+            ));
+            assert_eq!(&output[..12], b"Hello, zlib!");
+            for len in [11, 13] {
+                assert!(!inflate_idat(
+                    input.as_ptr(),
+                    input.len(),
+                    output.as_mut_ptr(),
+                    len
+                ));
+            }
+            assert!(!inflate_idat(
+                input.as_ptr(),
+                input.len() - 1,
+                output.as_mut_ptr(),
+                12
+            ));
+            input[19] ^= 1;
+            assert!(!inflate_idat(
+                input.as_ptr(),
+                input.len(),
+                output.as_mut_ptr(),
+                12
+            ));
+        }
     }
 }

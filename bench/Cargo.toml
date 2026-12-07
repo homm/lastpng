@@ -13,7 +13,7 @@ strip = "none"
 
 [dependencies]
 jixel = "=0.5.14"
-libdeflater = "=1.26.1"
+miniz_oxide = "=0.9.1"
 lastpng = { path = ".." }
 png = "=0.18.1"
-oxipng = { version = "=10.2.1", default-features = false }
+oxipng = { version = "=10.2.1", default-features = false, features = ["zopfli"] }

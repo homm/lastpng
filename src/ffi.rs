@@ -65,11 +65,11 @@ impl Config {
             _ => return Err("invalid pixel layout".into()),
         };
         let level = match self.level {
-            1 => Level::Fastest,
+            1 => Level::Ultrafast,
             2 => Level::Fast,
-            3 => Level::Balanced,
+            3 => Level::Balance,
             4 => Level::High,
-            5 => Level::Higher,
+            5 => Level::Extra,
             6 => Level::MaxEffort,
             _ => return Err("invalid compression level".into()),
         };
