@@ -1,5 +1,6 @@
 ARCH := $(shell uname -m)
 DB := iteration-$(patsubst x86_64,amd64,$(patsubst aarch64,arm64,$(ARCH))).sqlite
+export VIRTUAL_ENV :=
 
 iteration:
 	cargo build --lib --release --locked

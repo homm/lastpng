@@ -244,8 +244,8 @@ def record_cpu(db, futures, series_ids, run_ns, phase):
                        ((sid, run_ns, "lz-v1", phase, *s) for sid in series_ids for s in samples))
     rates = [n * 1e9 / ns for _, n, ns in samples]
     mean = sum(rates) / len(rates)
-    print(f"CPU {phase}: {mean:.1f} iterations/s per sample "
-          f"(min {min(rates):.1f}, max {max(rates):.1f})", flush=True)
+    tqdm.write(f"CPU {phase}: {mean:.1f} iterations/s per sample "
+               f"(min {min(rates):.1f}, max {max(rates):.1f})")
     return mean
 
 
