@@ -99,11 +99,9 @@ def export_epoch(run, epoch, output):
     print(f"Exported {run.name} epoch {epoch} to {output} ({len(data):,} bytes)")
 
 
-def worst_files(greedy, sizes, records):
-    span = greedy - records
-    remaining = np.divide(sizes - records, span, out=np.zeros(len(sizes), dtype=np.float64), where=span != 0)
-    remaining = np.clip(remaining, 0., 1.)
-    return np.argsort(-remaining, kind="stable")[:40]
+def worst_files(sizes, records):
+    score = np.maximum(sizes - records, 0) / np.sqrt(records)
+    return np.argsort(-score, kind="stable")[:40]
 
 
 def epoch_batches(count, hardest, rng):
@@ -532,12 +530,12 @@ def train(args, pool):
         for i in sorted(batch, key=lambda i: cost[train[i]], reverse=True):
             path = train[i]
             record = records[path]
-            if record[1] and (path not in cache or cache[path][0] != record):
+            if record[1] and image_for(path).fixed_size is None and (path not in cache or cache[path][0] != record):
                 cache[path] = record, pool.submit(record_inputs, path, record)
 
     def record_gradients(batch):
         prepare_records(batch)
-        examples = [i for i in batch if records[train[i]][1]]
+        examples = [i for i in batch if records[train[i]][1] and image_for(train[i]).fixed_size is None]
         pending = {cache[train[i]][1]: i for i in examples}
         gradients = {}
         for ready in as_completed(pending):
@@ -604,7 +602,7 @@ def train(args, pool):
             print(f"After {stale_epochs} stale epochs restored epoch {leader}, reset Adam, lr={lr:g}")
         if epoch:
             record_sizes = np.array([records[p][0] for p in train])
-            hardest = worst_files(base[:320], latest_sizes, record_sizes)
+            hardest = worst_files(latest_sizes, record_sizes)
             batches = epoch_batches(len(train), hardest, rng)
             diagnostics = []
             for batch_number, batch in enumerate(batches, 1):

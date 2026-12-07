@@ -74,7 +74,7 @@ python benchmark.py fnbli-amd64.sqlite --encoder fnbli
 
 Filter images with `--min-pixels` or `--raw-bytes-below`. Input conversion and eligibility follow the policy below.
 
-OptiPNG reads the original PNG and writes a temporary PNG. Its timer includes input decoding and file I/O, unlike the pixel-to-PNG encoders. Native engine initialization/finalization, temporary-directory creation, output loading into Python, and verification are outside its timer. If libpng reports an invalid DEFLATE distance, the input IDAT is decompressed and recompressed outside the timer before retrying OptiPNG. Verification still compares against the original input. The build uses the same pinned libpng/zlib as the png-zlib adapter.
+OptiPNG reads the original PNG and writes a temporary PNG. Its timer includes input decoding and file I/O, unlike the pixel-to-PNG encoders. Native engine initialization/finalization, temporary-directory creation, output loading into Python, and verification are outside its timer. If libpng reports an invalid DEFLATE distance or Adler-32 checksum, the input IDAT is decompressed and recompressed outside the timer before retrying OptiPNG. Verification still compares against the original input. The build uses the same pinned libpng/zlib as the png-zlib adapter.
 
 ```sh
 uv run --project bench bench/benchmark.py bench/full-arm64.sqlite \

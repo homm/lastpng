@@ -509,7 +509,8 @@ def repack_idat(data):
         if tag == b"IDAT":
             idat.append(chunk[8:-4])
         offset += size + 12
-    compressed = zlib.compress(zlib.decompress(b"".join(idat)))
+    # Repair the zlib wrapper without changing the decoded PNG scanlines.
+    compressed = zlib.compress(zlib.decompress(b"".join(idat)[2:], -zlib.MAX_WBITS))
     replacement = struct.pack(">I", len(compressed)) + b"IDAT" + compressed
     replacement += struct.pack(">I", zlib.crc32(replacement[4:]))
     output = [data[:8]]

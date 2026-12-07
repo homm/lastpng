@@ -95,6 +95,33 @@ class OptipngTests(unittest.TestCase):
             self.assertGreaterEqual(self.rust.verify_png_bytes(
                 os.fsencode(source), self.ffi.from_buffer(data), len(data)), 0)
 
+    def test_repacking_idat_preserves_pixels_when_adler_checksum_is_invalid(self):
+        source = self.png(0, 6)
+        original = bytearray(source.read_bytes())
+        offset = 8
+        while True:
+            length, tag = struct.unpack_from('>I4s', original, offset)
+            if tag == b'IDAT':
+                original[offset + 8 + length - 1] ^= 1
+                struct.pack_into('>I', original, offset + 8 + length,
+                                 zlib.crc32(original[offset + 4:offset + 8 + length]))
+                break
+            offset += 12 + length
+        source.write_bytes(original)
+        dest = self.directory / 'output.png'
+        library = self.libraries[0]
+        self.assertEqual(library.encode_optipng(b'1', os.fsencode(source), os.fsencode(dest)), -3)
+        repaired = benchmark.repack_idat(original)
+        self.assertGreaterEqual(self.rust.verify_png_bytes(
+            os.fsencode(source), self.ffi.from_buffer(repaired), len(repaired)), 0)
+        fixed = self.directory / 'repacked.png'
+        fixed.write_bytes(repaired)
+        for preset in (b'1', b'2'):
+            self.assertGreater(library.encode_optipng(preset, os.fsencode(fixed), os.fsencode(dest)), 0)
+            data = dest.read_bytes()
+            self.assertGreaterEqual(self.rust.verify_png_bytes(
+                os.fsencode(source), self.ffi.from_buffer(data), len(data)), 0)
+
 
 if __name__ == '__main__':
     unittest.main()

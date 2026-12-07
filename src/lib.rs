@@ -570,6 +570,92 @@ fn bigram_rows(
     })
 }
 
+fn entropy_rows(
+    layout: PixelLayout,
+    rows: &[&[u8]],
+    stride: usize,
+    bpp: usize,
+    above: &[u8],
+    terms: &[f64],
+) -> Vec<u8> {
+    let mut output = Vec::with_capacity(rows.len() * (stride + 1));
+    let mut candidate = vec![0; stride + 1];
+    let mut best = vec![0; stride + 1];
+    row_ops::with_paeth!(|paeth| {
+        layout.visit_rows(rows, above, |_, row, prev| {
+            let mut maximum = f64::NEG_INFINITY;
+            for filter in 0..5u8 {
+                candidate[0] = filter;
+                filter_span(row, prev, bpp, filter, 0, &mut candidate[1..], &paeth);
+                let mut counts = [0usize; 256];
+                for &byte in &candidate {
+                    counts[byte as usize] += 1;
+                }
+                let score: f64 = counts.iter().map(|&n| terms[n]).sum();
+                if score > maximum {
+                    maximum = score;
+                    std::mem::swap(&mut best, &mut candidate);
+                }
+            }
+            output.extend_from_slice(&best);
+        });
+    });
+    output
+}
+
+fn palette_score(image: &RowImage<'_>) -> Result<f64, Box<dyn Error>> {
+    let stride = row_bytes(
+        image.width,
+        image.height,
+        image.color,
+        image.depth,
+        PixelLayout::Packed,
+    )?;
+    let bpp = (image.color.samples() * image.depth as usize).div_ceil(8);
+    let height = image.height as usize;
+    let count = (32768 / (stride + 1)).clamp(1, height);
+    let bands = (height / count).clamp(1, 4);
+    let zero = vec![0; stride];
+    let terms: Vec<_> = (0..=stride + 1)
+        .map(|n| {
+            if n == 0 {
+                0.0
+            } else {
+                n as f64 * (n as f64).log2()
+            }
+        })
+        .collect();
+    let mut scores = [0usize; 2];
+    let mut probe = lastpng_deflate::internals::BandProbe::new();
+    for band in 0..bands {
+        let y = if bands == 1 {
+            (height - count) / 2
+        } else {
+            band * (height - count) / (bands - 1)
+        };
+        let mut scratch = Vec::new();
+        let above = if y == 0 {
+            &zero
+        } else {
+            image.layout.pack(image.rows[y - 1], &mut scratch)
+        };
+        let rows = &image.rows[y..y + count];
+        scores[0] += probe.band_bytes(
+            &fixed_rows(image.layout, rows, stride, bpp, 0, Some(above)),
+            &[stride + 1, bpp],
+        );
+        scores[1] += probe.band_bytes(
+            &entropy_rows(image.layout, rows, stride, bpp, above, &terms),
+            &[stride + 1, bpp],
+        );
+    }
+    Ok(
+        *scores.iter().min().unwrap() as f64 * height as f64 / (bands * count) as f64
+            + image.palette.map_or(0, |p| 12 + p.len()) as f64
+            + image.transparency.map_or(0, |a| 12 + a.len()) as f64,
+    )
+}
+
 fn bigram_rows_with(
     layout: PixelLayout,
     data: &[&[u8]],
