@@ -14,11 +14,8 @@ repository = "https://github.com/homm/lastpng"
 publish = ["crates-io"]
 include = [
     "/src/",
-    "/native/",
     "/include/",
-    "/vendor/",
     "/models/",
-    "/build.rs",
     "/README.md",
     "/LICENSE",
     "!.DS_Store",
@@ -38,6 +35,3 @@ crc32fast = "1"
 [dev-dependencies]
 png = "=0.18.1"
 miniz_oxide = "=0.9.1"
-
-[build-dependencies]
-cc = "1"

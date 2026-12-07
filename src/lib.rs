@@ -16,7 +16,6 @@ mod encode;
 mod ffi;
 pub use encode::*;
 mod palette;
-pub(crate) mod row_deflate;
 pub(crate) mod row_model;
 pub(crate) mod row_ops;
 mod tiny;
@@ -622,7 +621,7 @@ fn bigram_rows_with(
     output
 }
 
-fn probe_fixed(image: &RowImage<'_>, stride: usize, bpp: usize) -> Option<u8> {
+fn probe_fixed(image: &RowImage<'_>, stride: usize, bpp: usize, hints: &[usize]) -> Option<u8> {
     let height = image.height as usize;
     let budget = (stride * height / 24).clamp(2048, 16384);
     let rows = (budget / (stride + 1)).min(height / 4);
@@ -640,16 +639,16 @@ fn probe_fixed(image: &RowImage<'_>, stride: usize, bpp: usize) -> Option<u8> {
             0,
         ));
     }
-    let mut probe = row_deflate::FilterProbe::new()?;
+    let mut probe = lastpng_deflate::internals::BandProbe::new();
     for y in [height / 3, 2 * height / 3] {
         let band = &image.rows[y..y + rows];
         let mut scratch = Vec::new();
         let above = image.layout.pack(image.rows[y - 1], &mut scratch);
         let adaptive = filter_rows::<false>(image.layout, band, stride, bpp, above);
-        let base = probe.compressed_size(&adaptive);
+        let base = probe.band_bytes(&adaptive, hints);
         candidates.retain_mut(|(filter, total)| {
             let alt = fixed_rows(image.layout, band, stride, bpp, *filter, Some(above));
-            let other = probe.compressed_size(&alt);
+            let other = probe.band_bytes(&alt, hints);
             *total += other;
             other + (base * 3 / 100).max(16) < base
         });
@@ -669,6 +668,7 @@ fn refine_filters(
     bpp: usize,
     filtered: &mut Vec<u8>,
     level: Level,
+    hints: &[usize],
 ) {
     let budget = if matches!(level, Level::High) {
         16_384
@@ -685,9 +685,7 @@ fn refine_filters(
     if rows == 0 {
         return;
     }
-    let Some(mut probe) = row_deflate::FilterProbe::new() else {
-        return;
-    };
+    let mut probe = lastpng_deflate::internals::BandProbe::new();
     let mut current = 0;
     let mut none = 0;
     let starts = (0..bands).map(|band| {
@@ -698,8 +696,11 @@ fn refine_filters(
     });
     for y in starts.clone() {
         let pixels = &image.rows[y..y + rows];
-        none += probe.compressed_size(&fixed_rows(image.layout, pixels, stride, bpp, 0, None));
-        current += probe.compressed_size(&filtered[y * row_len..(y + rows) * row_len]);
+        none += probe.band_bytes(
+            &fixed_rows(image.layout, pixels, stride, bpp, 0, None),
+            hints,
+        );
+        current += probe.band_bytes(&filtered[y * row_len..(y + rows) * row_len], hints);
     }
     if none + (current / 50).max(16) < current {
         *filtered = fixed_rows(image.layout, image.rows, stride, bpp, 0, None);
@@ -731,7 +732,7 @@ fn refine_filters(
         };
         let pixels = &image.rows[y..y + rows];
         let candidate = bigram_rows(image.layout, pixels, stride, bpp, above);
-        bigrams += probe.compressed_size(&candidate);
+        bigrams += probe.band_bytes(&candidate, hints);
         if bands == 1 && bigrams < current {
             *filtered = candidate;
             return;
@@ -1276,7 +1277,7 @@ fn compress(
         if row_model::fixed_filter(image) {
             Some(0)
         } else {
-            probe_fixed(image, stride, bpp)
+            probe_fixed(image, stride, bpp, &options.extra_distances)
         }
     };
     if matches!(level, Level::MaxEffort) && !row_model::fixed_filter(image) {
@@ -1330,7 +1331,14 @@ fn compress(
             None => filter_rows::<false>(image.layout, image.rows, stride, bpp, &vec![0; stride]),
         };
         if fixed != Some(0) {
-            refine_filters(image, stride, bpp, &mut filtered, level);
+            refine_filters(
+                image,
+                stride,
+                bpp,
+                &mut filtered,
+                level,
+                &options.extra_distances,
+            );
         }
         if image.color == ColorType::Rgba && image.depth == BitDepth::Eight {
             filter_transparent_rgb(image.rows, stride, &mut filtered);
@@ -2160,7 +2168,14 @@ mod tests {
         enc.set_color(png::ColorType::Rgba);
         enc.set_depth(png::BitDepth::Eight);
         let mut writer = enc.write_header().unwrap();
-        let compressed = row_deflate::compress(&filtered, STRIDE + 1, 5).unwrap();
+        let compressed = deflate::filtered::compress(
+            &filtered,
+            deflate::filtered::Level::Balance,
+            deflate::filtered::Options {
+                extra_distances: [STRIDE + 1, 0, 0, 0],
+                ..Default::default()
+            },
+        );
         writer.write_chunk(png::chunk::IDAT, &compressed).unwrap();
         writer.finish().unwrap();
         let mut reader = png::Decoder::new(std::io::Cursor::new(png))

@@ -120,7 +120,6 @@ dependencies = [
 name = "lastpng"
 version = "0.3.0"
 dependencies = [
- "cc",
  "crc32fast",
  "lastpng-deflate",
 ]
@@ -131,7 +130,7 @@ version = "0.1.0"
 dependencies = [
  "jixel",
  "lastpng",
- "libdeflater",
+ "miniz_oxide 0.9.1",
  "oxipng",
  "png",
 ]

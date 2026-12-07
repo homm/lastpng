@@ -4,7 +4,7 @@ use std::io::{self, Write};
 use std::mem::MaybeUninit;
 
 // The pretrained tree and its serialized header come from fdeflate 0.3.7.
-// See vendor/fdeflate-LICENSE-MIT.
+// See licenses/fdeflate-LICENSE-MIT.
 const HEADER: [u8; 54] = [
     120, 1, 237, 192, 3, 160, 36, 89, 150, 198, 241, 255, 119, 238, 141, 200, 204, 167, 114, 75,
     99, 174, 109, 219, 182, 109, 219, 182, 109, 219, 182, 109, 105, 140, 158, 150, 74, 175, 158,

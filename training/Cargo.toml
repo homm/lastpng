@@ -3,7 +3,6 @@ name = "lastpng-training"
 version = "0.1.0"
 edition = "2024"
 publish = false
-build = "../build.rs"
 
 [lib]
 name = "row_model"
@@ -17,6 +16,3 @@ png = "=0.18.1"
 
 [dev-dependencies]
 miniz_oxide = "=0.9.1"
-
-[build-dependencies]
-cc = "1"

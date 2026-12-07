@@ -24,7 +24,6 @@ with ZipFile(wheel) as archive, tempfile.TemporaryDirectory() as directory:
     prefix = "" if suffix == "dll" else "lib"
     libraries = [f"_lastpng/{prefix}{name}.{suffix}" for name in ("lastpng", "lastpng_decoder")]
     assert all(name in names for name in libraries), names
-    assert any("license" in name.lower() and "libdeflate" in name.lower() for name in names)
     archive.extractall(directory)
     bundled = {Path(name).name for name in names}
     for name in libraries:

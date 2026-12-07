@@ -32,10 +32,7 @@ include = [
 [tool.hatch.build.targets.sdist.force-include]
 "../Cargo.toml" = "rust/Cargo.toml"
 "../Cargo.lock" = "rust/Cargo.lock"
-"../build.rs" = "rust/build.rs"
 "../include" = "rust/include"
 "../src" = "rust/src"
 "../deflate" = "rust/deflate"
-"../native" = "rust/native"
 "../models" = "rust/models"
-"../vendor" = "rust/vendor"

@@ -389,15 +389,55 @@ pub unsafe extern "C" fn inflate_idat(
     dst: *mut u8,
     len: usize,
 ) -> bool {
-    thread_local! {
-        static DECODER: std::cell::RefCell<libdeflater::Decompressor> = std::cell::RefCell::new(libdeflater::Decompressor::new());
-    }
     unsafe {
-        DECODER.with_borrow_mut(|d| {
-            d.zlib_decompress(
-                std::slice::from_raw_parts(src, size),
-                std::slice::from_raw_parts_mut(dst, len),
-            ) == Ok(len)
-        })
+        miniz_oxide::inflate::decompress_slice_iter_to_slice(
+            std::slice::from_raw_parts_mut(dst, len),
+            std::iter::once(std::slice::from_raw_parts(src, size)),
+            true,
+            false,
+        ) == Ok(len)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::inflate_idat;
+
+    #[test]
+    fn idat_inflate_checks_checksum_and_exact_output_length() {
+        let mut input = [
+            120, 156, 243, 72, 205, 201, 201, 215, 81, 168, 202, 201, 76, 82, 4, 0, 27, 101, 4, 19,
+        ];
+        let mut output = [0; 13];
+        unsafe {
+            assert!(inflate_idat(
+                input.as_ptr(),
+                input.len(),
+                output.as_mut_ptr(),
+                12
+            ));
+            assert_eq!(&output[..12], b"Hello, zlib!");
+            for len in [11, 13] {
+                assert!(!inflate_idat(
+                    input.as_ptr(),
+                    input.len(),
+                    output.as_mut_ptr(),
+                    len
+                ));
+            }
+            assert!(!inflate_idat(
+                input.as_ptr(),
+                input.len() - 1,
+                output.as_mut_ptr(),
+                12
+            ));
+            input[19] ^= 1;
+            assert!(!inflate_idat(
+                input.as_ptr(),
+                input.len(),
+                output.as_mut_ptr(),
+                12
+            ));
+        }
     }
 }
