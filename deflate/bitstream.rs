@@ -122,7 +122,7 @@ pub fn code_lengths(freqs: &[u32], max_bits: u8) -> Vec<u8> {
     for _ in 1..max_bits {
         let mut next = Vec::with_capacity(2 * n);
         let mut at = 0;
-        for pair in level.chunks_exact(2) {
+        for pair in level.as_chunks::<2>().0 {
             let weight = pair[0].0 + pair[1].0;
             while at < n && leaves[at].0 <= weight {
                 next.push(leaves[at]);

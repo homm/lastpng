@@ -6,6 +6,9 @@ license = "MIT"
 description = "Streaming zlib compression with optional match-distance hints"
 repository = "https://github.com/homm/lastpng"
 
+[lints]
+workspace = true
+
 [lib]
 path = "lib.rs"
 

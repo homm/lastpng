@@ -273,7 +273,7 @@ fn prefer_sub(
 fn filter_transparent_rgb(pixels: &[&[u8]], stride: usize, filtered: &mut [u8]) {
     let Some(start_row) = pixels
         .iter()
-        .position(|row| row.chunks_exact(4).any(|p| p[3] == 0))
+        .position(|row| row.as_chunks::<4>().0.iter().any(|p| p[3] == 0))
     else {
         return;
     };
@@ -401,7 +401,7 @@ fn repair_transparent_rows(pixels: &[&[u8]], filtered: &mut [u8], above: &mut Ve
         .zip(filtered.chunks_exact_mut(stride + 1))
     {
         row.copy_from_slice(raw);
-        let has_hidden = raw.chunks_exact(4).any(|p| p[3] == 0);
+        let has_hidden = raw.as_chunks::<4>().0.iter().any(|p| p[3] == 0);
         if above_changed || has_hidden {
             hidden.prepare(raw, original_above.filter(|_| above_changed), above);
             match out[0] {
@@ -878,7 +878,7 @@ fn opaque_rgba(row: &[u8]) -> bool {
     groups.iter().all(|group| {
         let words = group.as_chunks::<8>().0;
         words.iter().fold(ALPHA, |a, &p| a & u64::from_le_bytes(p)) == ALPHA
-    }) && tail.chunks_exact(4).all(|p| p[3] == 255)
+    }) && tail.as_chunks::<4>().0.iter().all(|p| p[3] == 255)
 }
 
 fn reduce(
@@ -1020,17 +1020,16 @@ fn prepare(
         _ => (),
     }
     let entries = image.palette.map_or(0, |p| p.len() / 3);
-    if let Some(p) = image.palette {
-        if entries == 0
+    if let Some(p) = image.palette
+        && (entries == 0
             || entries > 256
             || entries * 3 != p.len()
             || matches!(
                 image.color,
                 ColorType::Grayscale | ColorType::GrayscaleAlpha
-            )
-        {
-            return Err("invalid PLTE for the pixel format".into());
-        }
+            ))
+    {
+        return Err("invalid PLTE for the pixel format".into());
     }
     if image.color == ColorType::Indexed && (entries == 0 || entries > (1 << image.depth as u8)) {
         return Err("indexed PNG requires a palette that fits its depth".into());

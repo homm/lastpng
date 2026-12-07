@@ -92,7 +92,7 @@ impl Counts {
                 self.describe_filter::<4, $rgba>(raw, above, bpp, &mut features, &mut scores);
             };
         }
-        if rgba && raw.chunks_exact(4).any(|pixel| pixel[3] == 0) {
+        if rgba && raw.as_chunks::<4>().0.iter().any(|pixel| pixel[3] == 0) {
             describe!(true);
         } else {
             describe!(false);
@@ -436,7 +436,8 @@ pub(crate) fn filter(
                         );
                     }
                 }
-                if rgba && (reconstructed_above || raw.chunks_exact(4).any(|p| p[3] == 0)) {
+                if rgba && (reconstructed_above || raw.as_chunks::<4>().0.iter().any(|p| p[3] == 0))
+                {
                     hidden.prepare(raw, reconstructed_above.then_some(original_above), above);
                     use_previous = hidden.any;
                     if hidden.any || hidden.above_changed {
@@ -553,7 +554,9 @@ pub(crate) fn filter(
                 if use_previous {
                     let row = &mut recon[best * bytes..(best + 1) * bytes];
                     for (dst, src) in row[..hidden.tail * 4]
-                        .chunks_exact_mut(4)
+                        .as_chunks_mut::<4>()
+                        .0
+                        .iter_mut()
                         .zip(raw.chunks_exact(4))
                     {
                         if src[3] != 0 {

@@ -1212,14 +1212,15 @@ impl Parser {
                     } else {
                         match_len(raw, at - origin, distance, limit)
                     };
-                    if let Some(a) = alternatives.as_mut() {
-                        if len >= 3 && len > record {
-                            record = len;
-                            a.items.push(Match {
-                                len: len as u16,
-                                distance: distance as u16,
-                            });
-                        }
+                    if let Some(a) = alternatives.as_mut()
+                        && len >= 3
+                        && len > record
+                    {
+                        record = len;
+                        a.items.push(Match {
+                            len: len as u16,
+                            distance: distance as u16,
+                        });
                     }
                     if len >= 3
                         && (len > usize::from(best.len)
@@ -1341,8 +1342,8 @@ impl Parser {
             }
             let reprice = |seed: &[Token], model| {
                 price(
-                    &raw[..],
-                    &matches,
+                    raw,
+                    matches,
                     near.as_deref(),
                     alternatives.as_deref().map(|a| (a, 0)),
                     seed,

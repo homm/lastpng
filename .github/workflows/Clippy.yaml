@@ -1,0 +1,17 @@
+name: Clippy
+
+on: [pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  clippy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust toolchain
+        run: rustup toolchain install stable --profile minimal --component clippy
+      - name: Run Clippy
+        run: cargo +stable clippy --workspace --all-targets --locked

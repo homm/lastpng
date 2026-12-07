@@ -241,7 +241,7 @@ impl<W: Write> Encoder<W> {
         bits.encode(chunk);
         if last {
             bits.symbol(256);
-            if bits.position % 8 != 0 {
+            if !bits.position.is_multiple_of(8) {
                 bits.put(0, 8 - (bits.position % 8) as u32);
             }
         }

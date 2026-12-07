@@ -151,7 +151,7 @@ impl BandProbe {
                 }
                 self.heads[k] = j as u32;
             }
-            if c.at % BLOCK == 0 {
+            if c.at.is_multiple_of(BLOCK) {
                 (c.bits, c.paid) = c.parts();
                 c.hist = ([0; 286], [0; 30]);
             }
@@ -262,6 +262,12 @@ impl BandProbe {
             self.heads[key(band, i)] = i as u32;
         }
         (winner, (best / 8.0).ceil() as usize)
+    }
+}
+
+impl Default for BandProbe {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

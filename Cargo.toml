@@ -4,6 +4,12 @@ default-members = [".", "deflate"]
 exclude = ["bench", "training", "python/decoder"]
 resolver = "3"
 
+[workspace.lints.clippy]
+items_after_test_module = "deny"
+
+[lints]
+workspace = true
+
 [package]
 name = "lastpng"
 version = "0.3.0"

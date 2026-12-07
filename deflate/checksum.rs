@@ -46,7 +46,7 @@ impl Adler32 {
                     a += vaddlvq_u8(x) as u32;
                 }
             }
-            self.0 = a % 65521 | ((b % 65521) << 16);
+            self.0 = (a % 65521) | ((b % 65521) << 16);
             chunks.remainder()
         } else {
             bytes
@@ -117,7 +117,7 @@ impl Adler32 {
                 let mut sums = [vdupq_n_u32(0); 4];
                 let mut weighted = sums;
                 let mut prior = vdupq_n_u32(0);
-                for chunk in batch.chunks_exact(64) {
+                for chunk in batch.as_chunks::<64>().0 {
                     // Each later chunk adds another 64 to every earlier byte's weight.
                     prior = vaddq_u32(prior, sum(sums));
                     for i in 0..4 {
