@@ -37,7 +37,7 @@ def load_comparison(database, selectors, speed=False, report=False):
             available_presets.setdefault(row[5], []).append(row[6])
         selected = parse_selectors(selectors, available_presets)
         if not selected:
-            selected = dict.fromkeys(available_presets)
+            selected = dict.fromkeys(encoder for encoder in available_presets if encoder in PRESETS and encoder not in NON_PNG)
         series = []
         for encoder, presets in selected.items():
             available = [row for row in rows if row[5] == encoder]
@@ -157,7 +157,7 @@ def place_labels(fig, ax, groups, colors, speed=False):
                     distance = min(distance, math.hypot(x - ax - fraction * dx, y - ay - fraction * dy))
         return distance
 
-    names = {'lastpng': 'LastPNG', 'imagezero': 'ImageZero', 'fnbli': 'fNBLI', 'png-zlib': 'libpng+zlib', 'png-ng': 'libpng+zlib-ng', 'oxipng': 'OxiPNG', 'oxipng-zopfli': 'OxiPNG+Zopfli', 'zopflipng': 'ZopfliPNG'}
+    names = {'lastpng': 'LastPNG', 'imagezero': 'ImageZero', 'fnbli': 'fNBLI', 'png-zlib': 'libpng+zlib', 'png-ng': 'libpng+zlib-ng', 'oxipng': 'OxiPNG', 'oxipng-zopfli': 'OxiPNG+Zopfli', 'optipng': 'OptiPNG', 'zopflipng': 'ZopfliPNG'}
     for encoder in sorted(groups, key=lambda name: len(groups[name])):
         artist = ax.text(0, 0, names.get(encoder, encoder), fontsize=16, weight='bold',
                          color=colors[encoder], ha='center', va='center')
@@ -238,8 +238,12 @@ def encoder_colors(encoders):
     from matplotlib.colors import to_hex, to_rgb
 
     colors = {'lastpng': '#005EA7', 'webp': '#C52B36', 'jixel': '#A61E64'}
-    # Put AVIF, QOI and JPEG XL in the purple, ochre and green palette slots.
-    palette_order = ('png-zlib', 'png-ng', 'avif-aom', 'oxipng', 'rust-png', 'qoi', 'jxl')
+    # Put libpng+zlib, spng-miniz and spng-ng in the purple, ochre and teal
+    # palette slots so their nearby curves remain distinguishable. AVIF takes
+    # libpng+zlib's former teal slot, QOI takes spng-miniz's former green slot,
+    # and JPEG XL keeps its green slot. Keep this order independent of selection.
+    palette_order = ('avif-aom', 'png-ng', 'png-zlib', 'oxipng', 'rust-png',
+                     'spng-miniz', 'jxl', 'qoi', 'spng-ng')
     for index, name in enumerate(dict.fromkeys((*palette_order, *PRESETS, *sorted(encoders)))):
         if name in colors:
             continue
@@ -378,7 +382,7 @@ def main():
     parser.add_argument('--linear', action='store_true', help='use a linear time axis (does not affect --speed)')
     parser.add_argument('--title-prefix', help='replace the title text before "size and encoding time/speed"')
     parser.add_argument('--encoder', nargs='+', action='extend', default=[], metavar=ENCODER_METAVAR,
-                        help='encoders and optional presets; default: all libraries with their default presets\n' + PRESET_HELP)
+                        help='encoders and optional presets; default: PNG libraries with their default presets\n' + PRESET_HELP)
     parser.add_argument('-o', '--output', type=Path, required=True, metavar='FILE.svg|FILE.png',
                         help='SVG or PNG output path')
     args = parser.parse_args()

@@ -19,6 +19,15 @@ COPY native/spng.cpp native/image.hpp native/
 RUN --mount=type=cache,id=build-lock,target=/tmp/build-lock,sharing=locked \
     bash build/build-spng.sh "$BUILD"
 
+# -------------------------------- optipng ---------------------------------------------
+FROM base AS optipng
+COPY build/build-optipng.sh build/
+COPY native/optipng.c native/
+COPY --from=png /opt/bench/.build/png-zlib/ /opt/bench/.build/png-zlib/
+COPY --from=png /opt/bench/.build/zlib/ /opt/bench/.build/zlib/
+RUN --mount=type=cache,id=build-lock,target=/tmp/build-lock,sharing=locked \
+    bash build/build-optipng.sh "$BUILD"
+
 # -------------------------------- zopfli ---------------------------------------------
 FROM base AS zopfli
 COPY build/build-zopfli.sh build/
@@ -66,6 +75,7 @@ COPY --from=jxl /opt/bench/.build/jxl/ .build/jxl/
 COPY --from=jxl /opt/bench/.build/bin/ .build/bin/
 COPY --from=png /opt/bench/.build/bin/ .build/bin/
 COPY --from=spng /opt/bench/.build/bin/ .build/bin/
+COPY --from=optipng /opt/bench/.build/bin/ .build/bin/
 COPY --from=zopfli /opt/bench/.build/bin/ .build/bin/
 COPY --from=imagezero /opt/bench/.build/bin/ .build/bin/
 COPY --from=fnbli /opt/bench/.build/bin/ .build/bin/

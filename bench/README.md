@@ -14,8 +14,8 @@ git submodule update --init corpus
 uv sync --project bench --locked
 bash bench/build/build.sh
 uv run --project bench bench/benchmark.py /tmp/lastpng-linux.sqlite \
-    --encoder lastpng png-zlib png-ng spng-miniz spng-ng rust-png oxipng oxipng-zopfli \
-    zopflipng imagezero fnbli webp avif-aom jxl jixel qoi
+    --encoder lastpng png-zlib png-ng spng-miniz spng-ng rust-png oxipng oxipng-zopfli:all \
+    optipng zopflipng:all imagezero fnbli webp avif-aom jxl jixel qoi
 ```
 
 The build includes fNBLI on Linux x86_64; running it requires AVX2. On other architectures, omit `fnbli` from the benchmark command. Check existing `bench/full-amd64.sqlite` or `bench/full-arm64.sqlite` results with `--list` before measuring. Use a separate database for new results.
@@ -52,7 +52,7 @@ python benchmark.py fnbli-amd64.sqlite --encoder fnbli
 
 ## Encoders and selection
 
-`--encoder` accepts multiple names with optional presets, for example `lastpng:1,2,3 webp:5,6`. Omitted, it selects the nine PNG encoders. A name without presets selects all listed levels except those marked explicit. Use `NAME:all` (for example, `jxl:all` or `avif-aom:all`) to select every supported preset, including explicit levels. Add `:all` to apply this to every named encoder, for example `jxl jixel :all`. Used alone, `:all` selects every listed encoder with every preset; it is the only accepted form without an encoder name. In `plot.py`, both shortcuts select saved presets instead of supported presets.
+`--encoder` accepts multiple names with optional presets, for example `lastpng:1,2,3 webp:5,6`. Omitted, it selects the eight PNG encoders with default presets. A name without presets selects all listed levels except those marked explicit; `oxipng-zopfli` and `zopflipng` have no default presets. Use `NAME:all` (for example, `jxl:all` or `avif-aom:all`) to select every supported preset, including explicit levels. Add `:all` to apply this to every named encoder, for example `jxl jixel :all`. Used alone, `:all` selects every listed encoder with every preset; it is the only accepted form without an encoder name. In `plot.py`, both shortcuts select saved presets instead of supported presets.
 
 | Encoder | Presets | Settings / limits |
 |---|---|---|
@@ -61,8 +61,9 @@ python benchmark.py fnbli-amd64.sqlite --encoder fnbli
 | spng-miniz / spng-ng | 1–9; explicit 0 | libspng 0.7.4 with miniz 3.1.2 / zlib-ng 2.3.3; default filter selection |
 | rust-png | fastest, fast, 1–5, balanced, 7–8, high | balanced = 6; high = 9 |
 | oxipng | 0–2; explicit 3–6 | libdeflate; hidden-color optimization enabled |
-| oxipng-zopfli | 0–2; explicit 3–6 | OxiPNG with Zopfli (15 iterations); hidden-color optimization enabled |
-| zopflipng | default, 5 (explicit) | Default: 15 iterations on small images, 5 on large; preset 5: always 5. Lossy transparent enabled; lossy 8-bit disabled |
+| oxipng-zopfli | explicit 0–6 | OxiPNG with Zopfli (15 iterations); hidden-color optimization enabled |
+| optipng | 1–2; explicit 3–7 | OptiPNG 7.9.1; at most eight workers with isolated native instances; file-to-file timing |
+| zopflipng | explicit default, 5 | Default: 15 iterations on small images, 5 on large; preset 5: always 5. Lossy transparent enabled; lossy 8-bit disabled |
 | imagezero | default | Opaque RGB/RGBA8 only; dimensions ≤16,384 |
 | fnbli | default | Linux amd64 with AVX2; opaque RGB/Gray8; dimensions ≤32,000 |
 | webp | 0–8; explicit 9 | Lossless `cwebp -z N`; dimensions ≤16,383 |
@@ -72,6 +73,8 @@ python benchmark.py fnbli-amd64.sqlite --encoder fnbli
 | qoi | default | Fewer than 400 million pixels |
 
 Filter images with `--min-pixels` or `--raw-bytes-below`. Input conversion and eligibility follow the policy below.
+
+OptiPNG reads the original PNG and writes a temporary PNG. Its timer includes input decoding and file I/O, unlike the pixel-to-PNG encoders. Native engine initialization/finalization, temporary-directory creation, output loading into Python, and verification are outside its timer. If libpng reports an invalid DEFLATE distance, the input IDAT is decompressed and recompressed outside the timer before retrying OptiPNG. Verification still compares against the original input. The build uses the same pinned libpng/zlib as the png-zlib adapter.
 
 ```sh
 uv run --project bench bench/benchmark.py bench/full-arm64.sqlite \
@@ -125,6 +128,6 @@ uv run --project bench --extra plot bench/plot.py bench/full-arm64.sqlite \
     --encoder imagezero lastpng:1,2,3 rust-png -o research/comparison.svg
 ```
 
-Plots use one shared successful sample set and require matching corpus, platform and CPU. Omit `--encoder` for all libraries; `name` selects the same default presets as the benchmark, `name:1,2,3` selects specific ones. Presets marked explicit in the table and retired presets require explicit selection. Output: SVG or PNG.
+Plots use one shared successful sample set and require matching corpus, platform and CPU. Omit `--encoder` for registered PNG libraries only; other formats and historical encoders require explicit selection. Explicit encoder names are also looked up in the database. `name` selects the same default presets as the benchmark, `name:1,2,3` selects specific ones. Presets marked explicit in the table and retired presets require explicit selection. Output: SVG or PNG.
 
 By default, size is total MB and time is logarithmic (`--linear`: linear from zero). In `--speed`, both coordinates are per-image medians: X is MPx/s and Y is encoded bytes as a percentage of the original packed raster bytes; lower percentages are better. Each file has equal weight. Source raster size excludes palettes and metadata. Points for each library are connected by thin lines. `--linear` does not affect speed. The size axis starts at zero only if the space below the smallest value occupies at most 33% of the axis.

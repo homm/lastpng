@@ -1,5 +1,6 @@
 """Benchmark image encoders on the PNG corpus manifest."""
 import argparse
+from contextlib import nullcontext
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import fcntl
 import json
@@ -14,6 +15,7 @@ import struct
 import subprocess
 import sys
 import threading
+from tempfile import TemporaryDirectory
 from time import monotonic, time_ns
 import zlib
 from cffi import FFI
@@ -54,7 +56,8 @@ def select_encoders(values):
             raise ValueError(f"unknown encoder: {encoder}; choose from {', '.join(PRESETS)}")
         available = PRESETS[encoder]
         if presets is None:
-            encoders[encoder] = DEFAULT_PRESETS[encoder]
+            if DEFAULT_PRESETS[encoder]:
+                encoders[encoder] = DEFAULT_PRESETS[encoder]
         else:
             missing = presets.difference(available)
             if missing:
@@ -81,6 +84,7 @@ NATIVE_CDEF = """
     long long encode_native(const char *, const ImageView *, const unsigned char **, size_t *, void **);
     long long verify_native(const ImageView *, const unsigned char *, size_t);
     void free_native(void *);
+    long long encode_optipng(const char *, const char *, const char *);
 """
 
 
@@ -494,6 +498,31 @@ def structure(data, inflate=None):
     return len(data), len(idat), color, depth, adam7, filters
 
 
+def repack_idat(data):
+    chunks = []
+    idat = []
+    offset = 8
+    while offset < len(data):
+        size, tag = struct.unpack_from(">I4s", data, offset)
+        chunk = data[offset:offset + size + 12]
+        chunks.append((tag, chunk))
+        if tag == b"IDAT":
+            idat.append(chunk[8:-4])
+        offset += size + 12
+    compressed = zlib.compress(zlib.decompress(b"".join(idat)))
+    replacement = struct.pack(">I", len(compressed)) + b"IDAT" + compressed
+    replacement += struct.pack(">I", zlib.crc32(replacement[4:]))
+    output = [data[:8]]
+    for tag, chunk in chunks:
+        if tag == b"IDAT":
+            if replacement:
+                output.append(replacement)
+                replacement = b""
+        else:
+            output.append(chunk)
+    return b"".join(output)
+
+
 def run_one(job, verify_output, encode_image, stopped):
     path, encoder, preset, attempts = job
     source = os.fsencode(CORPUS / path)
@@ -580,7 +609,7 @@ def main():
     parser.add_argument("--raw-bytes-below", type=int, help="only measure inputs with fewer packed pixel bytes")
     parser.add_argument("--encoder", nargs="+", action="extend",
                         metavar=ENCODER_METAVAR,
-                        help="select encoders and optional presets (repeatable; default: nine PNG encoders)\n" + PRESET_HELP)
+                        help="select encoders and optional presets (repeatable; default: eight PNG encoders)\n" + PRESET_HELP)
     parser.add_argument("--overwrite", action="store_true", help="clear entire selected encoder/preset series before measuring")
     parser.add_argument("--resume", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
@@ -602,6 +631,8 @@ def main():
         encoders = select_encoders(args.encoder)
     except ValueError as exc:
         parser.error(str(exc))
+    if "optipng" in encoders and args.workers > 8:
+        parser.error("OptiPNG has eight isolated native instances; use at most eight workers when selecting optipng")
     ffi = FFI()
     if args.linkage_only:
         adapters = {name: ffi.dlopen(str(BIN / f"{name}.{LIB_EXT}")) for name in ("png-zlib", "png-ng")}
@@ -628,6 +659,11 @@ def main():
     native = {e: ffi.dlopen(str(BIN / f"{'jxl' if e == 'jixel' else e}.{LIB_EXT}"))
               for e in encoders if e in ("png-zlib", "png-ng", "spng-miniz", "spng-ng", "zopflipng", *NON_PNG)}
     adapters = {e: NativeAdapter(ffi, rust, library, e) for e, library in native.items()}
+    if "optipng" in encoders:
+        instances = [ffi.dlopen(str(BIN / f"optipng-{i + 1}.{LIB_EXT}")) for i in range(args.workers)]
+        native["optipng"] = instances[0]
+        opt_instances = iter(instances)
+        opt_lock = threading.Lock()
     ffi.cdef("const char *encoder_version(const char *);")
     worker = threading.local()
     rust_encoders = ("rust-png", "oxipng", "oxipng-zopfli", "lastpng")
@@ -645,6 +681,19 @@ def main():
             raise ValueError("invalid IDAT stream or inflated length")
         return raw
     def encode_image(encoder, preset, source):
+        if encoder == "optipng":
+            if not hasattr(worker, "optipng"):
+                with opt_lock:
+                    worker.optipng = next(opt_instances)
+            dest = Path(tmp) / f"{threading.get_ident()}.png"
+            ns = worker.optipng.encode_optipng(preset.encode(), source, os.fsencode(dest))
+            if ns == -3:
+                repaired = Path(tmp) / f"{threading.get_ident()}-input.png"
+                repaired.write_bytes(repack_idat(Path(os.fsdecode(source)).read_bytes()))
+                ns = worker.optipng.encode_optipng(preset.encode(), os.fsencode(repaired), os.fsencode(dest))
+            if ns < 0:
+                raise ValueError("optipng encoding failed")
+            return ns, dest.read_bytes()
         if encoder in rust_encoders:
             error = ffi.new("char[1501]")
             output = ffi.new("unsigned char **")
@@ -673,7 +722,7 @@ def main():
                        workers=args.workers, repeats=2, repeat_max_mb=None,
                        rustc=subprocess.check_output(["rustc","-V"], text=True).strip())
     profiles = [(e, ffi.string((native[e] if e in native and e != 'jixel' else rust).encoder_version(e.encode())).decode(),
-                 {"zopflipng": "png-memory-to-png", "imagezero": "pixels-to-iz", "fnbli": "pixels-to-fnbli",
+                 {"optipng": "file-to-file", "zopflipng": "png-memory-to-png", "imagezero": "pixels-to-iz", "fnbli": "pixels-to-fnbli",
                   "webp": "pixels-to-webp", "avif-aom": "pixels-to-avif",
                   "jxl": "pixels-to-jxl", "jixel": "pixels-to-jxl", "qoi": "pixels-to-qoi"}.get(e, "pixels-to-png"))
                 for e in encoders]
@@ -752,7 +801,8 @@ def main():
             if worker.reference != ffi.NULL:
                 rust.free_reference(worker.reference)
     worker.scratch = bytearray()
-    with (ThreadPoolExecutor(args.workers) as pool,
+    with ((TemporaryDirectory(prefix="lastpng-optipng-") if "optipng" in encoders else nullcontext()) as tmp,
+          ThreadPoolExecutor(args.workers) as pool,
           tqdm(total=complete + len(jobs), initial=complete, unit="obs",
                desc="Measurements", smoothing=0.03) as progress):
         if jobs:

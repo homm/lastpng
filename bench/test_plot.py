@@ -271,9 +271,10 @@ class PlotTests(unittest.TestCase):
                     'avif-aom': ('7', '8', '9'),
                     'jxl': tuple(map(str, range(1, 8))),
                     'oxipng': ('0', '1', '2'),
-                    'oxipng-zopfli': ('0', '1', '2'),
+                    'optipng': ('1', '2'),
+                    'oxipng-zopfli': (),
                     'webp': tuple(map(str, range(9))),
-                    'zopflipng': ('default',)}
+                    'zopflipng': ()}
         with tempfile.TemporaryDirectory() as directory:
             database = Path(directory) / 'defaults.sqlite'
             with sqlite3.connect(database) as db:
@@ -291,11 +292,16 @@ class PlotTests(unittest.TestCase):
             expected = {(encoder, preset) for encoder, presets in defaults.items() for preset in presets}
             for selectors in ([], list(defaults)):
                 comparison = plot.load_comparison(database, selectors)
-                self.assertEqual({(p.encoder, p.preset) for p in comparison.points}, expected)
+                selected = expected if selectors else {p for p in expected if p[0] not in plot.NON_PNG}
+                self.assertEqual({(p.encoder, p.preset) for p in comparison.points}, selected)
                 self.assertEqual(comparison.images, 2)
             for encoder, presets in defaults.items():
-                comparison = plot.load_comparison(database, [encoder])
-                self.assertEqual({p.preset for p in comparison.points}, set(presets))
+                if presets:
+                    comparison = plot.load_comparison(database, [encoder])
+                    self.assertEqual({p.preset for p in comparison.points}, set(presets))
+                else:
+                    with self.assertRaisesRegex(ValueError, 'no active presets selected'):
+                        plot.load_comparison(database, [encoder])
                 comparison = plot.load_comparison(database, [f'{encoder}:all'])
                 self.assertEqual({p.preset for p in comparison.points}, set(plot.PRESETS[encoder]))
                 self.assertEqual(comparison.images, 1)
@@ -310,7 +316,7 @@ class PlotTests(unittest.TestCase):
 
     def test_all_uses_saved_presets_and_only_named_encoders_when_provided(self):
         saved = [('jxl', '1'), ('jxl', '9'), ('jxl', 'retired-1'),
-                 ('jixel', 'fast'), ('avif-aom', '10')]
+                 ('jixel', 'fast'), ('avif-aom', '10'), ('lastpng-0.1.0', '1')]
         with tempfile.TemporaryDirectory() as directory:
             database = Path(directory) / 'all.sqlite'
             with sqlite3.connect(database) as db:
@@ -332,6 +338,11 @@ class PlotTests(unittest.TestCase):
             comparison = plot.load_comparison(database, [':all'])
             self.assertEqual({(p.encoder, p.preset) for p in comparison.points},
                              set(saved))
+            for selectors in (['lastpng-0.1.0'], ['lastpng-0.1.0:1'], ['lastpng-0.1.0:all']):
+                comparison = plot.load_comparison(database, selectors)
+                self.assertEqual({(p.encoder, p.preset) for p in comparison.points}, {('lastpng-0.1.0', '1')})
+            with self.assertRaisesRegex(ValueError, 'no active presets selected'):
+                plot.load_comparison(database, [])
             with self.assertRaisesRegex(ValueError, 'unknown presets for jxl: 11'):
                 plot.load_comparison(database, ['jxl:11'])
 
@@ -368,7 +379,7 @@ class PlotTests(unittest.TestCase):
                                     ('null', 'ok', 100, None if series == 1 else 100)]])
                 db.execute("INSERT INTO measurements VALUES ('extra',1,'ok',100,100)")
             comparison = plot.load_comparison(database, ['lastpng', 'other'])
-            self.assertEqual(plot.load_comparison(database, []), comparison)
+            self.assertEqual(plot.load_comparison(database, []), plot.load_comparison(database, ['lastpng']))
             self.assertEqual(comparison.images, 1)
             self.assertEqual([(p.encoder, p.preset, p.seconds, p.megabytes) for p in comparison.points],
                              [('lastpng', '1', 1, 1), ('lastpng', '2', 2, 2), ('other', 'default', 3, 3)])

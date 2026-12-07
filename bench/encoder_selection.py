@@ -19,15 +19,17 @@ PRESETS = {
     "jxl": tuple(map(str, range(1, 12))),
     "jixel": ("fast", "medium", "medium-slow", "slow", "extra-slow"),
     "qoi": ("default",),
+    "optipng": tuple(map(str, range(1, 8))),
 }
 NON_PNG = ("imagezero", "fnbli", "webp", "avif-aom", "jxl", "jixel", "qoi")
 DEFAULT_PRESETS = {
     **PRESETS,
-    "zopflipng": ("default",),
+    "zopflipng": (),
     "spng-miniz": PRESETS["spng-miniz"][1:],
     "spng-ng": PRESETS["spng-ng"][1:],
     "oxipng": PRESETS["oxipng"][:3],
-    "oxipng-zopfli": PRESETS["oxipng-zopfli"][:3],
+    "optipng": PRESETS["optipng"][:2],
+    "oxipng-zopfli": (),
     "webp": PRESETS["webp"][:9],
     "avif-aom": ("7", "8", "9"),
     "jxl": PRESETS["jxl"][:7],
