@@ -16,7 +16,7 @@ fn write_chunk(out: &mut impl Write, kind: &[u8; 4], data: &[u8]) -> std::io::Re
     out.write_all(&crc.finalize().to_be_bytes())
 }
 
-const IDAT_SIZE: usize = 256 * 1024;
+pub(crate) const IDAT_SIZE: usize = 256 * 1024;
 
 struct IdatWriter<'a, W> {
     out: &'a mut W,
@@ -96,8 +96,8 @@ pub struct OutputInfo {
 /// A prepared single-image encoder. Each output method consumes the encoder.
 pub struct Encoder<'a> {
     source: Input<'a>,
-    pixels: Option<Vec<u8>>,
-    info: OutputInfo,
+    pub(crate) pixels: Option<Vec<u8>>,
+    pub(crate) info: OutputInfo,
     level: Level,
 }
 

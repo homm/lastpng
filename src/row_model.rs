@@ -478,7 +478,7 @@ pub(super) fn choose(
     })
 }
 
-pub(super) fn filter(
+pub(crate) fn filter(
     image: &RowImage<'_>,
     bytes: usize,
     bpp: usize,

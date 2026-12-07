@@ -976,7 +976,7 @@ fn transparent_rgb(image: &RowImage<'_>) -> Option<(Vec<u8>, [u8; 6])> {
     Some((rgb, [0, key, 0, key, 0, key]))
 }
 
-fn row_bytes(
+pub(crate) fn row_bytes(
     width: u32,
     height: u32,
     color: ColorType,
@@ -1001,7 +1001,7 @@ fn row_bytes(
     )?)
 }
 
-fn packed_rows(pixels: &[u8], height: usize) -> Vec<&[u8]> {
+pub(crate) fn packed_rows(pixels: &[u8], height: usize) -> Vec<&[u8]> {
     pixels.chunks_exact(pixels.len() / height).collect()
 }
 

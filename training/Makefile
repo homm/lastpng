@@ -1,4 +1,4 @@
-PYTHON ?= python3
+PYTHON ?= uv run --with-requirements requirements.txt python
 WORKERS ?= 8
 WEIGHTS ?= ../models/rows.f32le
 ARGS ?=

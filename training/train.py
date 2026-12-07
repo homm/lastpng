@@ -5,6 +5,7 @@ import base64
 import csv
 import ctypes as ct
 import functools
+import hashlib
 import json
 import os
 import sqlite3
@@ -12,8 +13,10 @@ import sys
 import weakref
 import zipfile
 import zlib
-from concurrent.futures import ThreadPoolExecutor
+from result_cache import ResultCache
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
+from threading import Lock
 from time import perf_counter
 
 for name in (
@@ -27,83 +30,68 @@ import numpy as np  # noqa: E402  Set BLAS thread limits before importing NumPy.
 
 HERE = Path(__file__).resolve().parent
 MODEL = HERE.parent / "models/rows.f32le"
-ARCHITECTURE = "base"
-PROJECTION = 4
 MODEL_COUNT = 2657
-
-
-def architecture(name):
-    global ARCHITECTURE, PROJECTION, MODEL_COUNT
-    ARCHITECTURE = name
-    PROJECTION = 6 if name == "projection6" else 4
-    MODEL_COUNT = 2813 if name == "deep" else 2657
+RESULT_CACHE = None
+CACHE_LOOKUP = ct.CFUNCTYPE(ct.c_size_t, ct.c_void_p, ct.c_size_t)
 
 
 def parameters(theta):
-    sizes = [20 * PROJECTION, (50 + 8 * PROJECTION) * 8, 480, 12]
-    if ARCHITECTURE == "deep":
-        sizes += [144, 12]
-    sizes += [60, 5]
-    parts = np.split(theta, np.cumsum(sizes)[:-1])
-    parts[0] = parts[0].reshape(20, PROJECTION)
-    parts[1] = parts[1].reshape(50 + 8 * PROJECTION, 8)
+    if theta.size != 1293:
+        raise ValueError("Expected 1,293 parameters for the production architecture")
+    parts = np.split(theta, [80, 736, 1216, 1228, 1288])
+    parts[0] = parts[0].reshape(20, 4)
+    parts[1] = parts[1].reshape(82, 8)
     parts[2] = parts[2].reshape(40, 12)
-    if ARCHITECTURE == "deep":
-        parts[4] = parts[4].reshape(12, 12)
     parts[-2] = parts[-2].reshape(12, 5)
     return parts
 
 
+def limit_gradient(grad, scale):
+    norm = float(np.linalg.norm(grad))
+    divisor = max(scale, norm)
+    limited = grad / divisor if divisor else grad.copy()
+    scale = 0.9 * scale + 0.1 * norm if scale else norm
+    return limited, scale
+
+
 def backward(theta, x, ds=None, *, tags=None, prior=None):
-    a, w, u, b, *tail = parameters(theta)
-    o, t = tail[-2:]
+    a, w, u, b, o, t = parameters(theta)
     future = x[:, 50:].reshape(-1, 20)
-    z = np.concatenate([x[:, :50], (future @ a).reshape(-1, 8 * PROJECTION)], 1)
+    z = np.concatenate([x[:, :50], (future @ a).reshape(-1, 32)], 1)
     local = np.maximum(z @ w, 0)
     flat = local.reshape(-1, 40)
     h = np.maximum(flat @ u + b, 0)
-    out = h
-    if ARCHITECTURE == "deep":
-        q, c = tail[:2]
-        out = np.maximum(h @ q + c, 0)
     if tags is not None:
-        logits = out @ o + t + prior
+        logits = h @ o + t + prior
         prob = np.exp(logits - logits.max(1, keepdims=True))
         ds = -prob / prob.sum(1, keepdims=True)
         ds[np.arange(len(tags)), tags] += 1
-    dh = ds @ o.T
-    extra = []
-    if ARCHITECTURE == "deep":
-        dh *= out > 0
-        extra = [h.T @ dh, dh.sum(0)]
-        dh = dh @ q.T
-    dh *= h > 0
+    dh = (ds @ o.T) * (h > 0)
     dl = (dh @ u.T).reshape(-1, 8) * (local > 0)
-    da = future.T @ (dl @ w[50:].T).reshape(-1, PROJECTION)
+    da = future.T @ (dl @ w[50:].T).reshape(-1, 4)
     return np.concatenate(
-        [v.ravel() for v in (da, z.T @ dl, flat.T @ dh, dh.sum(0), *extra, out.T @ ds, ds.sum(0))]
+        [v.ravel() for v in (da, z.T @ dl, flat.T @ dh, dh.sum(0), h.T @ ds, ds.sum(0))]
     )
 
 
 def pack(theta, mean, inv):
     # Fold the shared linear projection into the existing inference matrix.
-    a, w, u, b, *tail = parameters(theta)
+    a, w, u, b, o, t = parameters(theta)
     matrix = np.zeros((210, 8), dtype=np.float32)
     matrix[:50] = w[:50]
     for k in range(8):
         matrix[50 + 20 * k : 70 + 20 * k] = (
-            a @ w[50 + PROJECTION * k : 50 + PROJECTION * (k + 1)]
+            a @ w[50 + 4 * k : 54 + 4 * k]
         )
 
     return (
-        np.concatenate([mean, inv, matrix.ravel(), u.ravel(), b, *[v.ravel() for v in tail]]).astype("<f4").tobytes()
+        np.concatenate([mean, inv, matrix.ravel(), u.ravel(), b, o.ravel(), t]).astype("<f4").tobytes()
     )
 
 
 def export_epoch(run, epoch, output):
     run = run or HERE / "work/run"
     with np.load(run / f"state{epoch}.npz") as state:
-        architecture(str(state["architecture"]) if "architecture" in state else "base")
         data = pack(state["theta"], state["mean"], state["inv"])
     if len(data) != MODEL_COUNT * 4 or not np.isfinite(np.frombuffer(data, dtype="<f4")).all():
         raise SystemExit("Invalid model weights")
@@ -111,43 +99,20 @@ def export_epoch(run, epoch, output):
     print(f"Exported {run.name} epoch {epoch} to {output} ({len(data):,} bytes)")
 
 
-def block_files(train, epoch, previous, records, rng, schedule_seed):
-    block, slot = divmod(epoch - 1, 4)
-    groups = {}
-    for i, path in enumerate(train):
-        groups.setdefault(Path(path).parent.name, []).append(i)
-    shuffle = np.random.default_rng([schedule_seed, block // 5, 0])
-    ordered = np.concatenate([shuffle.permutation(group) for group in groups.values()])
-    repeated = ordered[block % 5 :: 5]
-    remaining = ordered[np.arange(320) % 5 != block % 5]
-    shuffle = np.random.default_rng([schedule_seed, block, 1])
-    # Shuffle within categories again so the same files do not always compete.
-    by_category = {}
-    for i in remaining:
-        by_category.setdefault(Path(train[i]).parent.name, []).append(i)
-    remaining = np.concatenate([shuffle.permutation(g) for g in by_category.values()])
-    regular = rng.permutation(np.r_[remaining[slot::4], repeated[slot::4]])
-    gaps = np.array(
-        [
-            max(0, int(previous[i]) - records[p][0]) if records[p][1] else 0
-            for i, p in enumerate(train)
-        ]
-    )
-    gaps[regular] = -1
-    hardest = np.argsort(-gaps)[:8]
-    gaps[hardest] = -1
-    pool = np.flatnonzero(gaps > 0)
-    if len(pool) >= 8:
-        extra = rng.choice(pool, 8, replace=False, p=gaps[pool] / gaps[pool].sum())
-    else:
-        extra = np.argsort(-gaps)[:8]
+def worst_files(greedy, sizes, records):
+    span = greedy - records
+    remaining = np.divide(sizes - records, span, out=np.zeros(len(sizes), dtype=np.float64), where=span != 0)
+    remaining = np.clip(remaining, 0., 1.)
+    return np.argsort(-remaining, kind="stable")[:40]
+
+
+def epoch_batches(count, hardest, rng):
     batches = []
-    start = 0
-    for hard in np.array_split(rng.permutation(np.r_[hardest, extra]), 6):
-        end = start + 16 - len(hard)
-        batches.append(rng.permutation(np.r_[regular[start:end], hard]))
-        start = end
-    return np.concatenate(batches)
+    for regular in rng.permutation(count).reshape(-1, 16):
+        pool = np.setdiff1d(hardest, regular)
+        extra = rng.choice(pool, 4, replace=False)
+        batches.append(np.r_[regular, extra])
+    return np.array(batches)
 
 
 def connect(path):
@@ -192,7 +157,6 @@ def library():
     lib.row_encode_trial.argtypes = [
         ptr,
         ct.c_char_p,
-        size,
         ct.c_uint8,
         ct.c_uint64,
         ct.c_float,
@@ -201,6 +165,7 @@ def library():
         ptr,
         ptr,
         ct.POINTER(size),
+        ptr,
     ]
     lib.row_encode_trial.restype = size
     return lib
@@ -209,15 +174,29 @@ def library():
 class Image:
     def __init__(self, path):
         data = (HERE.parent / "corpus" / path).read_bytes()
+        self.sha = hashlib.sha256(data).digest()
         height = ct.c_size_t()
         self.ptr = library().row_open(data, len(data), ct.byref(height))
         if not self.ptr:
             raise ValueError(f"Cannot decode {path}")
         self.height = height.value
+        self.fixed_size = None
         weakref.finalize(self, library().row_close, self.ptr)
 
 
-image_for = functools.cache(Image)
+_image_cache = functools.cache(Image)
+_image_locks = {}
+
+
+def image_for(path):
+    lock = _image_locks.get(path)
+    if lock is None:
+        lock = _image_locks.setdefault(path, Lock())
+    with lock:
+        return _image_cache(path)
+
+
+image_for.cache_clear = _image_cache.cache_clear
 
 
 def encode(path, model, mode="score", seed=0, tags=b"", temperature=0.18, window=(0, 0)):
@@ -229,39 +208,49 @@ def encode(path, model, mode="score", seed=0, tags=b"", temperature=0.18, window
     action = {
         "score": 0, "sample": 1, "replay": 2, "validate": 3, "rank": 4, "force": 5
     }[mode]
-    chosen = ct.create_string_buffer(tags if mode == "replay" else b"", image.height)
     first, end = (0, image.height) if mode in ("replay", "rank") else window
     if mode in ("sample", "force") and not 0 <= first < end <= image.height:
         raise ValueError("Sampling requires a non-empty row window")
     if mode == "force":
-        if end != first + 1 or len(tags) != 1 or tags[0] > 4:
-            raise ValueError("Expected one forced filter")
-        chosen[first] = tags
+        if len(tags) != 1 or tags[0] > 4:
+            raise ValueError("Expected one forced filter for the row window")
+    if image.fixed_size is not None and mode != "validate":
+        cached = RESULT_CACHE.get(path, image.sha, b"") if RESULT_CACHE is not None else None
+        size = cached or image.fixed_size
+        if RESULT_CACHE is not None and not cached:
+            RESULT_CACHE.put(path, image.sha, b"", size)
+        return size, b"", np.empty((0, 5 if mode == "rank" else 1055), dtype=np.float32)
+    chosen = ct.create_string_buffer(tags if mode == "replay" else b"", image.height)
+    if mode == "force":
+        chosen[first:end] = tags * (end - first)
     trace = np.empty((end - first, 5 if mode == "rank" else 1055), dtype=np.float32)
     count = ct.c_size_t()
+    failure = []
+    cached_size = 0
+    def lookup(pointer, length):
+        nonlocal cached_size
+        try:
+            cached_size = RESULT_CACHE.get(path, image.sha, ct.string_at(pointer, length)) or 0
+            return cached_size
+        except BaseException as error:
+            failure.append(error)
+            return 0
+    callback = CACHE_LOOKUP(lookup) if RESULT_CACHE is not None and mode != "validate" else None
     size = library().row_encode_trial(
-        image.ptr, model, len(model) // 4, action, int(seed), temperature, first, end,
+        image.ptr, model, action, int(seed), temperature, first, end,
         chosen, trace.ctypes.data, ct.byref(count),
+        callback,
     )
+    if failure:
+        raise failure[0]
     if not size:
         raise ValueError(f"Cannot encode {path}")
-    return size, chosen[: count.value], trace[: max(0, count.value - first)]
-
-
-def alternative(draw, tags, scores, record):
-    chosen = np.frombuffer(tags, dtype=np.uint8)
-    if record:
-        different = np.flatnonzero(chosen != np.frombuffer(record, dtype=np.uint8))
-        if different.size:
-            row = int(draw.choice(different))
-            return row, record[row]
-    other = scores.copy()
-    rows = np.arange(len(tags))
-    other[rows, chosen] = -np.inf
-    margin = scores[rows, chosen] - other.max(axis=1)
-    weights = (0.18 + margin) ** -2
-    row = int(draw.choice(len(tags), p=weights / weights.sum()))
-    return row, int(other[row].argmax())
+    selected = chosen[: count.value]
+    if not selected:
+        image.fixed_size = size
+    if RESULT_CACHE is not None and not cached_size:
+        RESULT_CACHE.put(path, image.sha, selected, size)
+    return size, selected, trace[: max(0, count.value - first)]
 
 
 def gradient(rows, theta, mean, inv, tags=None):
@@ -281,6 +270,25 @@ def gradient(rows, theta, mean, inv, tags=None):
                 prior=prior,
             )
     return grad if tags is None else grad / len(rows)
+
+
+def prepare_record(rows, mean, inv, tags):
+    x = np.empty((len(rows), 5, 210), dtype=np.float32)
+    prior = np.empty((len(rows), 5), dtype=np.float32)
+    for start in range(0, len(rows), 256):
+        raw = rows[start:start + 256, :1050].reshape(-1, 210)
+        x[start:start + 256] = np.clip((raw - mean) * inv, -5, 5).reshape(-1, 5, 210)
+        prior[start:start + 256] = np.maximum(-0.55 * raw[:, 0].reshape(-1, 5), -12)
+    return x, prior, np.frombuffer(tags, dtype=np.uint8)
+
+
+def record_gradient(prepared, theta):
+    x, prior, tags = prepared
+    grad = np.zeros_like(theta)
+    for start in range(0, len(tags), 256):
+        grad += backward(theta, x[start:start + 256].reshape(-1, 210),
+                         tags=tags[start:start + 256], prior=prior[start:start + 256])
+    return grad / len(tags)
 
 
 def scheduled(pool, work, jobs, cost):
@@ -339,6 +347,7 @@ def latest_epoch(out):
 
 
 def train(args, pool):
+    global RESULT_CACHE
     with (HERE / "split.csv").open() as f:
         rows = list(csv.DictReader(f))
     paths = [r["path"] for r in rows]
@@ -359,14 +368,6 @@ def train(args, pool):
 
     out = args.out or HERE / "work/run"
     latest = None if args.validate else latest_epoch(out)
-    if latest is not None:
-        with np.load(out / f"state{latest}.npz") as state:
-            saved = str(state["architecture"]) if "architecture" in state else "base"
-        if args.architecture is not None and args.architecture != saved:
-            raise ValueError("Architecture does not match the checkpoint")
-        architecture(saved)
-    else:
-        architecture(args.architecture or "base")
     if args.validate:
         model = args.model.read_bytes()
         if len(model) != MODEL_COUNT * 4:
@@ -376,37 +377,44 @@ def train(args, pool):
         )
         print(f"Validation: {len(sizes)} images, {sum(sizes):,} bytes")
         return
+    saved_train = None
     out.mkdir(parents=True, exist_ok=True)
+    shared = HERE / "work/split-320-48"
+    shared.mkdir(parents=True, exist_ok=True)
+    RESULT_CACHE = ResultCache(shared / "results.sqlite")
     work = HERE / "work"
     work.mkdir(exist_ok=True)
     db = connect(work / "filter-records.sqlite")
     records = load_records(db, rows)
     cache = {}
+    replay_model = bytes(MODEL_COUNT * 4)
     rng = np.random.default_rng()
-    lessons = np.random.default_rng()
-    schedule_seed = rng.bit_generator.random_raw()
     tied = np.zeros(len(train), dtype=bool)
+    record_weight = 0.15
+    batch_scale = guide_scale = 0.0
     if latest is None:
-        count = 20 * PROJECTION + (50 + 8 * PROJECTION) * 8 + 480 + 12 + 60 + 5
-        if ARCHITECTURE == "deep":
-            count += 156
-        print(f"New {ARCHITECTURE} model, {count} parameters, computing training normalization")
+        print("New model, 1293 parameters, computing training normalization")
         mean, inv = normalization(pool, train, records, cost)
-        theta = rng.normal(0, 0.08, count).astype(np.float32)
+        theta = rng.normal(0, 0.08, 1293).astype(np.float32)
         parts = parameters(theta)
         parts[3].fill(0)
         parts[-1].fill(0)
-        if ARCHITECTURE == "deep":
-            parts[5].fill(0)
         m = np.zeros_like(theta)
         v = m.copy()
         step = first = leader = restart_epoch = 0
-        lr = 0.006
+        rollback_stage = 0
+        lr = args.lr if args.lr is not None else 0.006
         base_lr = lr
         previous = base[:320].copy()
     else:
         first = latest + 1
-        with np.load(out / f"state{latest}.npz") as s:
+        with np.load(out / f"state{latest}.npz") as checkpoint:
+            s = {key: checkpoint[key] for key in checkpoint.files}
+            loaded_state = s.copy()
+            loaded_state.pop("encoder_fingerprint", None)
+            loaded_state.pop("applied_learning_rate", None)
+            saved_train = s["train_paths"].tolist() if "train_paths" in s else None
+            record_weight = float(s.get("record_weight", .15))
             theta, m, v, previous, mean, inv = (
                 s[k] if k == "previous" else s[k].astype(np.float32, copy=False)
                 for k in ("theta", "m", "v", "previous", "mean", "inv")
@@ -414,26 +422,38 @@ def train(args, pool):
             step, leader, restart_epoch = (
                 int(s[k]) for k in ("step", "leader", "restart_epoch")
             )
+            rollback_stage = int(s.get("rollback_stage", 0))
             lr = float(s["lr"])
-            if "anchor_bytes" in s:
-                anchor_bytes = int(s["anchor_bytes"])
-                base_lr = float(s["base_lr"])
-            else:
-                anchor_bytes = int(previous.sum())
-                with np.load(out / f"state{leader}.npz") as best:
-                    base_lr = float(best["lr"])
-                # Older runs never had a search phase. Give stalled runs one
-                # at the next full block instead of skipping straight to stop.
-                if latest - restart_epoch >= 24:
-                    restart_epoch = (latest + 3) // 4 * 4 - 24
+            batch_scale = float(s.get("batch_scale", 0.0))
+            guide_scale = float(s.get("guide_scale", 0.0))
+            anchor_bytes = int(s["anchor_bytes"])
+            base_lr = float(s["base_lr"])
             if "tied" in s:
                 tied = s["tied"]
-            if "schedule_seed" in s:
-                schedule_seed = int(s["schedule_seed"])
             rng.bit_generator.state = json.loads(s["rng"].item())
-            lessons.bit_generator.state = json.loads(s["lesson_rng"].item())
 
         print(f"Loaded epoch {latest} from {out}")
+        parameters(theta)
+    if args.record_weight is not None:
+        record_weight = args.record_weight
+    changed_rate = latest is not None and args.lr is not None
+    changed_train = latest is not None and saved_train != train
+    if changed_rate or changed_train:
+        m.fill(0)
+        v.fill(0)
+        step = 0
+        batch_scale = guide_scale = 0.
+        restart_epoch = latest
+        rollback_stage = 0
+        if changed_train:
+            tied.fill(False)
+            lr = base_lr
+            print("Training membership changed; reset Adam and stale epochs")
+        if changed_rate:
+            lr = base_lr = args.lr
+            print(f"Set lr={lr:g}; reset Adam and stale epochs")
+    print(f"Record replay weight {record_weight:g}, lr={lr:g}")
+    print("Batch scaling limit large updates")
 
     def accept(path, size, tags):
         if size < records[path][0]:
@@ -444,17 +464,24 @@ def train(args, pool):
             if path in train:
                 updated.add(path)
 
-    def evaluate(ids, weights):
+    def start_evaluation(ids, weights):
         model = pack(weights, mean, inv)
         files = [paths[i] for i in ids]
+        pending = {p: pool.submit(measure, p, model, "score")
+                   for p in sorted(files, key=cost.get, reverse=True)}
+        return files, pending
+
+    def finish_evaluation(request):
+        files, pending = request
         sizes = []
-        for path, (size, tags) in zip(
-            files,
-            scheduled(pool, lambda p: measure(p, model, "score"), files, cost.get),
-        ):
+        for path in files:
+            size, tags = pending[path].result()
             accept(path, size, tags)
             sizes.append(size)
         return np.array(sizes)
+
+    def evaluate(ids, weights):
+        return finish_evaluation(start_evaluation(ids, weights))
 
     def report(label, ids, sizes):
         # Other runs can improve the shared records while this epoch is running.
@@ -469,147 +496,195 @@ def train(args, pool):
             f"{label} | Greedy {-saved:+,} B | Max {100 * saved / gap:.2f}% | Records {left:+,} B"
         )
 
-    def sample(job):
+    def baseline_trial(i, model):
+        start = perf_counter()
+        size, tags, _ = encode(train[i], model, "score")
+        return size, tags, perf_counter() - start
+
+    def sample(job, model, temperature, baseline):
         i, seed = job
         path = train[i]
         start = perf_counter()
         draw = np.random.default_rng(seed)
-        baseline, original, scores = encode(path, packed, "rank")
-        if not original:
-            return baseline, original, baseline, original, np.zeros_like(theta)
-        if draw.random() < 0.25:
-            height = len(original)
-            length = int(draw.integers(1, height)) if height > 1 else 1
-            first_row = int(draw.integers(height - length + 1))
-            size, tags, trace = encode(
-                path, packed, "sample", draw.bit_generator.random_raw(),
-                temperature=0.54 if tied[i] else 0.18,
-                window=(first_row, first_row + length),
-            )
-        else:
-            best, record = records[path]
-            if exploring and draw.random() < 0.5:
-                record = b""
-            row, alt = alternative(draw, original, scores, record if best < baseline else b"")
-            old = original[row]
-            size, tags, trace = encode(
-                path, packed, "force", tags=bytes([alt]), window=(row, row + 1)
-            )
-            # Pairwise logistic ranking at the only forced decision. The sign
-            # of the byte difference below sets the direction of the update.
-            margin = scores[row, old] - scores[row, alt]
-            p = np.exp(-margin)
-            scale = (1 if size < baseline else p) / (1 + p)
-            trace[0, 1050 + alt] = scale
-            trace[0, 1050 + old] = -scale
-        grad = np.zeros_like(theta)
-        if baseline != size:
-            grad = (baseline - size) * gradient(trace, theta, mean, inv)
-        cost[path] = (perf_counter() - start) / 2
-        return baseline, original, size, tags, grad
+        height = image_for(path).height
+        length = int(draw.integers(1, height)) if height > 1 else 1
+        first_row = int(draw.integers(height - length + 1))
+        size, tags, trace = encode(
+            path, model, "sample", draw.bit_generator.random_raw(),
+            temperature=temperature,
+            window=(first_row, first_row + length),
+        )
+        unchanged = False
+        if baseline.done():
+            original_size, original, _ = baseline.result()
+            unchanged = not original or original_size == size
+        grad = np.zeros_like(theta) if unchanged else gradient(trace, theta, mean, inv)
+        return size, tags, grad, perf_counter() - start
 
-    def lesson(i):
-        path = train[i]
-        size, tags = records[path]
-        if path not in cache:
-            actual, chosen, trace = encode(path, packed, "replay", tags=tags)
-            if actual != size or chosen != tags:
-                raise ValueError(f"Cannot reproduce record for {path}")
-            cache[path] = trace
-        return int(counts[i]) * gradient(cache[path], theta, mean, inv, tags)
+    def record_inputs(path, record):
+        size, tags = record
+        actual, chosen, trace = encode(path, replay_model, "replay", tags=tags)
+        if actual != size or chosen != tags:
+            raise ValueError(f"Cannot reproduce record for {path}")
+        return prepare_record(trace, mean, inv, tags)
+
+    def prepare_records(batch):
+        for i in sorted(batch, key=lambda i: cost[train[i]], reverse=True):
+            path = train[i]
+            record = records[path]
+            if record[1] and (path not in cache or cache[path][0] != record):
+                cache[path] = record, pool.submit(record_inputs, path, record)
+
+    def record_gradients(batch):
+        prepare_records(batch)
+        examples = [i for i in batch if records[train[i]][1]]
+        pending = {cache[train[i]][1]: i for i in examples}
+        gradients = {}
+        for ready in as_completed(pending):
+            i = pending[ready]
+            gradients[i] = pool.submit(record_gradient, ready.result(), theta)
+        return [gradients[i].result() for i in examples]
+
+    def update(grad):
+        nonlocal step, m, v
+        if not np.isfinite(grad).all():
+            raise ValueError("Non-finite gradient")
+        step += 1
+        m = 0.9 * m + 0.1 * grad
+        v = 0.999 * v + 0.001 * grad**2
+        theta[:] += lr * (m / (1 - 0.9**step)) / (np.sqrt(v / (1 - 0.999**step)) + 1e-8)
 
     epoch = first
+    if latest is not None:
+        updated = set()
+        old_total = int(previous.sum())
+        with np.load(out / f"state{leader}.npz") as saved:
+            best = saved["theta"].astype(np.float32, copy=False)
+        previous_request = start_evaluation(np.arange(320), best)
+        checked_request = start_evaluation(np.arange(320, 368), best)
+        latest_request = None if np.array_equal(theta, best) else start_evaluation(np.arange(320), theta)
+        previous = finish_evaluation(previous_request)
+        checked = finish_evaluation(checked_request)
+        np.save(out / f"sizes{leader}.npy", np.r_[previous, checked])
+        print(f"Rechecked leader {leader} on the current encoder")
+        report(f"Train {leader}", np.arange(320), previous)
+        report(f"Valid {leader}", np.arange(320, 368), checked)
+        if updated:
+            print(f"Records improved {len(updated)}, total {sum(records[p][0] for p in train):,}")
+        anchor_bytes = int(previous.sum()) if changed_rate or changed_train else anchor_bytes + int(previous.sum()) - old_total
+        loaded_state.update(
+            previous=previous, m=m, v=v, step=step, lr=lr, base_lr=base_lr,
+            restart_epoch=restart_epoch, anchor_bytes=anchor_bytes, rollback_stage=rollback_stage,
+            batch_scale=batch_scale, guide_scale=guide_scale,
+            train_paths=np.array(train),
+            record_weight=record_weight,
+        )
+        latest_sizes = previous.copy() if latest_request is None else finish_evaluation(latest_request)
+        loaded_state["latest_sizes"] = latest_sizes
+        loaded_state.pop("schedule_seed", None)
+        loaded_state.pop("lesson_rng", None)
+        pending = out / ".pending.npz"
+        np.savez(pending, **loaded_state)
+        pending.replace(out / f"state{latest}.npz")
     while args.epochs is None or epoch <= args.epochs:
         updated = set()
-        stale = epoch - 1 - restart_epoch
-        exploring = 24 <= stale < 36
-        if stale >= 60:
+        stale_epochs = epoch - 1 - restart_epoch
+        if stale_epochs >= 60:
             print(f"Stopped. Best training epoch {leader}")
             break
-        rates = {12: 0.5, 24: 2, 36: 0.25, 48: 0.125}
-        if stale in rates:
-            with np.load(out / f"state{leader}.npz") as s:
-                theta = s["theta"].astype(np.float32, copy=False)
+        stage = min(4, max(0, stale_epochs // 4))
+        if stage > rollback_stage:
+            rates = {1: 0.5, 2: 2, 3: 0.25, 4: 0.125}
+            theta = best.copy()
             m.fill(0)
             v.fill(0)
             step = 0
-            lr = min(0.006, base_lr * rates[stale])
-            phase = "search" if exploring else "refine"
-            print(f"Restored epoch {leader}, reset Adam, {phase}, lr={lr:g}")
+            lr = base_lr * rates[stage]
+            rollback_stage = stage
+            print(f"After {stale_epochs} stale epochs restored epoch {leader}, reset Adam, lr={lr:g}")
         if epoch:
-            ids = block_files(train, epoch, previous, records, rng, schedule_seed)
-            informative = 0
-            for batch in ids.reshape(6, 16):
+            record_sizes = np.array([records[p][0] for p in train])
+            hardest = worst_files(base[:320], latest_sizes, record_sizes)
+            batches = epoch_batches(len(train), hardest, rng)
+            diagnostics = []
+            for batch_number, batch in enumerate(batches, 1):
+                lessons = record_gradients(batch) if record_weight else []
+                if lessons:
+                    guide = np.sum(lessons, axis=0)
+                    guide, guide_scale = limit_gradient(guide, guide_scale)
+                    update(guide * record_weight)
                 packed = pack(theta, mean, inv)
                 jobs = [(i, rng.bit_generator.random_raw()) for i in batch]
-                results = scheduled(pool, sample, jobs, lambda job: cost[train[job[0]]])
+                pending = {}
+                for i, seed in sorted(jobs, key=lambda job: cost[train[job[0]]], reverse=True):
+                    fixed = image_for(train[i]).fixed_size is not None
+                    original = pool.submit(baseline_trial, i, packed)
+                    pending[i] = (original, None if fixed else pool.submit(
+                        sample, (i, seed), packed, .54 if tied[i] else .18, original))
+                if record_weight and batch_number < len(batches):
+                    prepare_records(batches[batch_number])
+                results = []
+                for i, _ in jobs:
+                    original_size, original, original_seconds = pending[i][0].result()
+                    if pending[i][1] is None or (not original and pending[i][1].cancel()):
+                        cost[train[i]] = original_seconds
+                        results.append((original_size, original, original_size, original, np.zeros_like(theta)))
+                        continue
+                    size, tags, grad, seconds = pending[i][1].result()
+                    cost[train[i]] = (original_seconds + seconds) / 2
+                    if not original:
+                        size, tags = original_size, original
+                    grad = (original_size - size) * grad if original_size != size else np.zeros_like(theta)
+                    results.append((original_size, original, size, tags, grad))
                 for i, (baseline, original, size, tags, _) in zip(batch, results):
                     accept(train[i], baseline, original)
                     accept(train[i], size, tags)
                     tied[i] = baseline == size
-                informative += np.count_nonzero(~tied[batch])
-                grad = np.sum([result[-1] for result in results], axis=0)
-                # Keep byte differences within the batch, but give each batch
-                # comparable weight and let replay work even when all pairs tie.
-                norm = np.linalg.norm(grad)
-                if norm:
-                    grad /= norm
-                gaps = np.array(
-                    [
-                        max(0, previous[i] - records[p][0]) if records[p][1] else 0
-                        for i, p in enumerate(train)
-                    ]
-                )
-                if gaps.sum():
-                    counts = np.bincount(lessons.choice(320, 16, p=gaps / gaps.sum()))
-                    guide = np.sum(
-                        scheduled(
-                            pool,
-                            lesson,
-                            np.flatnonzero(counts),
-                            lambda i: (train[i] not in cache, cost[train[i]]),
-                        ),
-                        axis=0,
-                    )
-                    norm = np.linalg.norm(guide)
-                    if norm:
-                        grad += guide * (0.25 / norm)
-                if not np.isfinite(grad).all():
-                    raise ValueError("Non-finite gradient")
-                step += 1
-                m = 0.9 * m + 0.1 * grad
-                v = 0.999 * v + 0.001 * grad**2
-                theta += (
-                    lr * (m / (1 - 0.9**step)) / (np.sqrt(v / (1 - 0.999**step)) + 1e-8)
-                )
-            sizes = evaluate(ids, theta)
-            report(f"{epoch} | Pairs {informative}/{len(ids)}", ids, sizes)
-        if epoch % 4 == 0:
-            if epoch:
-                full = np.empty(320, dtype=np.int64)
-                full[ids] = sizes
-                other = np.setdiff1d(np.arange(320), ids)
-                full[other] = evaluate(other, theta)
-            else:
-                full = evaluate(np.arange(320), theta)
-            delta = int(full.sum() - previous.sum())
-            if not epoch or delta < 0:
-                leader, previous = epoch, full
-                if not epoch or anchor_bytes - int(full.sum()) >= 512:
-                    anchor_bytes = int(full.sum())
-                    restart_epoch = epoch
-                    base_lr = lr
-                checked = evaluate(np.arange(320, 368), theta)
-                np.save(out / f"sizes{leader}", np.r_[full, checked])
-                (out / f"epoch{leader}.f32le").write_bytes(pack(theta, mean, inv))
-            if epoch:
-                print(f"Epoch {epoch} {delta:+,} B")
-            report(f"Train {leader}", np.arange(320), previous)
-            report(
-                f"Valid {leader}",
-                np.arange(320, 368),
-                np.load(out / f"sizes{leader}.npy")[320:],
-            )
+                grad = np.sum([result[4] for result in results], axis=0)
+                sample_norms = [float(np.linalg.norm(result[4])) for result in results]
+                largest = int(np.argmax(sample_norms))
+                diagnostics.append({
+                    "epoch": epoch,
+                    "batch": batch_number,
+                    "single_count": 0,
+                    "window_count": len(batch),
+                    "single_norm": 0.,
+                    "window_norm": float(np.linalg.norm(grad)),
+                    "cosine": "",
+                    "largest_sample_share": sample_norms[largest] / sum(sample_norms)
+                    if sum(sample_norms) else 0,
+                    "largest_sample_path": train[batch[largest]],
+                })
+                # Preserve weak signals while bounding large batch updates.
+                grad, batch_scale = limit_gradient(grad, batch_scale)
+                update(grad)
+            full_request = start_evaluation(np.arange(320), theta)
+            diagnostic_path = out / "gradient-diagnostics.csv"
+            header = not diagnostic_path.exists()
+            with diagnostic_path.open("a", newline="") as f:
+                writer = csv.DictWriter(f, fieldnames=diagnostics[0])
+                if header:
+                    writer.writeheader()
+                writer.writerows(diagnostics)
+        full = finish_evaluation(full_request) if epoch else evaluate(np.arange(320), theta)
+        latest_sizes = full.copy()
+        delta = int(full.sum() - previous.sum())
+        if not epoch or delta < 0:
+            leader, previous = epoch, full
+            best = theta.copy()
+            if not epoch or anchor_bytes - int(full.sum()) >= 512:
+                anchor_bytes = int(full.sum())
+                restart_epoch = epoch
+                rollback_stage = 0
+                base_lr = lr
+            checked_request = start_evaluation(np.arange(320, 368), theta)
+            (out / f"epoch{leader}.f32le").write_bytes(pack(theta, mean, inv))
+            checked = finish_evaluation(checked_request)
+            np.save(out / f"sizes{leader}", np.r_[full, checked])
+        if epoch:
+            print(f"Epoch {epoch} {delta:+,} B")
+        report(f"Train {leader}", np.arange(320), previous)
+        report(f"Valid {leader}", np.arange(320, 368), checked)
         if updated:
             total = sum(records[path][0] for path in train)
             print(f"Records improved {len(updated)}, total {total:,}")
@@ -617,22 +692,25 @@ def train(args, pool):
         np.savez(
             pending,
             theta=theta,
-            architecture=ARCHITECTURE,
+            record_weight=record_weight,
+            batch_scale=batch_scale,
+            guide_scale=guide_scale,
             m=m,
             v=v,
             step=step,
             lr=lr,
             leader=leader,
             restart_epoch=restart_epoch,
+            rollback_stage=rollback_stage,
             anchor_bytes=anchor_bytes,
             base_lr=base_lr,
             previous=previous,
+            latest_sizes=latest_sizes,
             mean=mean,
             inv=inv,
-            schedule_seed=schedule_seed,
             tied=tied,
             rng=json.dumps(rng.bit_generator.state),
-            lesson_rng=json.dumps(lessons.bit_generator.state),
+            train_paths=np.array(train),
         )
         pending.replace(out / f"state{epoch}.npz")
         epoch += 1
@@ -645,11 +723,16 @@ if __name__ == "__main__":
     parser.add_argument("--model", type=Path, default=MODEL)
     parser.add_argument("--workers", type=int, choices=range(1, 9), default=8)
     parser.add_argument("--epochs", type=int)
-    parser.add_argument("--architecture", choices=("base", "deep", "projection6"))
+    parser.add_argument("--lr", type=float, help="set the learning rate and reset Adam and stale epochs on every start")
+    parser.add_argument("--record-weight", type=float, help="record gradient weight; 0 disables record lessons; new runs default to 0.15")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--validate", action="store_true")
     mode.add_argument("--export", type=int)
     args = parser.parse_args()
+    if args.lr is not None and (not np.isfinite(args.lr) or args.lr <= 0):
+        parser.error("--lr must be finite and positive")
+    if args.record_weight is not None and (not np.isfinite(args.record_weight) or args.record_weight < 0):
+        parser.error("--record-weight must be finite and nonnegative")
     if args.export is not None:
         export_epoch(args.out, args.export, args.model)
         sys.exit(0)
