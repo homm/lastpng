@@ -13,20 +13,23 @@ pub struct Block {
 }
 
 pub const LENGTH_BASE: [u16; 29] = [
-    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67,
-    83, 99, 115, 131, 163, 195, 227, 258,
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131,
+    163, 195, 227, 258,
 ];
 pub const LENGTH_EXTRA: [u8; 29] = [
     0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
 ];
 pub const DISTANCE_BASE: [u16; 30] = [
-    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769,
-    1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
+    2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
 ];
 pub const DISTANCE_EXTRA: [u8; 30] = [
-    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13,
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13,
+    13,
 ];
-const ORDER: [usize; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+const ORDER: [usize; 19] = [
+    16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+];
 
 #[inline]
 pub const fn length_slot(len: u16) -> usize {
@@ -69,8 +72,11 @@ pub fn frequencies(tokens: &[Token]) -> ([u32; 286], [u32; 30]) {
 /// Build a complete tree, including a second one-bit code for singleton alphabets.
 pub fn code_lengths(freqs: &[u32], max_bits: u8) -> Vec<u8> {
     let mut lens = vec![0; freqs.len()];
-    let mut leaves: Vec<_> = freqs.iter().enumerate()
-        .filter_map(|(i, &f)| (f != 0).then_some((u64::from(f), i))).collect();
+    let mut leaves: Vec<_> = freqs
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &f)| (f != 0).then_some((u64::from(f), i)))
+        .collect();
     let n = leaves.len();
     if n < 2 {
         lens[0] = 1;
@@ -128,7 +134,7 @@ pub fn code_lengths(freqs: &[u32], max_bits: u8) -> Vec<u8> {
         next.extend_from_slice(&leaves[at..]);
         level = next;
     }
-    let mut pending: Vec<_> = level[..2*n-2].iter().map(|&(_, i)| i).collect();
+    let mut pending: Vec<_> = level[..2 * n - 2].iter().map(|&(_, i)| i).collect();
     while let Some(i) = pending.pop() {
         if i < freqs.len() {
             lens[i] += 1;
@@ -154,12 +160,16 @@ fn canonical(lens: &[u8]) -> Vec<u16> {
         code = (code + *count) << 1;
         *count = start;
     }
-    lens.iter().map(|&len| {
-        if len == 0 { return 0; }
-        let code = &mut next[len as usize];
-        *code += 1;
-        ((*code - 1).reverse_bits() >> (32 - len)) as u16
-    }).collect()
+    lens.iter()
+        .map(|&len| {
+            if len == 0 {
+                return 0;
+            }
+            let code = &mut next[len as usize];
+            *code += 1;
+            ((*code - 1).reverse_bits() >> (32 - len)) as u16
+        })
+        .collect()
 }
 
 fn fixed_lengths() -> ([u8; 288], [u8; 32]) {
@@ -167,173 +177,6 @@ fn fixed_lengths() -> ([u8; 288], [u8; 32]) {
     lit[144..256].fill(9);
     lit[256..280].fill(7);
     (lit, [5; 32])
-}
-
-#[cfg(any(test, feature = "internals"))]
-struct Reader<'a> {
-    bytes: &'a [u8],
-    bit: usize,
-}
-
-#[cfg(any(test, feature = "internals"))]
-impl Reader<'_> {
-    fn peek(&self, n: u8) -> u16 {
-        let at = self.bit / 8;
-        let mut word = 0u32;
-        for (i, &byte) in self.bytes[at..].iter().take(3).enumerate() {
-            word |= u32::from(byte) << (8 * i);
-        }
-        ((word >> (self.bit % 8)) & ((1 << n) - 1)) as u16
-    }
-
-    fn read(&mut self, n: u8) -> Result<u16, &'static str> {
-        if self.bit + n as usize > self.bytes.len() * 8 {
-            return Err("truncated deflate stream");
-        }
-        let value = self.peek(n);
-        self.bit += n as usize;
-        Ok(value)
-    }
-}
-
-#[cfg(any(test, feature = "internals"))]
-struct DecodeTable {
-    width: u8,
-    entries: Vec<(u16, u8)>,
-}
-
-#[cfg(any(test, feature = "internals"))]
-impl DecodeTable {
-    fn new(lens: &[u8], precode: bool) -> Result<Self, &'static str> {
-        let width = *lens.iter().max().unwrap();
-        let size = 1usize << width;
-        let used: usize = lens.iter().filter(|&&n| n != 0).map(|&n| size >> n).sum();
-        if used > size || (used < size && (precode || width > 1)) {
-            return Err("invalid Huffman tree");
-        }
-        let mut entries = vec![(0, 0); size];
-        for (sym, (&len, code)) in lens.iter().zip(canonical(lens)).enumerate() {
-            if len != 0 {
-                for i in (code as usize..size).step_by(1 << len) {
-                    entries[i] = (sym as u16, len);
-                }
-            }
-        }
-        Ok(Self { width, entries })
-    }
-
-    fn symbol(&self, input: &mut Reader<'_>) -> Result<u16, &'static str> {
-        let (sym, n) = self.entries[input.peek(self.width) as usize];
-        if n == 0 || input.bit + n as usize > input.bytes.len() * 8 {
-            return Err("invalid or truncated Huffman symbol");
-        }
-        input.bit += n as usize;
-        Ok(sym)
-    }
-}
-
-#[cfg(any(test, feature = "internals"))]
-fn read_trees(input: &mut Reader<'_>) -> Result<(DecodeTable, DecodeTable), &'static str> {
-    let nl = 257 + input.read(5)? as usize;
-    let nd = 1 + input.read(5)? as usize;
-    let nc = 4 + input.read(4)? as usize;
-    if nl > 286 || nd > 30 {
-        return Err("reserved deflate alphabet");
-    }
-    let mut alphabet = [0; 19];
-    for &i in &ORDER[..nc] {
-        alphabet[i] = input.read(3)? as u8;
-    }
-    let precode = DecodeTable::new(&alphabet, true)?;
-    let mut lens = Vec::with_capacity(nl + nd);
-    while lens.len() < nl + nd {
-        let (value, repeat) = match precode.symbol(input)? {
-            16 => (*lens.last().ok_or("missing previous length")?, 3 + input.read(2)?),
-            17 => (0, 3 + input.read(3)?),
-            18 => (0, 11 + input.read(7)?),
-            n => (n as u8, 1),
-        };
-        if lens.len() + repeat as usize > nl + nd {
-            return Err("Huffman length run overflow");
-        }
-        lens.resize(lens.len() + repeat as usize, value);
-    }
-    if lens[256] == 0 {
-        return Err("missing end-of-block code");
-    }
-    Ok((DecodeTable::new(&lens[..nl], false)?, DecodeTable::new(&lens[nl..], false)?))
-}
-
-#[cfg(any(test, feature = "internals"))]
-pub fn decode_zlib(data: &[u8]) -> Result<Vec<Block>, &'static str> {
-    if data.len() < 6 || data[0] & 15 != 8 || data[0] >> 4 > 7 || data[1] & 32 != 0
-        || u16::from_be_bytes([data[0], data[1]]) % 31 != 0 {
-        return Err("invalid or unsupported zlib header");
-    }
-    let window = 256usize << (data[0] >> 4);
-    let mut input = Reader { bytes: &data[2..data.len()-4], bit: 0 };
-    let mut blocks = Vec::new();
-    let mut raw = Vec::new();
-    loop {
-        let last = input.read(1)? != 0;
-        let kind = input.read(2)?;
-        let start = raw.len();
-        let mut tokens = Vec::new();
-        if kind == 0 {
-            input.bit = input.bit.next_multiple_of(8);
-            let len = input.read(16)?;
-            if input.read(16)? != !len {
-                return Err("invalid stored length");
-            }
-            let at = input.bit / 8;
-            let bytes = input.bytes.get(at..at + len as usize).ok_or("truncated stored block")?;
-            raw.extend_from_slice(bytes);
-            tokens.extend(bytes.iter().copied().map(Token::Literal));
-            input.bit += bytes.len() * 8;
-        } else {
-            let (lit, dist) = match kind {
-                1 => {
-                    let (l, d) = fixed_lengths();
-                    (DecodeTable::new(&l, false)?, DecodeTable::new(&d, false)?)
-                }
-                2 => read_trees(&mut input)?,
-                _ => return Err("reserved deflate block"),
-            };
-            loop {
-                match lit.symbol(&mut input)? {
-                    n @ 0..=255 => {
-                        raw.push(n as u8);
-                        tokens.push(Token::Literal(n as u8));
-                    }
-                    256 => break,
-                    n @ 257..=285 => {
-                        let slot = (n - 257) as usize;
-                        let len = LENGTH_BASE[slot] + input.read(LENGTH_EXTRA[slot])?;
-                        let d = dist.symbol(&mut input)? as usize;
-                        if d >= 30 { return Err("reserved distance"); }
-                        let distance = DISTANCE_BASE[d] + input.read(DISTANCE_EXTRA[d])?;
-                        if distance as usize > raw.len().min(window) {
-                            return Err("invalid back-reference");
-                        }
-                        for _ in 0..len {
-                            raw.push(raw[raw.len() - distance as usize]);
-                        }
-                        tokens.push(Token::Match { len, distance });
-                    }
-                    _ => return Err("reserved length"),
-                }
-            }
-        }
-        blocks.push(Block { tokens, raw_len: raw.len() - start });
-        if last { break; }
-    }
-    if input.bit.div_ceil(8) != input.bytes.len() {
-        return Err("trailing deflate data");
-    }
-    if super::checksum::adler32(&raw).to_be_bytes() != data[data.len()-4..] {
-        return Err("zlib checksum mismatch");
-    }
-    Ok(blocks)
 }
 
 #[derive(Default)]
@@ -360,7 +203,8 @@ impl Writer {
 
     fn align_prefix(&mut self) {
         let bytes = self.count / 8;
-        self.bytes.extend_from_slice(&self.pending.to_le_bytes()[..usize::from(bytes)]);
+        self.bytes
+            .extend_from_slice(&self.pending.to_le_bytes()[..usize::from(bytes)]);
         self.pending >>= bytes * 8;
         self.count %= 8;
     }
@@ -370,7 +214,8 @@ impl Writer {
         self.pending |= u64::from(value) << self.count;
         self.count += bits;
         if self.count >= 32 {
-            self.bytes.extend_from_slice(&(self.pending as u32).to_le_bytes());
+            self.bytes
+                .extend_from_slice(&(self.pending as u32).to_le_bytes());
             self.pending >>= 32;
             self.count -= 32;
         }
@@ -378,7 +223,8 @@ impl Writer {
 
     fn align(&mut self) {
         let bytes = self.count.div_ceil(8) as usize;
-        self.bytes.extend_from_slice(&self.pending.to_le_bytes()[..bytes]);
+        self.bytes
+            .extend_from_slice(&self.pending.to_le_bytes()[..bytes]);
         self.pending = 0;
         self.count = 0;
     }
@@ -406,7 +252,12 @@ impl Header {
         for i in 0..19 {
             bits += freq[i] as usize * (lens[i] + RUN_EXTRA[i]) as usize;
         }
-        Self { items, lens, explicit, bits }
+        Self {
+            items,
+            lens,
+            explicit,
+            bits,
+        }
     }
 
     fn write(&self, out: &mut Writer, nl: usize, nd: usize) {
@@ -427,7 +278,7 @@ impl Header {
 
 fn greedy_header(lens: &[u8], mask: u8) -> Header {
     let mut items = Vec::with_capacity(lens.len());
-    for run in lens.chunk_by(|a,b| a == b) {
+    for run in lens.chunk_by(|a, b| a == b) {
         let value = run[0];
         let mut left = run.len();
         while left != 0 {
@@ -459,20 +310,26 @@ fn reprice_header(lens: &[u8], model: &[u8]) -> Header {
     let mut run = 0;
     for at in (0..lens.len()).rev() {
         let value = lens[at];
-        run = if lens.get(at+1) == Some(&value) { run+1 } else { 1 };
-        cost[at] = price[value as usize] + cost[at+1];
+        run = if lens.get(at + 1) == Some(&value) {
+            run + 1
+        } else {
+            1
+        };
+        cost[at] = price[value as usize] + cost[at + 1];
         choice[at] = (value, 0, 1);
-        for (sym, min, max) in [(16,3,6), (17,3,10), (18,11,138)] {
+        for (sym, min, max) in [(16, 3, 6), (17, 3, 10), (18, 11, 138)] {
             if sym == 16 {
-                if at == 0 || lens[at-1] != value { continue; }
+                if at == 0 || lens[at - 1] != value {
+                    continue;
+                }
             } else if value != 0 {
                 continue;
             }
             for take in min..=max.min(run) {
-                let bits = price[sym] + cost[at+take];
+                let bits = price[sym] + cost[at + take];
                 if bits < cost[at] {
                     cost[at] = bits;
-                    choice[at] = (sym as u8, (take-min) as u8, take);
+                    choice[at] = (sym as u8, (take - min) as u8, take);
                 }
             }
         }
@@ -501,7 +358,9 @@ fn header(lit: &[u8], dist: &[u8], mode: u8) -> Header {
     if mode >= 2 {
         for _ in 0..3 {
             let trial = reprice_header(&lens, &best.lens);
-            if trial.bits >= best.bits { break; }
+            if trial.bits >= best.bits {
+                break;
+            }
             best = trial;
         }
     }
@@ -511,7 +370,7 @@ fn header(lit: &[u8], dist: &[u8], mode: u8) -> Header {
 fn payload_bits(lit: &[u32; 286], dist: &[u32; 30], ll: &[u8], dl: &[u8]) -> usize {
     let mut bits = 0;
     for (i, &n) in lit.iter().enumerate() {
-        let extra = if i >= 257 { LENGTH_EXTRA[i-257] } else { 0 };
+        let extra = if i >= 257 { LENGTH_EXTRA[i - 257] } else { 0 };
         bits += n as usize * (ll[i] + extra) as usize;
     }
     for (i, &n) in dist.iter().enumerate() {
@@ -562,13 +421,18 @@ impl Dynamic {
         }
         if mode >= 4 {
             for distance in [false, true] {
-                let count = if distance { self.dist.len() } else { self.lit.len() };
+                let count = if distance {
+                    self.dist.len()
+                } else {
+                    self.lit.len()
+                };
                 for i in 1..count {
                     let lens = if distance { &self.dist } else { &self.lit };
                     if lens[i] == 0 || lens[i - 1] == 0 || lens[i] == lens[i - 1] {
                         continue;
                     }
-                    if !(i >= 2 && lens[i - 2] == lens[i] || lens.get(i + 1) == Some(&lens[i - 1])) {
+                    if !(i >= 2 && lens[i - 2] == lens[i] || lens.get(i + 1) == Some(&lens[i - 1]))
+                    {
                         continue;
                     }
                     let mut ll = self.lit.clone();
@@ -591,45 +455,89 @@ impl Dynamic {
 
     fn new(lit: &[u32; 286], dist: &[u32; 30], mode: u8, max_bits: u8) -> Self {
         if max_bits >= 9 {
-            return Self::from_lengths(lit, dist, code_lengths(lit, max_bits), code_lengths(dist, max_bits), mode);
+            return Self::from_lengths(
+                lit,
+                dist,
+                code_lengths(lit, max_bits),
+                code_lengths(dist, max_bits),
+                mode,
+            );
         }
         let mut best = Self::new(lit, dist, mode, 15);
         if max_bits == 0 || max_bits == 2 {
             for limit in 10..15 {
                 let trial = Self::new(lit, dist, mode, limit);
-                if trial.bits < best.bits { best = trial; }
+                if trial.bits < best.bits {
+                    best = trial;
+                }
             }
         }
         if max_bits >= 1 {
             for quantum in [2, 4, 8, 16, 32] {
-                let round = |n: &u32| if *n == 0 { 0 } else { (((n + quantum / 2) / quantum) * quantum).max(1) };
+                let round = |n: &u32| {
+                    if *n == 0 {
+                        0
+                    } else {
+                        (((n + quantum / 2) / quantum) * quantum).max(1)
+                    }
+                };
                 let lf: Vec<_> = lit.iter().map(round).collect();
                 let df: Vec<_> = dist.iter().map(round).collect();
-                let trial = Self::from_lengths(lit, dist, code_lengths(&lf, 15), code_lengths(&df, 15), mode);
-                if trial.bits < best.bits { best = trial; }
+                let trial = Self::from_lengths(
+                    lit,
+                    dist,
+                    code_lengths(&lf, 15),
+                    code_lengths(&df, 15),
+                    mode,
+                );
+                if trial.bits < best.bits {
+                    best = trial;
+                }
             }
-            let mut lf = *lit; lf.reverse();
-            let mut df = *dist; df.reverse();
-            let mut ll = code_lengths(&lf, 15); ll.reverse();
-            let mut dl = code_lengths(&df, 15); dl.reverse();
+            let mut lf = *lit;
+            lf.reverse();
+            let mut df = *dist;
+            df.reverse();
+            let mut ll = code_lengths(&lf, 15);
+            ll.reverse();
+            let mut dl = code_lengths(&df, 15);
+            dl.reverse();
             let trial = Self::from_lengths(lit, dist, ll, dl, mode);
-            if trial.bits < best.bits { best = trial; }
+            if trial.bits < best.bits {
+                best = trial;
+            }
         }
         best
     }
 
-    fn from_lengths(lit: &[u32; 286], dist: &[u32; 30], mut ll: Vec<u8>, mut dl: Vec<u8>, mode: u8) -> Self {
+    fn from_lengths(
+        lit: &[u32; 286],
+        dist: &[u32; 30],
+        mut ll: Vec<u8>,
+        mut dl: Vec<u8>,
+        mode: u8,
+    ) -> Self {
         let payload = payload_bits(lit, dist, &ll, &dl);
         ll.truncate((1 + ll.iter().rposition(|&n| n != 0).unwrap()).max(257));
         dl.truncate(1 + dl.iter().rposition(|&n| n != 0).unwrap());
         let header = header(&ll, &dl, mode);
         let bits = 3 + header.bits + payload;
-        Self { lit: ll, dist: dl, header, bits }
+        Self {
+            lit: ll,
+            dist: dl,
+            header,
+            bits,
+        }
     }
 }
 
 /// Exact dynamic block size including BFINAL/BTYPE. The caller counts EOB.
-pub fn dynamic_bits_from_freqs(lit: &[u32; 286], dist: &[u32; 30], header_mode: u8, max_bits: u8) -> usize {
+pub fn dynamic_bits_from_freqs(
+    lit: &[u32; 286],
+    dist: &[u32; 30],
+    header_mode: u8,
+    max_bits: u8,
+) -> usize {
     Dynamic::new(lit, dist, header_mode, max_bits).bits
 }
 
@@ -647,7 +555,11 @@ pub(super) struct Sequence {
 impl Sequence {
     pub fn new(pos: usize, len: u16, distance: u16, slot: usize) -> Self {
         // Even merged blocks fit u32. Match lengths need only nine bits.
-        Self { pos: pos as u32, len_and_slot: len | ((slot as u16) << 9), distance }
+        Self {
+            pos: pos as u32,
+            len_and_slot: len | ((slot as u16) << 9),
+            distance,
+        }
     }
 }
 
@@ -676,7 +588,12 @@ fn write_sequences(
     out.align_prefix();
     let mut distances = [(0u16, 0u16, 0u8, 0u8); 32];
     for d in 0..dist.len().min(30) {
-        distances[d] = (dc[d], DISTANCE_BASE[d], dist[d], dist[d] + DISTANCE_EXTRA[d]);
+        distances[d] = (
+            dc[d],
+            DISTANCE_BASE[d],
+            dist[d],
+            dist[d] + DISTANCE_EXTRA[d],
+        );
     }
     let match_code = |len: u16, distance: u16, d: usize| {
         let (code, bits) = lengths[len as usize];
@@ -820,8 +737,17 @@ impl Stream {
             write_sequences(out, sequences, raw, fixed, &fl, &fd);
         } else {
             out.put(4 | u16::from(last), 3);
-            dynamic.header.write(out, dynamic.lit.len(), dynamic.dist.len());
-            write_sequences(out, sequences, raw, dynamic.bits, &dynamic.lit, &dynamic.dist);
+            dynamic
+                .header
+                .write(out, dynamic.lit.len(), dynamic.dist.len());
+            write_sequences(
+                out,
+                sequences,
+                raw,
+                dynamic.bits,
+                &dynamic.lit,
+                &dynamic.dist,
+            );
         }
         if last {
             out.align();
@@ -832,27 +758,217 @@ impl Stream {
     }
 }
 
-#[cfg(any(test, feature = "internals"))]
-pub fn encode_zlib(raw: &[u8], blocks: &[Block], header: u8, max_bits: u8) -> Vec<u8> {
-    let mut stream = Stream::default();
-    let mut result = Vec::new();
-    let mut at = 0;
-    for (i, block) in blocks.iter().enumerate() {
-        let end = at + block.raw_len;
-        stream
-            .block(&mut result, block, &raw[at..end], i + 1 == blocks.len(), header, max_bits)
-            .unwrap();
-        at = end;
-    }
-    assert_eq!(at, raw.len());
-    result.extend_from_slice(&super::checksum::adler32(raw).to_be_bytes());
-    result
-}
-
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use miniz_oxide::{deflate::compress_to_vec_zlib, inflate::decompress_to_vec_zlib};
+
+    struct Reader<'a> {
+        bytes: &'a [u8],
+        bit: usize,
+    }
+
+    impl Reader<'_> {
+        fn peek(&self, n: u8) -> u16 {
+            let at = self.bit / 8;
+            let mut word = 0u32;
+            for (i, &byte) in self.bytes[at..].iter().take(3).enumerate() {
+                word |= u32::from(byte) << (8 * i);
+            }
+            ((word >> (self.bit % 8)) & ((1 << n) - 1)) as u16
+        }
+
+        fn read(&mut self, n: u8) -> Result<u16, &'static str> {
+            if self.bit + n as usize > self.bytes.len() * 8 {
+                return Err("truncated deflate stream");
+            }
+            let value = self.peek(n);
+            self.bit += n as usize;
+            Ok(value)
+        }
+    }
+
+    struct DecodeTable {
+        width: u8,
+        entries: Vec<(u16, u8)>,
+    }
+
+    impl DecodeTable {
+        fn new(lens: &[u8], precode: bool) -> Result<Self, &'static str> {
+            let width = *lens.iter().max().unwrap();
+            let size = 1usize << width;
+            let used: usize = lens.iter().filter(|&&n| n != 0).map(|&n| size >> n).sum();
+            if used > size || (used < size && (precode || width > 1)) {
+                return Err("invalid Huffman tree");
+            }
+            let mut entries = vec![(0, 0); size];
+            for (sym, (&len, code)) in lens.iter().zip(canonical(lens)).enumerate() {
+                if len != 0 {
+                    for i in (code as usize..size).step_by(1 << len) {
+                        entries[i] = (sym as u16, len);
+                    }
+                }
+            }
+            Ok(Self { width, entries })
+        }
+
+        fn symbol(&self, input: &mut Reader<'_>) -> Result<u16, &'static str> {
+            let (sym, n) = self.entries[input.peek(self.width) as usize];
+            if n == 0 || input.bit + n as usize > input.bytes.len() * 8 {
+                return Err("invalid or truncated Huffman symbol");
+            }
+            input.bit += n as usize;
+            Ok(sym)
+        }
+    }
+
+    fn read_trees(input: &mut Reader<'_>) -> Result<(DecodeTable, DecodeTable), &'static str> {
+        let nl = 257 + input.read(5)? as usize;
+        let nd = 1 + input.read(5)? as usize;
+        let nc = 4 + input.read(4)? as usize;
+        if nl > 286 || nd > 30 {
+            return Err("reserved deflate alphabet");
+        }
+        let mut alphabet = [0; 19];
+        for &i in &ORDER[..nc] {
+            alphabet[i] = input.read(3)? as u8;
+        }
+        let precode = DecodeTable::new(&alphabet, true)?;
+        let mut lens = Vec::with_capacity(nl + nd);
+        while lens.len() < nl + nd {
+            let (value, repeat) = match precode.symbol(input)? {
+                16 => (
+                    *lens.last().ok_or("missing previous length")?,
+                    3 + input.read(2)?,
+                ),
+                17 => (0, 3 + input.read(3)?),
+                18 => (0, 11 + input.read(7)?),
+                n => (n as u8, 1),
+            };
+            if lens.len() + repeat as usize > nl + nd {
+                return Err("Huffman length run overflow");
+            }
+            lens.resize(lens.len() + repeat as usize, value);
+        }
+        if lens[256] == 0 {
+            return Err("missing end-of-block code");
+        }
+        Ok((
+            DecodeTable::new(&lens[..nl], false)?,
+            DecodeTable::new(&lens[nl..], false)?,
+        ))
+    }
+
+    pub(crate) fn decode_zlib(data: &[u8]) -> Result<Vec<Block>, &'static str> {
+        if data.len() < 6
+            || data[0] & 15 != 8
+            || data[0] >> 4 > 7
+            || data[1] & 32 != 0
+            || u16::from_be_bytes([data[0], data[1]]) % 31 != 0
+        {
+            return Err("invalid or unsupported zlib header");
+        }
+        let window = 256usize << (data[0] >> 4);
+        let mut input = Reader {
+            bytes: &data[2..data.len() - 4],
+            bit: 0,
+        };
+        let mut blocks = Vec::new();
+        let mut raw = Vec::new();
+        loop {
+            let last = input.read(1)? != 0;
+            let kind = input.read(2)?;
+            let start = raw.len();
+            let mut tokens = Vec::new();
+            if kind == 0 {
+                input.bit = input.bit.next_multiple_of(8);
+                let len = input.read(16)?;
+                if input.read(16)? != !len {
+                    return Err("invalid stored length");
+                }
+                let at = input.bit / 8;
+                let bytes = input
+                    .bytes
+                    .get(at..at + len as usize)
+                    .ok_or("truncated stored block")?;
+                raw.extend_from_slice(bytes);
+                tokens.extend(bytes.iter().copied().map(Token::Literal));
+                input.bit += bytes.len() * 8;
+            } else {
+                let (lit, dist) = match kind {
+                    1 => {
+                        let (l, d) = fixed_lengths();
+                        (DecodeTable::new(&l, false)?, DecodeTable::new(&d, false)?)
+                    }
+                    2 => read_trees(&mut input)?,
+                    _ => return Err("reserved deflate block"),
+                };
+                loop {
+                    match lit.symbol(&mut input)? {
+                        n @ 0..=255 => {
+                            raw.push(n as u8);
+                            tokens.push(Token::Literal(n as u8));
+                        }
+                        256 => break,
+                        n @ 257..=285 => {
+                            let slot = (n - 257) as usize;
+                            let len = LENGTH_BASE[slot] + input.read(LENGTH_EXTRA[slot])?;
+                            let d = dist.symbol(&mut input)? as usize;
+                            if d >= 30 {
+                                return Err("reserved distance");
+                            }
+                            let distance = DISTANCE_BASE[d] + input.read(DISTANCE_EXTRA[d])?;
+                            if distance as usize > raw.len().min(window) {
+                                return Err("invalid back-reference");
+                            }
+                            for _ in 0..len {
+                                raw.push(raw[raw.len() - distance as usize]);
+                            }
+                            tokens.push(Token::Match { len, distance });
+                        }
+                        _ => return Err("reserved length"),
+                    }
+                }
+            }
+            blocks.push(Block {
+                tokens,
+                raw_len: raw.len() - start,
+            });
+            if last {
+                break;
+            }
+        }
+        if input.bit.div_ceil(8) != input.bytes.len() {
+            return Err("trailing deflate data");
+        }
+        if crate::checksum::adler32(&raw).to_be_bytes() != data[data.len() - 4..] {
+            return Err("zlib checksum mismatch");
+        }
+        Ok(blocks)
+    }
+
+    fn encode_zlib(raw: &[u8], blocks: &[Block], header: u8, max_bits: u8) -> Vec<u8> {
+        let mut stream = Stream::default();
+        let mut result = Vec::new();
+        let mut at = 0;
+        for (i, block) in blocks.iter().enumerate() {
+            let end = at + block.raw_len;
+            stream
+                .block(
+                    &mut result,
+                    block,
+                    &raw[at..end],
+                    i + 1 == blocks.len(),
+                    header,
+                    max_bits,
+                )
+                .unwrap();
+            at = end;
+        }
+        assert_eq!(at, raw.len());
+        result.extend_from_slice(&crate::checksum::adler32(raw).to_be_bytes());
+        result
+    }
 
     #[test]
     fn every_length_and_distance_has_the_expected_slot() {
@@ -902,8 +1018,14 @@ mod tests {
             raw_len: raw.len(),
         }];
         let tokens = vec![
-            Token::Match { len: 257, distance: 32768 },
-            Token::Match { len: 258, distance: 1 },
+            Token::Match {
+                len: 257,
+                distance: 32768,
+            },
+            Token::Match {
+                len: 258,
+                distance: 1,
+            },
         ];
         for &token in &tokens {
             if let Token::Match { len, distance } = token {
@@ -912,7 +1034,10 @@ mod tests {
                 }
             }
         }
-        blocks.push(Block { tokens, raw_len: 515 });
+        blocks.push(Block {
+            tokens,
+            raw_len: 515,
+        });
         let stream = encode_zlib(&raw, &blocks, 2, 15);
         assert_eq!(stream[2] & 6, 0);
         assert_eq!(decompress_to_vec_zlib(&stream).unwrap(), raw);
@@ -922,7 +1047,13 @@ mod tests {
 
         // A fixed block before the stored data leaves a partial byte to align.
         raw.insert(0, 42);
-        blocks.insert(0, Block { tokens: vec![Token::Literal(42)], raw_len: 1 });
+        blocks.insert(
+            0,
+            Block {
+                tokens: vec![Token::Literal(42)],
+                raw_len: 1,
+            },
+        );
         let stream = encode_zlib(&raw, &blocks, 2, 15);
         assert_eq!(stream[2] & 6, 2);
         assert_eq!(decompress_to_vec_zlib(&stream).unwrap(), raw);
@@ -946,7 +1077,10 @@ mod tests {
                 let mut out = Writer::default();
                 out.put(5, 3);
                 tree.header.write(&mut out, tree.lit.len(), tree.dist.len());
-                let block = Block { tokens: tokens.clone(), raw_len: raw.len() };
+                let block = Block {
+                    tokens: tokens.clone(),
+                    raw_len: raw.len(),
+                };
                 write_sequences(&mut out, &[], &raw, bits, &tree.lit, &tree.dist);
                 assert_eq!(out.bytes.len() * 8 + out.count as usize, bits);
                 let stream = encode_zlib(&raw, std::slice::from_ref(&block), mode, limit);

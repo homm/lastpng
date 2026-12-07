@@ -225,98 +225,6 @@ impl Counts {
         }
         true
     }
-
-    #[cfg(test)]
-    fn describe(&mut self, planes: &[u8], stride: usize) -> RowFeatures {
-        let bytes = stride - 1;
-        let width = bytes.min(12);
-        let mut features = RowFeatures::default();
-        let mut scores = [[0i64; 3]; 5];
-        for (f, plane) in planes.chunks_exact(stride).enumerate() {
-            // Flat residuals are frequent after Up and Sub. Only the filter
-            // byte can contribute a second symbol or byte pair.
-            if plane[1..].iter().all(|&b| b == 0) {
-                let tagged = usize::from(f != 0);
-                scores[f] = [
-                    count_log((stride - tagged) as u32),
-                    -1 - i64::from(f != 0 && bytes > 1),
-                    count_log((bytes - tagged) as u32),
-                ];
-                features.sample[f] = [0.0, 1.0];
-                continue;
-            }
-            let mut counts = [0u32; 256];
-            counts[plane[0] as usize] = 1;
-            // Each plane owns a disjoint range of counts. Older entries mean zero.
-            if self.base > u32::MAX - stride as u32 {
-                self.pairs.fill(0);
-                self.base = 0;
-            }
-            for pair in plane.windows(2) {
-                counts[pair[1] as usize] += 1;
-                let key = u16::from_ne_bytes([pair[0], pair[1]]);
-                let entry = &mut self.pairs[usize::from(key)];
-                if *entry <= self.base {
-                    *entry = self.base + 1;
-                    scores[f][1] -= 1;
-                } else {
-                    // Exact difference count_log(n + 1) - count_log(n) for n > 0.
-                    scores[f][2] += i64::from((*entry - self.base).ilog2() + 2);
-                    *entry += 1;
-                }
-            }
-            self.base += stride as u32;
-            scores[f][0] = counts.iter().copied().map(count_log).sum();
-            let (mut magnitude, mut zeros) = (0u32, 0u32);
-            // Short rows give the same patch at all eight sample positions.
-            let patches = if width == bytes { 1 } else { 8 };
-            for a in 0..patches {
-                let k = 1 + (2 * a + 1) * (bytes - width) / 16;
-                for &v in &plane[k..k + width] {
-                    magnitude += u32::from(v.min(v.wrapping_neg()));
-                    zeros += u32::from(v == 0);
-                }
-            }
-            features.sample[f] = [
-                magnitude as f32 / (patches * width * 128) as f32,
-                zeros as f32 / (patches * width) as f32,
-            ];
-        }
-        let any = planes[1..stride].iter().any(|&v| v != 0);
-        for (f, plane) in planes.chunks_exact(stride).enumerate() {
-            let [one, distinct, two] = scores[f];
-            features.entropy[f] = [
-                (count_log(stride as u32) - one) as f32 / (stride * 8) as f32,
-                (count_log(bytes as u32) - two) as f32 / (bytes * 16) as f32,
-                -distinct as f32 / bytes as f32,
-            ];
-            if bytes < 4 {
-                let mut sample = [0; 4];
-                sample[..bytes].copy_from_slice(&plane[1..]);
-                features.signature[f].fill(u32::from_le_bytes(sample));
-            } else {
-                for k in 0..8 {
-                    let start = 1 + (2 * k + 1) * (bytes - 4) / 16;
-                    features.signature[f][k] =
-                        u32::from_le_bytes(plane[start..start + 4].try_into().unwrap());
-                }
-            }
-        }
-        for j in 0..3 {
-            let mut best = 0;
-            for f in 1..5 {
-                if scores[f][j] > scores[best][j] {
-                    best = f;
-                }
-            }
-            features.vote[j] = if any { best } else { 0 };
-            for f in 0..5 {
-                features.gap[f][j] =
-                    ((scores[best][j] - scores[f][j]) as f64 / stride as f64) as f32;
-            }
-        }
-        features
-    }
 }
 
 pub(crate) fn fixed_filter(image: &RowImage<'_>) -> bool {
@@ -674,6 +582,99 @@ pub(crate) fn filter(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl Counts {
+        fn describe(&mut self, planes: &[u8], stride: usize) -> RowFeatures {
+            let bytes = stride - 1;
+            let width = bytes.min(12);
+            let mut features = RowFeatures::default();
+            let mut scores = [[0i64; 3]; 5];
+            for (f, plane) in planes.chunks_exact(stride).enumerate() {
+                // Flat residuals are frequent after Up and Sub. Only the filter
+                // byte can contribute a second symbol or byte pair.
+                if plane[1..].iter().all(|&b| b == 0) {
+                    let tagged = usize::from(f != 0);
+                    scores[f] = [
+                        count_log((stride - tagged) as u32),
+                        -1 - i64::from(f != 0 && bytes > 1),
+                        count_log((bytes - tagged) as u32),
+                    ];
+                    features.sample[f] = [0.0, 1.0];
+                    continue;
+                }
+                let mut counts = [0u32; 256];
+                counts[plane[0] as usize] = 1;
+                // Each plane owns a disjoint range of counts. Older entries mean zero.
+                if self.base > u32::MAX - stride as u32 {
+                    self.pairs.fill(0);
+                    self.base = 0;
+                }
+                for pair in plane.windows(2) {
+                    counts[pair[1] as usize] += 1;
+                    let key = u16::from_ne_bytes([pair[0], pair[1]]);
+                    let entry = &mut self.pairs[usize::from(key)];
+                    if *entry <= self.base {
+                        *entry = self.base + 1;
+                        scores[f][1] -= 1;
+                    } else {
+                        // Exact difference count_log(n + 1) - count_log(n) for n > 0.
+                        scores[f][2] += i64::from((*entry - self.base).ilog2() + 2);
+                        *entry += 1;
+                    }
+                }
+                self.base += stride as u32;
+                scores[f][0] = counts.iter().copied().map(count_log).sum();
+                let (mut magnitude, mut zeros) = (0u32, 0u32);
+                // Short rows give the same patch at all eight sample positions.
+                let patches = if width == bytes { 1 } else { 8 };
+                for a in 0..patches {
+                    let k = 1 + (2 * a + 1) * (bytes - width) / 16;
+                    for &v in &plane[k..k + width] {
+                        magnitude += u32::from(v.min(v.wrapping_neg()));
+                        zeros += u32::from(v == 0);
+                    }
+                }
+                features.sample[f] = [
+                    magnitude as f32 / (patches * width * 128) as f32,
+                    zeros as f32 / (patches * width) as f32,
+                ];
+            }
+            let any = planes[1..stride].iter().any(|&v| v != 0);
+            for (f, plane) in planes.chunks_exact(stride).enumerate() {
+                let [one, distinct, two] = scores[f];
+                features.entropy[f] = [
+                    (count_log(stride as u32) - one) as f32 / (stride * 8) as f32,
+                    (count_log(bytes as u32) - two) as f32 / (bytes * 16) as f32,
+                    -distinct as f32 / bytes as f32,
+                ];
+                if bytes < 4 {
+                    let mut sample = [0; 4];
+                    sample[..bytes].copy_from_slice(&plane[1..]);
+                    features.signature[f].fill(u32::from_le_bytes(sample));
+                } else {
+                    for k in 0..8 {
+                        let start = 1 + (2 * k + 1) * (bytes - 4) / 16;
+                        features.signature[f][k] =
+                            u32::from_le_bytes(plane[start..start + 4].try_into().unwrap());
+                    }
+                }
+            }
+            for j in 0..3 {
+                let mut best = 0;
+                for f in 1..5 {
+                    if scores[f][j] > scores[best][j] {
+                        best = f;
+                    }
+                }
+                features.vote[j] = if any { best } else { 0 };
+                for f in 0..5 {
+                    features.gap[f][j] =
+                        ((scores[best][j] - scores[f][j]) as f64 / stride as f64) as f32;
+                }
+            }
+            features
+        }
+    }
 
     #[test]
     fn direct_statistics_match_filtered_bytes_with_hidden_rgb_zeroed() {

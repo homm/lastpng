@@ -10,53 +10,33 @@ use checksum::Adler32;
 mod parse;
 mod ultrafast;
 
-// Stable bit assignments used by the research manifests.
+// Parser and block-selection flags.
 mod flags {
     pub(super) const MERGE: u32 = 1 << 0;
-    #[cfg(any(test, feature = "internals"))]
-    pub(super) const REASSIGN: u32 = 1 << 1;
     pub(super) const SHIFT: u32 = 1 << 2;
-    #[cfg(any(test, feature = "internals"))]
-    pub(super) const ENRICH: u32 = 1 << 3;
     pub(super) const DUAL: u32 = 1 << 4;
-    pub(super) const SUFFIX: u32 = 1 << 5;
     pub(super) const INTEGER: u32 = 1 << 6;
-    pub(super) const RECORDS: u32 = 1 << 7;
     pub(super) const RUNS: u32 = 1 << 8;
-    #[cfg(any(test, feature = "internals"))]
-    pub(super) const PARTITION: u32 = 1 << 9;
     pub(super) const TREE: u32 = 1 << 10;
     pub(super) const BEST: u32 = 1 << 11;
     pub(super) const SPECIAL: u32 = 1 << 12;
-    pub(super) const LOW_PRIOR: u32 = 1 << 13;
     pub(super) const LOCAL: u32 = 1 << 14;
-    pub(super) const WIDE: u32 = 1 << 15;
-    pub(super) const RECOVER: u32 = 1 << 16;
-    pub(super) const ALL_DISTANCES: u32 = 1 << 20;
-    pub(super) const THREE_INTEGER: u32 = 1 << 21;
-    pub(super) const PERTURB: u32 = 1 << 22;
-    #[cfg(any(test, feature = "internals"))]
-    pub(super) const FINE: u32 = 1 << 23;
     pub(super) const FINAL_SEARCH: u32 = 1 << 24;
-    pub(super) const SHORT_CHAIN: u32 = 1 << 29;
-    pub(super) const MULTI_START: u32 = 1 << 30;
-    pub(super) const SECOND_STEP: u32 = 1 << 31;
 }
 use flags::*;
 mod scanline;
 
-/// Internal API for configuring compression.
+/// Internal helpers for PNG encoding.
 ///
 /// This API can change in any release. Enable the `internals` feature
 /// and pin the exact crate version when using it.
 #[cfg(feature = "internals")]
 pub mod internals {
+    pub use super::checksum::adler32;
     pub use super::parse::band_probe::{BandProbe, Trial};
+    pub use super::ultrafast::BLOCK_BYTES as ULTRAFAST_BLOCK_BYTES;
     #[cfg(target_arch = "x86_64")]
     pub use super::x86::{Backend, backend};
-    pub use super::checksum::adler32;
-    pub use super::scanline::{Options as ScanlineOptions, compress_options};
-    pub use super::ultrafast::BLOCK_BYTES as ULTRAFAST_BLOCK_BYTES;
 }
 
 /// Presets in increasing order of compression effort.
@@ -88,7 +68,10 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Self {
-        Self { extra_distances: [0; 4], max_block_bytes: std::num::NonZeroUsize::new(2 * 1024 * 1024) }
+        Self {
+            extra_distances: [0; 4],
+            max_block_bytes: std::num::NonZeroUsize::new(2 * 1024 * 1024),
+        }
     }
 }
 
@@ -101,7 +84,9 @@ pub fn compress(raw: &[u8], level: Level, options: Options) -> Vec<u8> {
     }
     let mut encoder = Standard::new(Vec::new(), level, options);
     encoder.process(raw, 0, true).unwrap();
-    encoder.writer.extend_from_slice(&encoder.checksum.checksum().to_be_bytes());
+    encoder
+        .writer
+        .extend_from_slice(&encoder.checksum.checksum().to_be_bytes());
     encoder.writer
 }
 
@@ -119,15 +104,15 @@ fn settings(level: Level) -> scanline::Options {
         tail: 8,
         block_size: 131072,
         max_block_bytes: usize::MAX,
-        #[cfg(any(test, feature = "internals"))]
-        split: 0,
-        #[cfg(any(test, feature = "internals"))]
-        compare_local: false,
         refine: common,
     };
     match level {
         Level::Ultrafast => unreachable!("separate zero-run encoder"),
-        Level::Fast => scanline::Options { block_size: 384 * 1024, refine: 0, ..base },
+        Level::Fast => scanline::Options {
+            block_size: 384 * 1024,
+            refine: 0,
+            ..base
+        },
         Level::Balance => scanline::Options { refine: 0, ..base },
         Level::High => scanline::Options {
             passes: 1,
@@ -215,7 +200,9 @@ impl<W: Write> Standard<W> {
         let mut options = settings(level);
         // Leave room for frequency rounding and bit cost arithmetic.
         let safe_limit = (u32::MAX as usize / 2).min(usize::MAX / 64);
-        options.max_block_bytes = config.max_block_bytes.map_or(safe_limit, |n| n.get().min(safe_limit));
+        options.max_block_bytes = config
+            .max_block_bytes
+            .map_or(safe_limit, |n| n.get().min(safe_limit));
         options.block_size = options.block_size.min(options.max_block_bytes);
         let mut distances = [0; 4];
         let mut distance_count = 0;
@@ -235,7 +222,7 @@ impl<W: Write> Standard<W> {
             distances,
             distance_count,
             options,
-            parser: parse::Parser::new(options, Some(level)),
+            parser: parse::Parser::new(options, level),
             pending: Default::default(),
             stream: Default::default(),
             checksum: Adler32::new(),
@@ -285,8 +272,15 @@ impl<W: Write> Standard<W> {
                 let bytes = &raw[start..start + len];
                 self.checksum.write_slice(bytes);
                 self.failed = true;
-                self.stream
-                    .sequences(&mut self.writer, sequences, counts, bytes, final_block, 0, 15)?;
+                self.stream.sequences(
+                    &mut self.writer,
+                    sequences,
+                    counts,
+                    bytes,
+                    final_block,
+                    0,
+                    15,
+                )?;
                 self.emitted += len;
                 self.failed = false;
 
@@ -302,7 +296,8 @@ impl<W: Write> Standard<W> {
         }
         let mut start = self.parser.base - origin;
         while let Some(blocks) =
-            self.parser.advance(raw, origin, last, &self.distances[..self.distance_count], None)
+            self.parser
+                .advance(raw, origin, last, &self.distances[..self.distance_count])
         {
             let end = self.parser.base - origin;
             self.checksum.write_slice(&raw[start..end]);
@@ -329,7 +324,8 @@ impl<W: Write> Standard<W> {
         if self.failed {
             return Err(io::Error::other("previous output write failed"));
         }
-        if bytes.len() > usize::MAX - self.origin - self.input.len() - self.options.block_size - 258 {
+        if bytes.len() > usize::MAX - self.origin - self.input.len() - self.options.block_size - 258
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "input exceeds addressable stream length",
@@ -379,7 +375,8 @@ impl<W: Write> Standard<W> {
         }
         let input = std::mem::take(&mut self.input);
         self.process(&input, self.origin, true)?;
-        self.writer.write_all(&self.checksum.checksum().to_be_bytes())?;
+        self.writer
+            .write_all(&self.checksum.checksum().to_be_bytes())?;
         Ok(self.writer)
     }
 }
@@ -394,16 +391,33 @@ mod tests {
         let raw: Vec<u8> = (0..530_123)
             .map(|i| {
                 state = state.wrapping_mul(1664525).wrapping_add(1013904223);
-                if i < 140_000 || i > 390_000 { (state >> 24) as u8 } else { 0 }
+                if i < 140_000 || i > 390_000 {
+                    (state >> 24) as u8
+                } else {
+                    0
+                }
             })
             .collect();
-        for level in [Level::Ultrafast, Level::Fast, Level::Balance, Level::High, Level::Extra, Level::MaxEffort] {
-            let hints = Options { extra_distances: [4, 0, 1025, 32768], ..Default::default() };
+        for level in [
+            Level::Ultrafast,
+            Level::Fast,
+            Level::Balance,
+            Level::High,
+            Level::Extra,
+            Level::MaxEffort,
+        ] {
+            let hints = Options {
+                extra_distances: [4, 0, 1025, 32768],
+                ..Default::default()
+            };
             let expected = compress(&raw, level, hints);
             let mut encoder = Compressor::new(Vec::new(), level, hints);
             encoder.write(&[]).unwrap();
             let mut rest = &raw[..];
-            for size in [1, 257, 258, 32768, 131071, 1, 262145, 17].into_iter().cycle() {
+            for size in [1, 257, 258, 32768, 131071, 1, 262145, 17]
+                .into_iter()
+                .cycle()
+            {
                 let n = size.min(rest.len());
                 encoder.write(&rest[..n]).unwrap();
                 rest = &rest[n..];
@@ -413,12 +427,19 @@ mod tests {
             }
             let actual = encoder.finish().unwrap();
             assert!(actual == expected, "{level:?}");
-            assert_eq!(miniz_oxide::inflate::decompress_to_vec_zlib(&actual).unwrap(), raw);
+            assert_eq!(
+                miniz_oxide::inflate::decompress_to_vec_zlib(&actual).unwrap(),
+                raw
+            );
 
             // Borrow the first large write, then cross lookahead and dictionary
             // boundaries while switching between tiny and large writes.
             let mut encoder = Compressor::new(Vec::new(), level, hints);
-            let first = if matches!(level, Level::Fast) { 393216 + 257 } else { 262144 + 257 };
+            let first = if matches!(level, Level::Fast) {
+                393216 + 257
+            } else {
+                262144 + 257
+            };
             encoder.write(&raw[..first]).unwrap();
             for byte in raw[first..first + 259].chunks(1) {
                 encoder.write(byte).unwrap();
@@ -442,7 +463,10 @@ mod tests {
             }
             let stream = encoder.finish().unwrap();
             assert_eq!(stream, compress(&raw, level, options));
-            assert_eq!(miniz_oxide::inflate::decompress_to_vec_zlib(&stream).unwrap(), raw);
+            assert_eq!(
+                miniz_oxide::inflate::decompress_to_vec_zlib(&stream).unwrap(),
+                raw
+            );
         }
     }
 
@@ -454,28 +478,47 @@ mod tests {
         raw.extend_from_slice(&[1, 2, 3, 4, 99, 98, 97, 96]);
         raw.extend_from_within(..258);
         let stream = compress(&raw, Level::Balance, Options::default());
-        let blocks = bitstream::decode_zlib(&stream).unwrap();
-        let expected = bitstream::Token::Match { len: 258, distance: 32768 };
+        let blocks = bitstream::tests::decode_zlib(&stream).unwrap();
+        let expected = bitstream::Token::Match {
+            len: 258,
+            distance: 32768,
+        };
         assert!(blocks.iter().any(|block| block.tokens.contains(&expected)));
-        assert_eq!(miniz_oxide::inflate::decompress_to_vec_zlib(&stream).unwrap(), raw);
+        assert_eq!(
+            miniz_oxide::inflate::decompress_to_vec_zlib(&stream).unwrap(),
+            raw
+        );
     }
 
     #[test]
     fn finish_handles_empty_input_and_writer_errors() {
-        let empty = Compressor::new(Vec::new(), Level::Balance, Options::default()).finish().unwrap();
+        let empty = Compressor::new(Vec::new(), Level::Balance, Options::default())
+            .finish()
+            .unwrap();
         assert_eq!(empty, compress(&[], Level::Balance, Options::default()));
         let mut encoder = Compressor::new(&mut [][..], Level::Balance, Options::default());
         encoder.write(b"abc").unwrap();
-        assert_eq!(encoder.finish().unwrap_err().kind(), io::ErrorKind::WriteZero);
+        assert_eq!(
+            encoder.finish().unwrap_err().kind(),
+            io::ErrorKind::WriteZero
+        );
     }
 
     #[test]
     fn block_limit_bounds_merges_and_allows_output_before_finish() {
-        let options = Options { max_block_bytes: std::num::NonZeroUsize::new(4096), ..Default::default() };
+        let options = Options {
+            max_block_bytes: std::num::NonZeroUsize::new(4096),
+            ..Default::default()
+        };
         let raw = vec![7; 70003];
-        for level in [Level::Ultrafast, Level::Fast, Level::Balance, Level::MaxEffort] {
+        for level in [
+            Level::Ultrafast,
+            Level::Fast,
+            Level::Balance,
+            Level::MaxEffort,
+        ] {
             let expected = compress(&raw, level, options);
-            let blocks = bitstream::decode_zlib(&expected).unwrap();
+            let blocks = bitstream::tests::decode_zlib(&expected).unwrap();
             if matches!(level, Level::Ultrafast) {
                 assert_eq!(blocks.len(), 1);
             } else {
@@ -486,7 +529,10 @@ mod tests {
             encoder.write(&raw[50000..]).unwrap();
             assert_eq!(encoder.finish().unwrap(), expected);
             let mut failing = Compressor::new(&mut [][..], level, options);
-            assert_eq!(failing.write(&raw).unwrap_err().kind(), io::ErrorKind::WriteZero);
+            assert_eq!(
+                failing.write(&raw).unwrap_err().kind(),
+                io::ErrorKind::WriteZero
+            );
             assert!(failing.write(&raw).is_err());
             assert!(failing.finish().is_err());
         }
@@ -507,33 +553,81 @@ mod tests {
                 }
                 let stream = encoder.finish().unwrap();
                 assert_eq!(stream, compress(&raw, level, options));
-                let blocks = bitstream::decode_zlib(&stream).unwrap();
+                let blocks = bitstream::tests::decode_zlib(&stream).unwrap();
                 assert!(blocks.iter().all(|block| block.raw_len <= limit));
-                assert_eq!(miniz_oxide::inflate::decompress_to_vec_zlib(&stream).unwrap(), raw);
+                assert_eq!(
+                    miniz_oxide::inflate::decompress_to_vec_zlib(&stream).unwrap(),
+                    raw
+                );
             }
         }
     }
 
     #[test]
     fn levels_preserve_filtered_bytes() {
-        let rows: Vec<_> = (0..140_003usize).map(|i| (i / 257 ^ i % 19) as u8).collect();
-        for level in [Level::Ultrafast, Level::Fast, Level::Balance, Level::High, Level::Extra, Level::MaxEffort] {
+        let rows: Vec<_> = (0..140_003usize)
+            .map(|i| (i / 257 ^ i % 19) as u8)
+            .collect();
+        for level in [
+            Level::Ultrafast,
+            Level::Fast,
+            Level::Balance,
+            Level::High,
+            Level::Extra,
+            Level::MaxEffort,
+        ] {
             for input in [&[][..], &[4], &rows] {
                 for hints in [[0; 4], [4, 257, 253, 261], [17, 17, 32768, usize::MAX]] {
-                    let stream =
-                        compress(input, level, Options { extra_distances: hints, ..Default::default() });
-                    assert_eq!(miniz_oxide::inflate::decompress_to_vec_zlib(&stream).unwrap(), input);
+                    let stream = compress(
+                        input,
+                        level,
+                        Options {
+                            extra_distances: hints,
+                            ..Default::default()
+                        },
+                    );
+                    assert_eq!(
+                        miniz_oxide::inflate::decompress_to_vec_zlib(&stream).unwrap(),
+                        input
+                    );
                 }
             }
-            let ignored = Options { extra_distances: [0, 32769, 0, usize::MAX], ..Default::default() };
-            assert_eq!(compress(&rows, level, Options::default()), compress(&rows, level, ignored));
-            let sparse = Options { extra_distances: [0, 4, 0, 257], ..Default::default() };
-            let packed = Options { extra_distances: [4, 257, 0, 0], ..Default::default() };
-            assert_eq!(compress(&rows, level, sparse), compress(&rows, level, packed));
-            let repeated = Options { extra_distances: [4, 4, 257, 32769], ..Default::default() };
-            assert_eq!(compress(&rows, level, repeated), compress(&rows, level, packed));
-            let wide = Options { extra_distances: [32769, 4, 257, 253], ..Default::default() };
-            let valid = Options { extra_distances: [4, 257, 253, 0], ..Default::default() };
+            let ignored = Options {
+                extra_distances: [0, 32769, 0, usize::MAX],
+                ..Default::default()
+            };
+            assert_eq!(
+                compress(&rows, level, Options::default()),
+                compress(&rows, level, ignored)
+            );
+            let sparse = Options {
+                extra_distances: [0, 4, 0, 257],
+                ..Default::default()
+            };
+            let packed = Options {
+                extra_distances: [4, 257, 0, 0],
+                ..Default::default()
+            };
+            assert_eq!(
+                compress(&rows, level, sparse),
+                compress(&rows, level, packed)
+            );
+            let repeated = Options {
+                extra_distances: [4, 4, 257, 32769],
+                ..Default::default()
+            };
+            assert_eq!(
+                compress(&rows, level, repeated),
+                compress(&rows, level, packed)
+            );
+            let wide = Options {
+                extra_distances: [32769, 4, 257, 253],
+                ..Default::default()
+            };
+            let valid = Options {
+                extra_distances: [4, 257, 253, 0],
+                ..Default::default()
+            };
             assert_eq!(compress(&rows, level, wide), compress(&rows, level, valid));
         }
     }

@@ -150,8 +150,7 @@ impl Bits<'_> {
         let used = self.position / 8;
         let shift = self.position % 8;
         let bits = self.pending | (value << shift);
-        self.dst[used..used + 8]
-            .copy_from_slice(&bits.to_le_bytes().map(MaybeUninit::new));
+        self.dst[used..used + 8].copy_from_slice(&bits.to_le_bytes().map(MaybeUninit::new));
         self.position += n as usize;
         // Once a whole byte was written, the remaining bits come entirely
         // from this code. Avoid a dependency on the previous pending value.
@@ -320,7 +319,7 @@ mod tests {
                     miniz_oxide::inflate::decompress_to_vec_zlib(&stream).unwrap(),
                     data
                 );
-                let blocks = super::super::bitstream::decode_zlib(&stream).unwrap();
+                let blocks = super::super::bitstream::tests::decode_zlib(&stream).unwrap();
                 assert_eq!(blocks.len(), 1);
                 assert_eq!(
                     stream,
