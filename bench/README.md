@@ -72,7 +72,7 @@ python benchmark.py fnbli-amd64.sqlite --encoder fnbli
 | jixel | fast, medium; explicit medium-slow, slow, extra-slow | jixel 0.5.14 lossless JPEG XL; one thread; supports 16-bit samples; verified with libjxl |
 | qoi | default | Fewer than 400 million pixels |
 
-Filter images with `--min-pixels` or `--raw-bytes-below`. Input conversion and eligibility follow the policy below.
+Filter images with `--min-pixels` and `--max-pixels`: both are inclusive bounds on width times height. The minimum defaults to zero; there is no upper bound by default. Input conversion and eligibility follow the policy below.
 
 OptiPNG reads the original PNG and writes a temporary PNG. Its timer includes input decoding and file I/O, unlike the pixel-to-PNG encoders. Native engine initialization/finalization, temporary-directory creation, output loading into Python, and verification are outside its timer. If libpng reports an invalid DEFLATE distance or Adler-32 checksum, the input IDAT is decompressed and recompressed outside the timer before retrying OptiPNG. Verification still compares against the original input. The build uses the same pinned libpng/zlib as the png-zlib adapter.
 

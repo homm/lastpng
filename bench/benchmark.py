@@ -436,12 +436,6 @@ def prepare_series(db, selected, overwrite):
     return ids
 
 
-def pixel_bytes(row):
-    channels = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}[row["color_type"]]
-    row_bytes = (row["width"] * channels * row["depth"] + 7) // 8
-    return row_bytes * row["height"]
-
-
 def migrate_filters(db):
     columns = {row[1] for row in db.execute("PRAGMA table_info(measurements)")}
     if "filters" not in columns:
@@ -607,7 +601,7 @@ def main():
     parser.add_argument("--linkage-only", action="store_true", help="record libpng adapter dependencies without measuring images")
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--min-pixels", type=int, default=0, help="minimum width times height (inclusive)")
-    parser.add_argument("--raw-bytes-below", type=int, help="only measure inputs with fewer packed pixel bytes")
+    parser.add_argument("--max-pixels", type=int, help="maximum width times height (inclusive)")
     parser.add_argument("--encoder", nargs="+", action="extend",
                         metavar=ENCODER_METAVAR,
                         help="select encoders and optional presets (repeatable; default: eight PNG encoders)\n" + PRESET_HELP)
@@ -616,6 +610,8 @@ def main():
     args = parser.parse_args()
     if args.workers < 1:
         parser.error("use a positive worker count")
+    if args.min_pixels < 0 or (args.max_pixels is not None and args.max_pixels < 0):
+        parser.error("pixel limits must be nonnegative")
     if (args.corpus is None) != (args.corpus_id is None):
         parser.error("use --corpus and --corpus-id together")
     if args.corpus is not None:
@@ -653,8 +649,6 @@ def main():
                     raise ValueError("cannot decode reference PNG")
             return rust.verify_reference(worker.reference, ffi.from_buffer(data), len(data))
         return rust.verify_png_bytes(source, ffi.from_buffer(data), len(data))
-    if args.min_pixels < 0 or (args.raw_bytes_below is not None and args.raw_bytes_below <= 0):
-        parser.error("image limits require a nonnegative pixel minimum and a positive byte limit")
     manifest = args.manifest if args.manifest is not None else CORPUS / "main.jsonl"
     rows = [json.loads(line) for line in manifest.read_text().splitlines()]
     native = {e: ffi.dlopen(str(BIN / f"{'jxl' if e == 'jixel' else e}.{LIB_EXT}"))
@@ -738,7 +732,7 @@ def main():
     db = sqlite3.connect(args.database)
     db.execute("PRAGMA foreign_keys=ON")
     selected_rows = [r for r in rows if r["width"] * r["height"] >= args.min_pixels
-                     and (args.raw_bytes_below is None or pixel_bytes(r) < args.raw_bytes_below)]
+                     and (args.max_pixels is None or r["width"] * r["height"] <= args.max_pixels)]
     complete_keys = set()
     try:
         saved = read_series(db)

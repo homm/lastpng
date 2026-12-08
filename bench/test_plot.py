@@ -11,6 +11,32 @@ import plot
 
 class PlotTests(unittest.TestCase):
     @unittest.skipUnless(find_spec('matplotlib'), 'requires the plot extra')
+    def test_size_axis_label_stays_fixed_when_tick_digit_count_changes(self):
+        import matplotlib
+        matplotlib.use('Agg')
+
+        for speed in (False, True):
+            for size in (1, 100, 20_000, 200_000):
+                comparison = plot.Comparison([
+                    plot.Point('lastpng', '1', 1, size, 50, size),
+                    plot.Point('lastpng', '2', 2, size * .8, 25, size * .8),
+                ], 2, 'CPU', 'linux/amd64')
+                def check_figure(fig, *args, **kwargs):
+                    fig.set_dpi(kwargs['dpi'])
+                    fig.canvas.draw()
+                    renderer = fig.canvas.get_renderer()
+                    ax, = fig.axes
+                    box = ax.yaxis.label.get_window_extent(renderer)
+                    self.assertAlmostEqual((box.x0 + box.x1) / 2 / fig.bbox.width, 12.7 / 1280)
+                    self.assertGreaterEqual(box.x0, 0)
+                    self.assertAlmostEqual((box.y0 + box.y1) / 2, (ax.bbox.y0 + ax.bbox.y1) / 2)
+                    self.assertAlmostEqual(ax.get_position().x0, .06)
+                with self.subTest(speed=speed, size=size), \
+                        patch('matplotlib.figure.Figure.savefig', check_figure), \
+                        patch.object(plot, 'place_labels'):
+                    plot.render(comparison, Path(tempfile.gettempdir()) / 'label-check.png', speed=speed)
+
+    @unittest.skipUnless(find_spec('matplotlib'), 'requires the plot extra')
     def test_lines_follow_preset_order_when_times_and_speeds_are_nonmonotonic(self):
         import matplotlib
         matplotlib.use('Agg')

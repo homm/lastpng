@@ -1,5 +1,6 @@
 import io
 import argparse
+import json
 from pathlib import Path
 import shlex
 import sqlite3
@@ -58,17 +59,45 @@ class EncoderSelectionTests(unittest.TestCase):
                          (2, 1))
         db.close()
 
-    def test_repeat_options_are_rejected_before_loading_native_libraries(self):
-        for option in ('--repeats', '--repeat-max-mb'):
+    def test_negative_pixel_limits_fail_before_loading_native_libraries(self):
+        for option in ('--min-pixels', '--max-pixels'):
             with self.subTest(option=option), \
-                    patch('sys.argv', ['benchmark.py', '/tmp/unused.sqlite', option, '2']), \
+                    patch('sys.argv', ['benchmark.py', '/tmp/unused.sqlite', option, '-1']), \
                     patch('sys.stderr', new_callable=io.StringIO) as stderr, \
                     patch.object(benchmark, 'FFI') as ffi:
                 with self.assertRaises(SystemExit) as caught:
                     benchmark.main()
                 self.assertEqual(caught.exception.code, 2)
-                self.assertIn(f'unrecognized arguments: {option} 2', stderr.getvalue())
+                self.assertIn('pixel limits must be nonnegative', stderr.getvalue())
                 ffi.assert_not_called()
+
+    def test_pixel_limits_select_images_inclusively_and_default_to_no_upper_limit(self):
+        class SelectionChecked(Exception):
+            pass
+
+        cases = [([], {1, 2, 3, 4}), (['--min-pixels', '4'], {2, 3, 4}),
+                 (['--max-pixels', '6'], {1, 2, 3}),
+                 (['--min-pixels', '4', '--max-pixels', '6'], {2, 3}),
+                 (['--max-pixels', '0'], set())]
+        with tempfile.TemporaryDirectory() as directory:
+            manifest = Path(directory) / 'images.jsonl'
+            manifest.write_text('\n'.join(json.dumps(dict(path=f'{width}.png', width=width, height=2,
+                group='test', size=1, color_type=2, depth=8, adam7=0)) for width in range(1, 5)))
+            for options, widths in cases:
+                def check_selection(db, saved, selected, paths):
+                    self.assertEqual(paths, {f'{width}.png' for width in widths})
+                    raise SelectionChecked
+                with self.subTest(options=options), \
+                        patch('sys.argv', ['benchmark.py', str(Path(directory) / 'results.sqlite'),
+                              '--manifest', str(manifest), '--encoder', 'lastpng:1', *options]), \
+                        patch.object(benchmark, 'FFI') as ffi, \
+                        patch.object(benchmark, 'load_rust'), \
+                        patch.object(benchmark, 'LINUX', False), \
+                        patch.object(benchmark.subprocess, 'check_output', return_value='test'), \
+                        patch.object(benchmark, 'pending_series', side_effect=check_selection):
+                    ffi.return_value.string.return_value = b'test'
+                    with self.assertRaises(SelectionChecked):
+                        benchmark.main()
 
     def test_nonpositive_workers_fail_before_loading_native_libraries(self):
         for value in ('0', '-1'):

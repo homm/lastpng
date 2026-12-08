@@ -292,6 +292,9 @@ def render(comparison, output, speed=False, linear=False, title_prefix=None):
            xlabel=('Median encoding speed (MPx/s, log scale)' if speed else
                    'Total encoding time (seconds)' if linear else 'Total encoding time (seconds, log scale)'),
            ylabel='Median encoded size (% of source raster)' if speed else 'Total encoded size (MB)')
+    ax.yaxis.set_label_coords(12.7 / 1280, (ax.get_position().y0 + ax.get_position().y1) / 2,
+                             transform=fig.transFigure)
+    ax.yaxis.label.set_verticalalignment('center')
     if logarithmic:
         ax.xaxis.set_major_locator(LogLocator(base=10))
         ax.xaxis.set_minor_locator(LogLocator(base=10, subs=range(2, 10)))
