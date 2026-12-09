@@ -121,6 +121,22 @@ Rerun to resume: completed/unsupported files are skipped, failures and interrupt
 
 ## Results and plots
 
+Compare the current machine's `iteration-<arch>.sqlite` LastPNG levels with a baseline:
+
+```sh
+python3 bench/compare.py bench/full-arm64.sqlite
+python3 bench/compare.py bench/full-arm64.sqlite:lastpng-0.1.0
+```
+
+Use `--iteration PATH` to select another iteration database. Output is a GitHub
+Markdown table with Rust API level names (`Ultrafast` through `MaxEffort`).
+Deltas are iteration minus baseline; `time Δ` is in seconds.
+All table rows use one intersection of successful files across every selected
+level in both databases; its sample count is printed before the table. Missing
+baseline levels are reported on stderr. Corpus,
+platform, CPU, timing boundary and per-level worker counts must match. Databases
+are opened read-only.
+
 The plot tool prints `Encoder:preset` and `OK Done total` for the selected series, followed by a Markdown table of Pareto-frontier time/size tradeoffs. It marks a candidate worth keeping when it saves at least 1% per doubling of time relative to the last retained point. This report always uses total time and size; it does not filter the graph.
 
 ```sh

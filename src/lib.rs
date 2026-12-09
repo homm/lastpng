@@ -1162,7 +1162,7 @@ fn compress(
         Level::Balance => DeflateLevel::Balance,
         Level::High => DeflateLevel::High,
         Level::Extra => DeflateLevel::Extra,
-        Level::MaxEffort => DeflateLevel::MaxEffort,
+        Level::MaxEffort => DeflateLevel::Insane,
     };
     let options = Options {
         extra_distances: match level {
@@ -2438,7 +2438,7 @@ mod tests {
     }
 
     #[test]
-    fn max_effort_selects_filters_on_mixed_rows() {
+    fn max_effort_uses_insane_deflate_and_selects_filters_on_mixed_rows() {
         let pixels: Vec<u8> = (0..32)
             .flat_map(|y| {
                 (0..96).map(move |x| match y {
@@ -2473,7 +2473,7 @@ mod tests {
             ..Default::default()
         };
         let expected =
-            deflate::filtered::compress(&rows, deflate::filtered::Level::MaxEffort, options);
+            deflate::filtered::compress(&rows, deflate::filtered::Level::Insane, options);
         assert_eq!(idat, expected);
         let mut reader = png::Decoder::new(std::io::Cursor::new(&png))
             .read_info()
