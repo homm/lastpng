@@ -111,8 +111,8 @@ class PlotTests(unittest.TestCase):
         table = plot.tradeoff_table(comparison)
         lines = [line for line in table.splitlines() if line.startswith('|')]
         cells = [[cell.strip() for cell in line.split('|')[1:-1]] for line in lines]
-        self.assertEqual(cells[0], ['Encoder', 'Preset', 'Encode (s)', 'MB'])
-        self.assertEqual(cells[2:], [['a', '1', '1.00', '100'], ['c', '3', '4.00', '98']])
+        self.assertEqual(cells[0], ['Encoder', 'Preset', 'time, s', 'size, MB'])
+        self.assertEqual(cells[2:], [['a', '1', '1.00', '100.0'], ['c', '3', '4.00', '98.00']])
         separators = [[i for i, character in enumerate(line) if character == '|'] for line in lines]
         self.assertTrue(all(positions == separators[0] for positions in separators))
         self.assertNotIn('Compared with', table)
@@ -120,20 +120,29 @@ class PlotTests(unittest.TestCase):
         self.assertNotIn('same-time-worse', table)
         self.assertNotIn('dominated', table)
 
+    def test_tradeoff_table_uses_display_names_and_preserves_unknown_names(self):
+        comparison = plot.Comparison([plot.Point('lastpng', '1', 1, 100),
+                                      plot.Point('spng-ng', '2', 2, 90),
+                                      plot.Point('custom', '3', 4, 80)], 10, 'CPU', 'linux/amd64')
+        rows = [line for line in plot.tradeoff_table(comparison).splitlines() if line.startswith('|')][2:]
+        self.assertEqual([line.split('|')[1].strip() for line in rows],
+                         ['LastPNG', 'libspng+zlib-ng', 'custom'])
+
     def test_tradeoff_table_keeps_exactly_one_percent_per_doubling(self):
         comparison = plot.Comparison([plot.Point('a', '1', 1, 100), plot.Point('b', '2', 2, 99)],
                                      10, 'CPU', 'linux/amd64')
         last_row = plot.tradeoff_table(comparison).splitlines()[-1]
-        self.assertEqual([cell.strip() for cell in last_row.split('|')[1:-1]], ['b', '2', '2.00', '99'])
+        self.assertEqual([cell.strip() for cell in last_row.split('|')[1:-1]], ['b', '2', '2.00', '99.00'])
 
-    def test_tradeoff_table_formats_whole_mb_and_at_least_three_significant_time_digits(self):
+    def test_tradeoff_table_formats_four_significant_size_digits_and_three_time_digits(self):
         points = [plot.Point('encoder', str(i), seconds, size)
-                  for i, (seconds, size) in enumerate(zip((.01234, 1.234, 12.34, 123.4, 1234),
-                                                         (1000.4, 800.4, 600.4, 400.4, 200.4)))]
+                  for i, (seconds, size) in enumerate(zip((.01234, 1.234, 12.34, 123.4, 1234, 12345),
+                                                         (1000.4, 800.4, 600.4, 400.4, 200.4, .0065432)))]
         table = plot.tradeoff_table(plot.Comparison(points, 10, 'CPU', 'linux/amd64'))
         rows = [line for line in table.splitlines() if line.startswith('|')][2:]
         self.assertEqual([[cell.strip() for cell in line.split('|')[1:-1]][2:] for line in rows],
-                         [['0.0123', '1000'], ['1.23', '800'], ['12.3', '600'], ['123', '400'], ['1234', '200']])
+                         [['0.0123', '1000'], ['1.23', '800.4'], ['12.3', '600.4'],
+                          ['123', '400.4'], ['1234', '200.4'], ['12345', '0.006543']])
 
     @unittest.skipUnless(find_spec('matplotlib'), 'requires the plot extra')
     def test_size_axis_marks_its_lower_bound_in_bold(self):
@@ -281,8 +290,11 @@ class PlotTests(unittest.TestCase):
                 self.assertLessEqual(own_distance, sum((a - b) ** 2 for a, b in zip(center, other)) + 1e-6)
 
     def test_selectors_default_to_all_and_merge_explicit_presets(self):
-        self.assertEqual(plot.parse_selectors([':all']),
-                         {encoder: set(presets) for encoder, presets in plot.PRESETS.items()})
+        self.assertEqual(plot.parse_selectors(['all']), dict.fromkeys(plot.PRESETS))
+        for selector in ('all:all', ':all'):
+            with self.subTest(selector=selector):
+                self.assertEqual(plot.parse_selectors([selector]),
+                                 {encoder: set(presets) for encoder, presets in plot.PRESETS.items()})
         self.assertEqual(plot.parse_selectors(['lastpng:1,2', 'lastpng:3', 'rust-png']),
                          {'lastpng': {'1', '2', '3'}, 'rust-png': None})
         self.assertEqual(plot.parse_selectors(['lastpng:1', 'lastpng', 'lastpng:2']),
@@ -361,9 +373,13 @@ class PlotTests(unittest.TestCase):
             comparison = plot.load_comparison(database, ['jxl', 'jixel', ':all'])
             self.assertEqual({(p.encoder, p.preset) for p in comparison.points},
                              {('jxl', '1'), ('jxl', '9'), ('jxl', 'retired-1'), ('jixel', 'fast')})
-            comparison = plot.load_comparison(database, [':all'])
+            for selectors in (['all:all'], [':all'], ['all', ':all'], [':all', 'all']):
+                with self.subTest(selectors=selectors):
+                    comparison = plot.load_comparison(database, selectors)
+                    self.assertEqual({(p.encoder, p.preset) for p in comparison.points}, set(saved))
+            comparison = plot.load_comparison(database, ['all'])
             self.assertEqual({(p.encoder, p.preset) for p in comparison.points},
-                             set(saved))
+                             {('jxl', '1'), ('jixel', 'fast'), ('lastpng-0.1.0', '1')})
             for selectors in (['lastpng-0.1.0'], ['lastpng-0.1.0:1'], ['lastpng-0.1.0:all']):
                 comparison = plot.load_comparison(database, selectors)
                 self.assertEqual({(p.encoder, p.preset) for p in comparison.points}, {('lastpng-0.1.0', '1')})

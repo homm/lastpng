@@ -6,7 +6,7 @@ import math
 from pathlib import Path
 import sqlite3
 from statistics import median
-from encoder_selection import DEFAULT_PRESETS, ENCODER_METAVAR, NON_PNG, PRESET_HELP, PRESETS, EncoderHelpFormatter, parse_selectors
+from encoder_selection import DEFAULT_PRESETS, ENCODER_METAVAR, ENCODER_NAMES, NON_PNG, PRESET_HELP, PRESETS, EncoderHelpFormatter, parse_selectors
 
 
 @dataclass(frozen=True)
@@ -157,9 +157,8 @@ def place_labels(fig, ax, groups, colors, speed=False):
                     distance = min(distance, math.hypot(x - ax - fraction * dx, y - ay - fraction * dy))
         return distance
 
-    names = {'lastpng': 'LastPNG', 'imagezero': 'ImageZero', 'fnbli': 'fNBLI', 'png-zlib': 'libpng+zlib', 'png-ng': 'libpng+zlib-ng', 'oxipng': 'OxiPNG', 'oxipng-zopfli': 'OxiPNG+Zopfli', 'optipng': 'OptiPNG', 'zopflipng': 'ZopfliPNG'}
     for encoder in sorted(groups, key=lambda name: len(groups[name])):
-        artist = ax.text(0, 0, names.get(encoder, encoder), fontsize=16, weight='bold',
+        artist = ax.text(0, 0, ENCODER_NAMES.get(encoder, encoder), fontsize=16, weight='bold',
                          color=colors[encoder], ha='center', va='center')
         extent = artist.get_window_extent(renderer)
         points = vertices[encoder]
@@ -348,7 +347,7 @@ def tradeoff_table(comparison):
         'Pareto frontier on the shared samples; minimum saving: 1% per doubling of total encode time.',
         'All values use total time and encoded size, including with `--speed`.', '',
     ]
-    rows = [('Encoder', 'Preset', 'Encode (s)', 'MB')]
+    rows = [('Encoder', 'Preset', 'time, s', 'size, MB')]
     best_size = math.inf
     retained = None
     for point in sorted(comparison.points, key=lambda p: (p.seconds, p.megabytes)):
@@ -356,7 +355,8 @@ def tradeoff_table(comparison):
             continue
         best_size = point.megabytes
         decimals = max(0, 2 - math.floor(math.log10(point.seconds)))
-        row = (point.encoder, point.preset, f'{point.seconds:.{decimals}f}', f'{point.megabytes:.0f}')
+        size_decimals = max(0, 3 - math.floor(math.log10(point.megabytes)))
+        row = (ENCODER_NAMES.get(point.encoder, point.encoder), point.preset, f'{point.seconds:.{decimals}f}', f'{point.megabytes:.{size_decimals}f}')
         if retained is None:
             rows.append(row)
             retained = point

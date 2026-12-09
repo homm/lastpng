@@ -2,6 +2,8 @@
 import argparse
 from copy import copy
 
+ENCODER_NAMES = {'lastpng': 'LastPNG', 'imagezero': 'ImageZero', 'fnbli': 'fNBLI', 'png-zlib': 'libpng+zlib', 'png-ng': 'libpng+zlib-ng', 'spng-ng': 'libspng+zlib-ng', 'spng-miniz': 'libspng+miniz', 'oxipng': 'OxiPNG', 'oxipng-zopfli': 'OxiPNG+Zopfli', 'optipng': 'OptiPNG', 'zopflipng': 'ZopfliPNG'}
+
 PRESETS = {
     "png-zlib": tuple(map(str, range(1, 10))),
     "png-ng": tuple(map(str, range(1, 10))),
@@ -36,7 +38,8 @@ DEFAULT_PRESETS = {
     "jixel": ("fast", "medium"),
 }
 ENCODER_METAVAR = ("{" + ",".join(PRESETS) + "}[:PRESET,...]", "NAME[:PRESET,...]")
-PRESET_HELP = "Use NAME:all for every listed preset; :all selects all encoders and presets.\n" + "\n".join(
+PRESET_HELP = ("Use all for all encoders with default presets; all:all or :all for all encoders and presets.\n"
+               "Use NAME:all for every listed preset of one encoder.\n") + "\n".join(
     f"{encoder}:{','.join(presets)}" for encoder, presets in PRESETS.items())
 
 
@@ -62,6 +65,14 @@ class EncoderHelpFormatter(argparse.RawTextHelpFormatter):
 
 def parse_selectors(values, available_presets=PRESETS):
     selected = {}
+    expanded = []
+    for value in values:
+        if value in ('all', 'all:all'):
+            expanded.extend(f'{encoder}:all' if value == 'all:all' else encoder
+                            for encoder in available_presets)
+        else:
+            expanded.append(value)
+    values = expanded
     all_presets = ':all' in values
     values = [value for value in values if value != ':all']
     if all_presets and not values:

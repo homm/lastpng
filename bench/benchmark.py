@@ -4,6 +4,7 @@ from contextlib import nullcontext
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import fcntl
 import json
+import math
 import os
 from pathlib import Path
 import platform
@@ -21,7 +22,7 @@ import zlib
 from cffi import FFI
 from tqdm import tqdm
 from zlib_ng import zlib_ng
-from encoder_selection import DEFAULT_PRESETS, ENCODER_METAVAR, NON_PNG, PRESET_HELP, PRESETS, EncoderHelpFormatter, parse_selectors
+from encoder_selection import DEFAULT_PRESETS, ENCODER_METAVAR, ENCODER_NAMES, NON_PNG, PRESET_HELP, PRESETS, EncoderHelpFormatter, parse_selectors
 
 HERE = Path(__file__).resolve().parent
 CORPUS = HERE.parent / "corpus"
@@ -278,8 +279,8 @@ def list_series(db, database, external_corpus=None, manifest=None):
         environment = (series['corpus'], series['os'], series['arch'], series['cpu'])
         groups.setdefault(environment, []).append([
             f"{series['encoder']}:{series['preset']}", f"{ok} {ok + unsupported} {total}",
-            ok, unsupported, errors, missing, series['workers'], series['version'],
             '+' if series['preset'] in DEFAULT_PRESETS.get(series['encoder'], ()) else '',
+            series['workers'], series['version'],
         ])
         if errors or missing:
             incomplete.append((environment, series))
@@ -295,8 +296,7 @@ def list_series(db, database, external_corpus=None, manifest=None):
             print(f"{name} {run} {workload} {workers} workers: {start:.1f} -> {delta}")
     for (corpus, operating_system, arch, cpu), rows in groups.items():
         print(f"\n{corpus} | {operating_system}/{arch} | {cpu}")
-        table = [["Encoder:preset", "OK Done total", "OK", "Unsupported", "Errors", "Missing",
-                  "Workers", "Version", "Default"],
+        table = [["Encoder:preset", "OK Done total", "Default", "Workers", "Version"],
                  *[[str(value) if value is not None else "?" for value in row] for row in rows]]
         widths = [max(map(len, column)) for column in zip(*table)]
         for row in table:
@@ -319,6 +319,35 @@ def list_series(db, database, external_corpus=None, manifest=None):
         corpus_args += ['--manifest', str(manifest)] if manifest is not None else []
         print(shlex.join(['python', sys.argv[0], str(database), *corpus_args, '--encoder', selector,
                           '--workers', str(series['workers'])]))
+
+
+def print_table(database, selectors):
+    from plot import load_comparison
+
+    comparison = load_comparison(database, selectors or [])
+    points = sorted(comparison.points, key=lambda point: point.megabytes, reverse=True)
+    with sqlite3.connect(database.resolve().as_uri() + '?mode=ro', uri=True) as db:
+        counts = {(encoder, preset): count for encoder, preset, count in db.execute('''
+            SELECT s.encoder,s.preset,count(*) FROM measurements m
+            JOIN benchmark_series s ON s.id=m.series_id WHERE m.status='ok'
+            GROUP BY s.encoder,s.preset''')}
+    show_ok = len({counts[point.encoder, point.preset] for point in points}) > 1
+    table = [['Encoder', 'Preset', 'time, s', 'size, MB'] + (['ok'] if show_ok else [])]
+    for point in points:
+        row = [ENCODER_NAMES.get(point.encoder, point.encoder), point.preset]
+        for value, digits in ((point.seconds, 3), (point.megabytes, 4)):
+            decimals = max(0, digits - 1 - math.floor(math.log10(value)))
+            row.append(f'{value:.{decimals}f}')
+        if show_ok:
+            row.append(str(counts[point.encoder, point.preset]))
+        table.append(row)
+    widths = [max(3, *map(len, column)) for column in zip(*table)]
+    for index, row in enumerate(table):
+        print('| ' + ' | '.join(value.rjust(width) if i >= 2 else value.ljust(width)
+                               for i, (value, width) in enumerate(zip(row, widths))) + ' |')
+        if index == 0:
+            print('| ' + ' | '.join('-' * (width - 1) + ':' if i >= 2 else '-' * width
+                                   for i, width in enumerate(widths)) + ' |')
 
 
 def measurement_batches(jobs):
@@ -601,7 +630,9 @@ def main():
     parser.add_argument("--corpus", type=Path, help="external corpus directory (requires --corpus-id)")
     parser.add_argument("--manifest", type=Path, help="image manifest path (default: main.jsonl in the corpus directory)")
     parser.add_argument("--corpus-id", help="immutable external corpus identifier (requires --corpus)")
-    parser.add_argument("--list", action="store_true", help="list saved series and commands to resume incomplete measurements without modifying the database")
+    reports = parser.add_mutually_exclusive_group()
+    reports.add_argument("--list", action="store_true", help="list saved series and commands to resume incomplete measurements without modifying the database")
+    reports.add_argument("--table", action="store_true", help="show selected series on shared successful files, sorted by decreasing output size, without modifying the database")
     parser.add_argument("--linkage-only", action="store_true", help="record libpng adapter dependencies without measuring images")
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--min-pixels", type=int, default=0, help="minimum width times height (inclusive)")
@@ -620,6 +651,12 @@ def main():
         parser.error("use --corpus and --corpus-id together")
     if args.corpus is not None:
         CORPUS = args.corpus.resolve()
+    if args.table:
+        try:
+            print_table(args.database, args.encoder)
+        except (sqlite3.Error, ValueError) as exc:
+            parser.error(str(exc))
+        return
     if args.list:
         try:
             with sqlite3.connect(args.database.resolve().as_uri() + '?mode=ro', uri=True) as db:

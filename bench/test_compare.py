@@ -73,16 +73,45 @@ class CompareTests(unittest.TestCase):
                 self.assertEqual(cells, ['Ultrafast', f'{difference:+}' if difference else '0',
                                          '0', '1.000', '0', '0'])
 
-    def test_rejects_incompatible_measurement_conditions(self):
+    def test_warns_and_compares_incompatible_measurement_conditions(self):
         for field, value in [('corpus','other'), ('os','linux'), ('arch','amd64'), ('cpu','other'),
                              ('boundary','file-to-file'), ('workers',8)]:
             with self.subTest(field=field), sqlite3.connect(self.baseline) as db:
                 previous = db.execute(f'SELECT {field} FROM benchmark_series WHERE id=1').fetchone()[0]
                 db.execute(f'UPDATE benchmark_series SET {field}=?', (value,))
                 db.commit()
-                with self.assertRaises(ValueError):
-                    compare.load_comparison(self.iteration, self.baseline)
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    rows, missing = compare.load_comparison(self.iteration, self.baseline)
+                self.assertIn('Warning:', err.getvalue())
+                self.assertEqual([row.level for row in rows], ['1', '2'])
+                self.assertEqual([row.files for row in rows], [1, 1])
+                self.assertEqual(missing, [])
                 db.execute(f'UPDATE benchmark_series SET {field}=?', (previous,))
+
+    def test_cli_compares_across_platforms_and_worker_counts_with_warnings(self):
+        with sqlite3.connect(self.baseline) as db:
+            db.execute("UPDATE benchmark_series SET os='linux',arch='amd64',cpu='other',workers=8")
+        original = [path.read_bytes() for path in [self.iteration, self.baseline]]
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            compare.main([str(self.baseline), '--iteration', str(self.iteration)])
+        self.assertIn('Shared samples: **1**.', out.getvalue())
+        self.assertIn('Ultrafast', out.getvalue())
+        self.assertIn('Fast', out.getvalue())
+        self.assertIn('Warning: baseline has no matching', err.getvalue())
+        self.assertIn('Warning: L1: different worker counts (4 vs 8)', err.getvalue())
+        self.assertEqual([path.read_bytes() for path in [self.iteration, self.baseline]], original)
+
+    def test_prefers_matching_environment_and_rejects_ambiguous_fallback(self):
+        with sqlite3.connect(self.baseline) as db:
+            db.execute("INSERT INTO benchmark_series VALUES (3,'1','corpus','linux','amd64','other','pixels-to-png',4,'lastpng')")
+        rows, _ = compare.load_comparison(self.iteration, self.baseline)
+        self.assertEqual([row.baseline_ns for row in rows], [1_000_000_000, 2_000_000_000])
+        with sqlite3.connect(self.iteration) as db:
+            db.execute("UPDATE benchmark_series SET cpu='third'")
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaisesRegex(ValueError, 'multiple series for the same level'):
+            compare.load_comparison(self.iteration, self.baseline)
 
     def test_rejects_missing_series_levels_and_shared_measurements(self):
         with self.assertRaisesRegex(ValueError, 'no series for encoder'):

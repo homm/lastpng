@@ -46,9 +46,16 @@ def load_comparison(iteration, baseline, encoder='lastpng'):
         if len(environments) != 1:
             raise ValueError('iteration series span different corpora, platforms, CPUs or timing boundaries')
         environment = environments.pop()
-        previous = {row[1]: row for row in previous if row[2:7] == environment}
-        if not previous:
-            raise ValueError('baseline has no matching corpus, platform, CPU and timing boundary')
+        matching = [row for row in previous if row[2:7] == environment]
+        if not matching:
+            print('Warning: baseline has no matching corpus, platform, CPU and timing boundary; '
+                  'comparing levels across environments', file=sys.stderr)
+            matching = previous
+        levels = {row[1] for row in current}
+        matching = [row for row in matching if row[1] in levels]
+        if len({row[1] for row in matching}) != len(matching):
+            raise ValueError('baseline has multiple series for the same level across environments')
+        previous = {row[1]: row for row in matching}
         pairs = []
         for series in sorted(current, key=lambda row: (not row[1].isdigit(), int(row[1]) if row[1].isdigit() else row[1])):
             level = series[1]
@@ -56,7 +63,7 @@ def load_comparison(iteration, baseline, encoder='lastpng'):
                 continue
             base = previous[level]
             if series[7] != base[7]:
-                raise ValueError(f'L{level}: different worker counts ({series[7]} vs {base[7]})')
+                print(f'Warning: L{level}: different worker counts ({series[7]} vs {base[7]})', file=sys.stderr)
             pairs.append((series, base))
         if not pairs:
             raise ValueError('no matching levels')

@@ -52,7 +52,7 @@ python benchmark.py fnbli-amd64.sqlite --encoder fnbli
 
 ## Encoders and selection
 
-`--encoder` accepts multiple names with optional presets, for example `lastpng:1,2,3 webp:5,6`. Omitted, it selects the eight PNG encoders with default presets. A name without presets selects all listed levels except those marked explicit; `oxipng-zopfli` and `zopflipng` have no default presets. Use `NAME:all` (for example, `jxl:all` or `avif-aom:all`) to select every supported preset, including explicit levels. Add `:all` to apply this to every named encoder, for example `jxl jixel :all`. Used alone, `:all` selects every listed encoder with every preset; it is the only accepted form without an encoder name. In `plot.py`, both shortcuts select saved presets instead of supported presets.
+`--encoder` accepts multiple names with optional presets, for example `lastpng:1,2,3 webp:5,6`. Omitted, it selects the eight PNG encoders with default presets. Use `all` to select all encoders, including other formats, with their default presets. A name without presets selects all listed levels except those marked explicit; `oxipng-zopfli` and `zopflipng` have no default presets. Use `NAME:all` (for example, `jxl:all` or `avif-aom:all`) to select every supported preset, including explicit levels. Add `:all` to apply this to every named encoder, for example `jxl jixel :all`. Used alone, `:all` is equivalent to `all:all`: both select every listed encoder with every preset. In `plot.py`, these shortcuts use encoders and presets saved in the database, with `all` retaining their default preset selection.
 
 | Encoder | Presets | Settings / limits |
 |---|---|---|
@@ -110,7 +110,13 @@ List saved series without loading codecs, reading the corpus or modifying the da
 uv run --project bench bench/benchmark.py bench/full-arm64.sqlite --list
 ```
 
-The listing shows completed, successful, unsupported, failed and missing measurements per series, relative to the corpus images stored in the database. It ends with resume commands for incomplete series, preserving workers. Run those commands on the saved platform and CPU; unavailable presets are listed without a command.
+The listing shows successful, completed and total counts in one column, followed by the default-preset marker, workers and version. Completed counts include unsupported inputs. It ends with resume commands for incomplete series, preserving workers. Run those commands on the saved platform and CPU; unavailable presets are listed without a command.
+
+Use `--table` to show a Markdown table with `Encoder`, `Preset`, `time, s` and `size, MB`, sorted by decreasing total output size. Time uses at least three significant digits and decimal megabytes use at least four, without scientific notation, as in `plot.py` tables. Encoder names use the same labels as `plot.py`. All rows use one shared set of successful files across the selected series. If the series have different full counts of `ok` records, an additional `ok` column shows those counts before the shared-file intersection. Selection follows `plot.py`, including `--encoder all`, `all:all` and `:all`. This mode also reads only the saved database:
+
+```sh
+uv run --project bench bench/benchmark.py bench/full-arm64.sqlite --table --encoder all
+```
 
 Timing includes encoder setup, internal transformations, compression and output allocation. Input reading, preparation and verification are excluded; **ZopfliPNG also times PNG decoding**. Every attempt is pixel-verified: dimensions and alpha must match; RGB must match at nonzero alpha for PNG and WebP, everywhere for other formats.
 
