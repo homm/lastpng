@@ -31,5 +31,5 @@ The optional `internals` feature exposes row compression probes (`BandProbe`, `T
 
 ```toml
 [dependencies]
-lastpng-deflate = { version = "=0.1.0", features = ["internals"] }
+lastpng-deflate = { version = "=0.4.0", features = ["internals"] }
 ```

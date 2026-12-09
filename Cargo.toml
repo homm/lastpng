@@ -12,7 +12,7 @@ workspace = true
 
 [package]
 name = "lastpng"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 license = "MIT"
 description = "A vibe-coded, blazingly fast PNG compressor"
@@ -35,7 +35,7 @@ crate-type = ["rlib", "cdylib", "staticlib"]
 strip = "none"
 
 [dependencies]
-lastpng-deflate = { path = "deflate", version = "=0.1.0", features = ["internals"] }
+lastpng-deflate = { path = "deflate", version = "=0.4.0", features = ["internals"] }
 crc32fast = "1"
 
 [dev-dependencies]
