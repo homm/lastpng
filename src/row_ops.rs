@@ -1,5 +1,6 @@
 pub(crate) mod scalar {
-    #[inline]
+    #[cfg_attr(target_arch = "x86_64", inline(always))]
+    #[cfg_attr(not(target_arch = "x86_64"), inline)]
     pub(crate) fn filter_paeth(
         data: &[u8],
         above: &[u8],
@@ -12,12 +13,54 @@ pub(crate) mod scalar {
         assert_eq!(dst.len(), left.len());
         assert_eq!(dst.len(), upper_left.len());
         for (i, v) in dst.iter_mut().enumerate() {
-            *v = data[i].wrapping_sub(crate::paeth(left[i], above[i], upper_left[i]));
+            #[cfg(target_arch = "x86_64")]
+            {
+                let lo = left[i].min(above[i]);
+                let hi = left[i].max(above[i]);
+                let l = upper_left[i].saturating_sub(lo);
+                let h = hi.saturating_sub(upper_left[i]);
+                let predictor = if l <= h / 2 {
+                    hi
+                } else if h <= l / 2 {
+                    lo
+                } else {
+                    upper_left[i]
+                };
+                *v = data[i].wrapping_sub(predictor);
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                *v = data[i].wrapping_sub(crate::paeth(left[i], above[i], upper_left[i]));
+            }
         }
     }
 
     #[inline]
     pub(crate) fn is_bilevel(data: &[u8]) -> bool {
+        #[cfg(target_arch = "x86_64")]
+        {
+            let (blocks, tail) = data.as_chunks::<32>();
+            for block in blocks {
+                if block
+                    .iter()
+                    .fold(0u8, |bad, &v| bad | (v.wrapping_add(1) & 0xfe))
+                    != 0
+                {
+                    return false;
+                }
+            }
+            let (last, tail) = tail.as_chunks::<16>();
+            if last.first().is_some_and(|block| {
+                block
+                    .iter()
+                    .fold(0u8, |bad, &v| bad | (v.wrapping_add(1) & 0xfe))
+                    != 0
+            }) {
+                return false;
+            }
+            tail.iter().all(|&v| v == 0 || v == 255)
+        }
+        #[cfg(not(target_arch = "x86_64"))]
         data.iter().all(|&v| v == 0 || v == 255)
     }
 }
@@ -123,6 +166,33 @@ mod neon {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn paeth_preserves_unaligned_vectors_and_every_tail_length() {
+            let data = std::array::from_fn::<_, 67, _>(|i| (i * 67) as u8);
+            let above = std::array::from_fn::<_, 67, _>(|i| (i * 37) as u8);
+            let left = std::array::from_fn::<_, 67, _>(|i| (i * 113) as u8);
+            let corner = std::array::from_fn::<_, 67, _>(|i| (i * 197) as u8);
+            for len in 0..=65 {
+                let mut dst = [0xa5; 67];
+                filter_paeth(
+                    &data[1..len + 1],
+                    &above[1..len + 1],
+                    &left[1..len + 1],
+                    &corner[1..len + 1],
+                    &mut dst[1..len + 1],
+                );
+                for i in 1..=len {
+                    assert_eq!(
+                        dst[i],
+                        data[i].wrapping_sub(crate::paeth(left[i], above[i], corner[i])),
+                        "len={len}, position={i}"
+                    );
+                }
+                assert_eq!(dst[0], 0xa5);
+                assert!(dst[len + 1..].iter().all(|&v| v == 0xa5));
+            }
+        }
 
         #[test]
         fn paeth_matches_scalar_for_every_triple() {

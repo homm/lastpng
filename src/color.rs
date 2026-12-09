@@ -1,5 +1,53 @@
 use super::{BitDepth, ColorType, OutputInfo, PixelLayout, RowImage, palette};
 
+#[cfg(target_arch = "x86_64")]
+#[path = "color_x86.rs"]
+mod x86;
+
+#[cfg(target_arch = "x86_64")]
+fn alpha_flags(row: &[u8]) -> u64 {
+    const ALPHA: u64 = 0xff00_0000_ff00_0000;
+    let mut opaque = ALPHA;
+    let mut partial = 0;
+    let (pairs, tail) = row.as_chunks::<8>();
+    for &pair in pairs {
+        let word = u64::from_le_bytes(pair);
+        opaque &= word;
+        let alpha = (word >> 24) & 0x0000_00ff_0000_00ff;
+        partial |= alpha.wrapping_add(0x0000_0001_0000_0001) & 0x0000_00fe_0000_00fe;
+    }
+    let mut flags = u64::from(opaque & ALPHA == ALPHA) | (u64::from(partial == 0) << 1);
+    for pixel in tail.as_chunks::<4>().0 {
+        flags &= u64::from(pixel[3] == 255) | (u64::from(pixel[3] == 0 || pixel[3] == 255) << 1);
+    }
+    flags
+}
+
+#[cfg(target_arch = "x86_64")]
+fn scan_blocks(
+    image: &RowImage<'_>,
+    row: &[u8],
+    state: &mut Analysis,
+    flags: &Transforms,
+) -> usize {
+    if state.indexed.is_some()
+        || image.color != ColorType::Rgba
+        || image.depth != BitDepth::Eight
+        || state.gray
+        || state.bilevel
+    {
+        return 0;
+    }
+    if flags.transparency_key {
+        let result = x86::alpha(row);
+        state.opaque &= result & 1 != 0;
+        state.binary_alpha &= result & 2 != 0;
+    } else {
+        state.opaque &= row.as_chunks::<4>().0.iter().all(|p| p[3] == 255);
+    }
+    row.len()
+}
+
 // Permissions supplied by the caller, independent of intermediate rasters.
 #[derive(Clone, Copy)]
 pub(super) struct Transforms {
@@ -237,7 +285,10 @@ fn scan_blocks(
     consumed
 }
 
-#[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+#[cfg(not(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_feature = "neon")
+)))]
 fn scan_blocks(_: &RowImage<'_>, _: &[u8], _: &mut Analysis, _: &Transforms) -> usize {
     0
 }
@@ -473,7 +524,18 @@ fn gray_palette<const STEP: usize>(
 }
 
 fn opaque_gray_row(row: &[u8], analysis: &mut Analysis, count_white: bool) -> Option<usize> {
-    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+    #[cfg(target_arch = "x86_64")]
+    let at = {
+        let first = row.len().min(16);
+        if let Some(bad) = opaque_gray_scalar(&row[..first], analysis, count_white) {
+            return Some(bad);
+        }
+        first + x86::opaque_gray(&row[first..], analysis, count_white)
+    };
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        all(target_arch = "aarch64", target_feature = "neon")
+    )))]
     let at = 0;
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     let at = {
@@ -500,9 +562,13 @@ fn opaque_gray_row(row: &[u8], analysis: &mut Analysis, count_white: bool) -> Op
         }
         at
     };
-    for (i, p) in row[at..].as_chunks::<4>().0.iter().enumerate() {
+    opaque_gray_scalar(&row[at..], analysis, count_white).map(|bad| at + bad)
+}
+
+fn opaque_gray_scalar(row: &[u8], analysis: &mut Analysis, count_white: bool) -> Option<usize> {
+    for (i, p) in row.as_chunks::<4>().0.iter().enumerate() {
         if p[3] != 255 || p[0] != p[1] || p[1] != p[2] {
-            return Some(at + i * 4);
+            return Some(i * 4);
         }
         analysis.bilevel &= p[0] == 0 || p[0] == 255;
         if count_white && analysis.bilevel {
@@ -1074,7 +1140,16 @@ pub(super) fn prepare(image: &RowImage<'_>, flags: &Transforms) -> (OutputInfo, 
                     .iter()
                     .zip(pixels.chunks_exact_mut(image.width as usize * OUT))
                 {
-                    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+                    #[cfg(target_arch = "x86_64")]
+                    let consumed = if OUT <= IN && (OUT != 2 || IN != 3) {
+                        x86::write::<STEP, BYTES, OUT>(row, output)
+                    } else {
+                        0
+                    };
+                    #[cfg(not(any(
+                        target_arch = "x86_64",
+                        all(target_arch = "aarch64", target_feature = "neon")
+                    )))]
                     let consumed = 0;
                     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
                     let consumed = {

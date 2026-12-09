@@ -34,12 +34,12 @@ impl Adler32 {
         // SAFETY: backend() checks the required CPU features. Each body
         // contains whole vectors, leaving only the tail for scalar code.
         match backend() {
-            Backend::Avx2 if bytes.len() >= 32 => {
+            Backend::Avx2 if bytes.len() >= 256 => {
                 let (body, tail) = bytes.split_at(bytes.len() & !31);
                 unsafe { self.write_avx2(body) };
                 tail
             }
-            Backend::Sse41 => {
+            Backend::Avx2 | Backend::Sse41 => {
                 let (body, tail) = bytes.split_at(bytes.len() & !15);
                 unsafe { self.write_sse41(body) };
                 tail
@@ -66,7 +66,7 @@ impl Adler32 {
             let mut weighted = zero;
             for chunk in batch.as_chunks::<32>().0 {
                 // SAFETY: Each chunk contains exactly one unaligned vector.
-                let x = unsafe { _mm256_loadu_si256(chunk.as_ptr().cast()) };
+                let x = unsafe { _mm256_lddqu_si256(chunk.as_ptr().cast()) };
                 prior = _mm256_add_epi32(prior, sums);
                 sums = _mm256_add_epi32(sums, _mm256_sad_epu8(x, zero));
                 let pairs = _mm256_maddubs_epi16(x, weights);

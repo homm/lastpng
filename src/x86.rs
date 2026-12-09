@@ -12,7 +12,9 @@ pub(crate) unsafe fn simd_paeth<const AVX2: bool>() -> impl Fn(&[u8], &[u8], &[u
         assert_eq!(dst.len(), left.len());
         assert_eq!(dst.len(), upper_left.len());
         unsafe {
-            if AVX2 {
+            if dst.len() < 256 || (!AVX2 && cfg!(target_feature = "sse4.1")) {
+                scalar::filter_paeth(data, above, left, upper_left, dst)
+            } else if AVX2 {
                 filter_paeth_avx2(data, above, left, upper_left, dst)
             } else {
                 filter_paeth_sse41(data, above, left, upper_left, dst)
@@ -83,42 +85,7 @@ unsafe fn filter_paeth_sse41(
     upper_left: &[u8],
     dst: &mut [u8],
 ) {
-    let mut i = 0;
-    unsafe {
-        while i + 16 <= dst.len() {
-            let v = _mm_loadu_si128(data.as_ptr().add(i).cast());
-            let b = _mm_loadu_si128(above.as_ptr().add(i).cast());
-            let a = _mm_loadu_si128(left.as_ptr().add(i).cast());
-            let c = _mm_loadu_si128(upper_left.as_ptr().add(i).cast());
-            let pred = paeth_sse41(a, b, c);
-            _mm_storeu_si128(dst.as_mut_ptr().add(i).cast(), _mm_sub_epi8(v, pred));
-            i += 16;
-        }
-    }
-    scalar::filter_paeth(
-        &data[i..],
-        &above[i..],
-        &left[i..],
-        &upper_left[i..],
-        &mut dst[i..],
-    );
-}
-
-#[target_feature(enable = "sse4.1")]
-unsafe fn is_bilevel_sse41(data: &[u8]) -> bool {
-    let mut i = 0;
-    unsafe {
-        let one = _mm_set1_epi8(1);
-        let mask = _mm_set1_epi8(-2);
-        while i + 16 <= data.len() {
-            let v = _mm_add_epi8(_mm_loadu_si128(data.as_ptr().add(i).cast()), one);
-            if _mm_testz_si128(v, mask) == 0 {
-                return false;
-            }
-            i += 16;
-        }
-    }
-    scalar::is_bilevel(&data[i..])
+    scalar::filter_paeth(data, above, left, upper_left, dst);
 }
 
 #[inline]
@@ -147,16 +114,26 @@ unsafe fn filter_paeth_avx2(
     let mut i = 0;
     unsafe {
         while i + 32 <= dst.len() {
-            let v = _mm256_loadu_si256(data.as_ptr().add(i).cast());
-            let b = _mm256_loadu_si256(above.as_ptr().add(i).cast());
-            let a = _mm256_loadu_si256(left.as_ptr().add(i).cast());
-            let c = _mm256_loadu_si256(upper_left.as_ptr().add(i).cast());
+            let v = _mm256_lddqu_si256(data.as_ptr().add(i).cast());
+            let b = _mm256_lddqu_si256(above.as_ptr().add(i).cast());
+            let a = _mm256_lddqu_si256(left.as_ptr().add(i).cast());
+            let c = _mm256_lddqu_si256(upper_left.as_ptr().add(i).cast());
             let pred = paeth_avx2(a, b, c);
             _mm256_storeu_si256(dst.as_mut_ptr().add(i).cast(), _mm256_sub_epi8(v, pred));
             i += 32;
         }
-        // AVX2 implies SSE4.1; keep 16-byte L6 windows vectorized as well.
-        filter_paeth_sse41(
+        if i + 16 <= dst.len() {
+            let v = _mm_loadu_si128(data.as_ptr().add(i).cast());
+            let b = _mm_loadu_si128(above.as_ptr().add(i).cast());
+            let a = _mm_loadu_si128(left.as_ptr().add(i).cast());
+            let c = _mm_loadu_si128(upper_left.as_ptr().add(i).cast());
+            _mm_storeu_si128(
+                dst.as_mut_ptr().add(i).cast(),
+                _mm_sub_epi8(v, paeth_sse41(a, b, c)),
+            );
+            i += 16;
+        }
+        scalar::filter_paeth(
             &data[i..],
             &above[i..],
             &left[i..],
@@ -168,19 +145,52 @@ unsafe fn filter_paeth_avx2(
 
 #[target_feature(enable = "avx2")]
 unsafe fn is_bilevel_avx2(data: &[u8]) -> bool {
+    if data.len() < 256 {
+        return scalar::is_bilevel(data);
+    }
     let mut i = 0;
     unsafe {
         let one = _mm256_set1_epi8(1);
         let mask = _mm256_set1_epi8(-2);
         while i + 32 <= data.len() {
-            let v = _mm256_add_epi8(_mm256_loadu_si256(data.as_ptr().add(i).cast()), one);
+            let v = _mm256_add_epi8(_mm256_lddqu_si256(data.as_ptr().add(i).cast()), one);
             if _mm256_testz_si256(v, mask) == 0 {
                 return false;
             }
             i += 32;
         }
-        is_bilevel_sse41(&data[i..])
+        if i + 16 <= data.len() {
+            let v = _mm_add_epi8(
+                _mm_loadu_si128(data.as_ptr().add(i).cast()),
+                _mm_set1_epi8(1),
+            );
+            if _mm_testz_si128(v, _mm_set1_epi8(-2)) == 0 {
+                return false;
+            }
+            i += 16;
+        }
+        scalar::is_bilevel(&data[i..])
     }
+}
+
+#[target_feature(enable = "sse4.1")]
+unsafe fn is_bilevel_sse41(data: &[u8]) -> bool {
+    if data.len() < 256 {
+        return scalar::is_bilevel(data);
+    }
+    let mut i = 0;
+    unsafe {
+        let one = _mm_set1_epi8(1);
+        let mask = _mm_set1_epi8(-2);
+        while i + 16 <= data.len() {
+            let v = _mm_add_epi8(_mm_loadu_si128(data.as_ptr().add(i).cast()), one);
+            if _mm_testz_si128(v, mask) == 0 {
+                return false;
+            }
+            i += 16;
+        }
+    }
+    scalar::is_bilevel(&data[i..])
 }
 
 #[cfg(test)]
@@ -285,7 +295,9 @@ mod tests {
     #[test]
     fn bilevel_backends_reject_every_other_value_in_vectors_and_tails() {
         for (name, backend) in backends() {
-            for len in [0, 1, 15, 16, 17, 31, 32, 33, 47, 48, 49, 63, 64, 65] {
+            for len in [
+                0, 1, 15, 16, 17, 31, 32, 33, 47, 48, 49, 63, 64, 65, 255, 256, 257,
+            ] {
                 let mut data = vec![0; len + 1];
                 for i in 1..=len {
                     data[i] = if i % 2 == 0 { 0 } else { 255 };

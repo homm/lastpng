@@ -199,7 +199,7 @@ fn price<const FLAT: bool, const DENSE: bool>(
                     initial,
                 );
             }
-            super::x86::Backend::Sse41 => {
+            super::x86::Backend::Sse41 if !cfg!(target_feature = "sse4.1") => {
                 return price_sse41::<FLAT, DENSE>(
                     raw,
                     matches,
@@ -211,10 +211,10 @@ fn price<const FLAT: bool, const DENSE: bool>(
                     initial,
                 );
             }
-            super::x86::Backend::Scalar => {}
+            _ => {}
         }
     }
-    price_inner::<FLAT, DENSE>(
+    price_inner::<FLAT, DENSE, false>(
         raw,
         matches,
         extra,
@@ -238,7 +238,7 @@ unsafe fn price_avx2<const FLAT: bool, const DENSE: bool>(
     prior: f64,
     initial: u32,
 ) -> Vec<Token> {
-    price_inner::<FLAT, DENSE>(
+    price_inner::<FLAT, DENSE, true>(
         raw,
         matches,
         extra,
@@ -262,7 +262,7 @@ unsafe fn price_sse41<const FLAT: bool, const DENSE: bool>(
     prior: f64,
     initial: u32,
 ) -> Vec<Token> {
-    price_inner::<FLAT, DENSE>(
+    price_inner::<FLAT, DENSE, false>(
         raw,
         matches,
         extra,
@@ -279,7 +279,37 @@ unsafe fn price_sse41<const FLAT: bool, const DENSE: bool>(
 // For longer ranges, the first eight and complete groups from the right
 // cover every length. Any overlap leaves the minimum unchanged.
 #[inline(always)]
-fn minimum_match_cost(length: &[u32; 259], suffix: &[u32], limit: usize, overlap: bool) -> u32 {
+fn minimum_match_cost<const AVX2: bool>(
+    length: &[u32; 259],
+    suffix: &[u32],
+    limit: usize,
+    overlap: bool,
+) -> u32 {
+    #[cfg(target_arch = "x86_64")]
+    if AVX2 && limit >= 18 {
+        use std::arch::x86_64::*;
+        // SAFETY: AVX2=true is only used by the AVX2 pricing specialization.
+        // Each load covers eight valid costs; the final load overlaps the tail.
+        unsafe {
+            let mut best = _mm256_set1_epi32(-1);
+            let mut at = 3;
+            while at + 8 <= limit + 1 {
+                let a = _mm256_lddqu_si256(length.as_ptr().add(at).cast());
+                let b = _mm256_lddqu_si256(suffix.as_ptr().add(at).cast());
+                best = _mm256_min_epu32(best, _mm256_add_epi32(a, b));
+                at += 8;
+            }
+            let a = _mm256_lddqu_si256(length.as_ptr().add(limit - 7).cast());
+            let b = _mm256_lddqu_si256(suffix.as_ptr().add(limit - 7).cast());
+            best = _mm256_min_epu32(best, _mm256_add_epi32(a, b));
+            let low = _mm_min_epu32(
+                _mm256_castsi256_si128(best),
+                _mm256_extracti128_si256::<1>(best),
+            );
+            let low = _mm_min_epu32(low, _mm_shuffle_epi32::<0x4e>(low));
+            return _mm_cvtsi128_si32(_mm_min_epu32(low, _mm_shuffle_epi32::<0xb1>(low))) as u32;
+        }
+    }
     if !overlap {
         return length[3..=limit]
             .iter()
@@ -317,7 +347,7 @@ fn minimum_match_cost(length: &[u32; 259], suffix: &[u32], limit: usize, overlap
 }
 
 #[inline(always)]
-fn price_inner<const FLAT: bool, const DENSE: bool>(
+fn price_inner<const FLAT: bool, const DENSE: bool, const AVX2: bool>(
     raw: &[u8],
     matches: &[Match],
     extra: Option<&[Match]>,
@@ -477,7 +507,7 @@ fn price_inner<const FLAT: bool, const DENSE: bool>(
             && (near.len == 0 || same(near))
             && (others.is_empty() || others.len() == 1 && same(others[0]))
         {
-            let min = minimum_match_cost(&length_cost, &costs[at..], limit, overlap);
+            let min = minimum_match_cost::<AVX2>(&length_cost, &costs[at..], limit, overlap);
             let cost = min + distance_bits_for(m.distance);
             if cost <= best {
                 best = cost;
@@ -511,7 +541,8 @@ fn price_inner<const FLAT: bool, const DENSE: bool>(
                 // A reduction over independent sums can be vectorized. Keep
                 // the longest length on ties during traceback.
                 if limit != long_limit {
-                    long_minimum = minimum_match_cost(&length_cost, &costs[at..], limit, overlap);
+                    long_minimum =
+                        minimum_match_cost::<AVX2>(&length_cost, &costs[at..], limit, overlap);
                     long_limit = limit;
                 }
                 long_minimum
@@ -1608,6 +1639,16 @@ mod tests {
 
     #[test]
     fn match_cost_minimum_preserves_all_limits_and_ties() {
+        #[cfg(target_arch = "x86_64")]
+        #[target_feature(enable = "avx2")]
+        unsafe fn avx_minimum(
+            length: &[u32; 259],
+            suffix: &[u32],
+            limit: usize,
+            overlap: bool,
+        ) -> u32 {
+            minimum_match_cost::<true>(length, suffix, limit, overlap)
+        }
         let mut state = 0x123456789abcdefu64;
         let mut random = || {
             state ^= state << 13;
@@ -1629,13 +1670,24 @@ mod tests {
                 for limit in 3..=258 {
                     expected = expected.min(length[limit] + suffix[limit]);
                     assert_eq!(
-                        minimum_match_cost(&length, &suffix[..=limit], limit, true),
+                        minimum_match_cost::<false>(&length, &suffix[..=limit], limit, true),
                         expected
                     );
                     assert_eq!(
-                        minimum_match_cost(&length, &suffix[..=limit], limit, false),
+                        minimum_match_cost::<false>(&length, &suffix[..=limit], limit, false),
                         expected
                     );
+                    #[cfg(target_arch = "x86_64")]
+                    if std::is_x86_feature_detected!("avx2") {
+                        assert_eq!(
+                            unsafe { avx_minimum(&length, &suffix[..=limit], limit, true) },
+                            expected
+                        );
+                        assert_eq!(
+                            unsafe { avx_minimum(&length, &suffix[..=limit], limit, false) },
+                            expected
+                        );
+                    }
                 }
             }
         }

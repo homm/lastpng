@@ -79,6 +79,15 @@ Practical frontier:
 
 Add the crate with `cargo add lastpng`. `Encoder` accepts decoded pixels from a contiguous buffer or separate rows and writes to any `std::io::Write`, including files and memory buffers. Construction selects the PNG representation. L6 uses sampled cost estimates to select palettes. Final compression happens when writing.
 
+For x86-64 builds, we recommend `x86-64-v2`. Add this to your application's `.cargo/config.toml`:
+
+```toml
+[target.'cfg(target_arch = "x86_64")']
+rustflags = ["-C", "target-cpu=x86-64-v2"]
+```
+
+This enables SSE4.1, SSE4.2 and the other v2 CPU features for the application and its Rust dependencies. The repository uses this setting for x86-64 builds; applications depending on the crate through crates.io choose their own build settings. ARM64 builds are unaffected.
+
 Encode a packed RGB buffer:
 
 ```rust,no_run
