@@ -1,6 +1,6 @@
 # MaxEffort row selection
 
-The encoder scores five filters with an incremental DEFLATE probe. One network corrects their scores using the probe statistics, recent choices and eight ranges up to 255 rows ahead. The selected row becomes the history for the next decision.
+The encoder scores five filters with an incremental DEFLATE probe. One network corrects their scores using the probe statistics, recent choices and eight ranges up to 255 rows ahead. The selected row becomes the history for the next decision. Training, replay and validation compress with DEFLATE Insane, matching the production MaxEffort PNG level. Their size cache is `work/split-320-48/results-insane.sqlite`; the previous `results.sqlite` cache was invalidated when switching compression levels.
 
 ## Run
 
@@ -44,7 +44,7 @@ To inspect a candidate without replacing the library weights, run `make -C train
 
 ## Training
 
-The 320 training paths and 48 validation paths are in `split.csv`. Greedy and the previous MaxEffort sizes are fixed reporting references. Each initial record is the smallest result from re-encoding up to three distinct archived filter sequences with MaxEffort. The filters are zlib-compressed bytes encoded as Base64. Empty sequences identify fixed-filter images. Training needs no benchmark database.
+The 320 training paths and 48 validation paths are in `split.csv`. Greedy and the previous MaxEffort sizes are fixed reporting references. Initial records are the smallest results from replaying saved benchmark, candidate and training-history filter sequences with DEFLATE Insane. The filters are zlib-compressed bytes encoded as Base64. Empty sequences identify fixed-filter images. Training needs no benchmark database.
 
 A new run initializes 1,293 trainable parameters randomly and computes input normalization by replaying the best known filters on training images with recorded sequences. Checkpoints retain these statistics when training resumes. The eight future ranges share a linear projection from 20 inputs to four. Each filter gets eight hidden activations. A joint layer of 12 units predicts five corrections. Weights, network arithmetic, gradients and Adam moments use float32. The probe retains float64 cost estimates. Export folds the linear projection into the first layer.
 
@@ -54,6 +54,6 @@ Window sampling uses temperature 0.54 if the last pair for that image tied and 0
 
 An epoch contains 20 batches of 20 images. Sixteen slots in each batch cover all 320 Train files exactly once in random order. The other four are sampled without replacement within the batch from the 40 worst files, excluding its 16 mandatory files. These 40 have the largest remaining fraction `(previous generation size - record size) / (Greedy size - record size)`, clipped to [0, 1]. The record scores 0; Greedy and worse results score 1. Files where Greedy equals the record score 0 regardless of the network result. Additional files may recur in later batches. The previous generation is the latest completed candidate, even if it did not become the leader. Every epoch evaluates its final network on all 320 Train files. Only a smaller total promotes a leader and triggers validation. The record count reports distinct training images improved during the epoch. The total sums the best sizes across all training images.
 
-Every smaller training total becomes the leader. Only a cumulative saving of at least 512 bytes resets stale epochs to zero and sets a new reference learning rate. After 4, 8, 12 and 16 stale epochs, training restores the leader weights and clears Adam. The respective rates are 0.5, 2, 0.25 and 0.125 times the reference rate. The applied rollback stage is saved in checkpoints; resuming after a crossed threshold applies the current stage once. The random stream and records continue across rollbacks. Training stops after 60 stale epochs.
+Every smaller training total becomes the leader. Only a cumulative saving of at least 512 bytes resets stale epochs to zero and sets a new reference learning rate. `STALE_EPOCH_STEP` in `train.py` controls the interval between rollbacks, currently 8 epochs. After 8, 16, 24 and 32 stale epochs, training restores the leader weights and clears Adam. The respective rates are 0.5, 2, 0.25 and 0.125 times the reference rate. The applied rollback stage is saved in checkpoints; resuming after a crossed threshold applies the current stage once. The random stream and records continue across rollbacks. Training stops after 60 stale epochs.
 
 Keep the run directory together. It contains optimizer and random states, full evaluations and exported leader weights. Back up the shared record database separately. Resume from the latest completed state. To publish a selected leader, copy its exported file to `models/rows.f32le` and rerun validation.

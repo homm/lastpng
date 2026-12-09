@@ -133,13 +133,13 @@ class EncoderSelectionTests(unittest.TestCase):
                 benchmark.main()
             self.assertEqual(caught.exception.code, 0)
         help_text = stdout.getvalue()
-        self.assertRegex(help_text, r'^usage: .* database(?: \[|\n)')
+        self.assertRegex(help_text, r'^usage: .* \[database\](?: \[|\n)')
         options = help_text.split('options:', 1)[1]
         self.assertNotIn('{' + ','.join(benchmark.PRESETS) + '}', options)
         self.assertIn('--encoder NAME[:PRESET,...]', options)
         for encoder, presets in benchmark.PRESETS.items():
             self.assertIn(f"{encoder}:{','.join(presets)}", [line.strip() for line in help_text.splitlines()])
-        with patch('sys.argv', ['benchmark.py']), patch('sys.stderr', new_callable=io.StringIO) as stderr:
+        with patch('sys.argv', ['benchmark.py', '--unknown']), patch('sys.stderr', new_callable=io.StringIO) as stderr:
             with self.assertRaises(SystemExit):
                 benchmark.main()
         self.assertIn('{' + ','.join(benchmark.PRESETS) + '}[:PRESET,...]', stderr.getvalue())
@@ -542,6 +542,21 @@ class MigrationTests(unittest.TestCase):
             self.assertIn('lastpng:1', output.getvalue())
             self.assertEqual(path.read_bytes(), before)
             self.assertEqual(sorted(p.name for p in Path(directory).iterdir()), ['test.sqlite'])
+            for machine, arch in [('arm64','arm64'), ('aarch64','arm64'), ('x86_64','amd64')]:
+                default_path = Path(directory) / f'iteration-{arch}.sqlite'
+                with sqlite3.connect(default_path) as db:
+                    source.backup(db)
+                default_before = default_path.read_bytes()
+                with self.subTest(machine=machine), \
+                        patch('sys.argv', ['benchmark.py', '--list']), \
+                        patch.object(benchmark, 'HERE', Path(directory)), \
+                        patch.object(benchmark.platform, 'machine', return_value=machine), \
+                        patch('sys.stdout', new_callable=io.StringIO) as output, \
+                        patch.object(benchmark, 'FFI') as ffi:
+                    benchmark.main()
+                ffi.assert_not_called()
+                self.assertIn('lastpng:1', output.getvalue())
+                self.assertEqual(default_path.read_bytes(), default_before)
             manifest = Path(directory) / 'subset.jsonl'
             with patch('sys.argv', ['benchmark.py', str(path), '--list', '--manifest', str(manifest)]), \
                     patch('sys.stdout', new_callable=io.StringIO) as output, \

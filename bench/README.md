@@ -81,7 +81,12 @@ uv run --project bench bench/benchmark.py bench/full-arm64.sqlite \
     --encoder avif-aom:9 --workers 4
 ```
 
-`make -C bench iteration` rebuilds and overwrites LastPNG in `bench/iteration-<arch>.sqlite`: L1–4 use 4 workers; L5–6 use 8 workers.
+The database argument is optional: `benchmark.py` defaults to
+`iteration-<arch>.sqlite` beside the script (`arm64` for arm64/aarch64, `amd64`
+for x86_64). An explicit database path overrides this default.
+
+`make -C bench iteration` rebuilds and overwrites LastPNG using that default:
+L1–4 use 4 workers; L5–6 use 8 workers. `DB=PATH` passes an explicit database.
 
 ## Input preparation
 

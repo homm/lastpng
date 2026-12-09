@@ -593,7 +593,11 @@ def record_linkage(db, ffi, encoders):
 def main():
     global CORPUS
     parser = argparse.ArgumentParser(formatter_class=EncoderHelpFormatter)
-    parser.add_argument("database", type=Path)
+    arch = platform.machine()
+    arch = {"x86_64": "amd64", "aarch64": "arm64"}.get(arch, arch)
+    default_database = HERE / f"iteration-{arch}.sqlite"
+    parser.add_argument("database", type=Path, nargs="?", default=default_database,
+                        help=f"result database (default: {default_database.name})")
     parser.add_argument("--corpus", type=Path, help="external corpus directory (requires --corpus-id)")
     parser.add_argument("--manifest", type=Path, help="image manifest path (default: main.jsonl in the corpus directory)")
     parser.add_argument("--corpus-id", help="immutable external corpus identifier (requires --corpus)")

@@ -31,6 +31,7 @@ import numpy as np  # noqa: E402  Set BLAS thread limits before importing NumPy.
 HERE = Path(__file__).resolve().parent
 MODEL = HERE.parent / "models/rows.f32le"
 MODEL_COUNT = 2657
+STALE_EPOCH_STEP = 8
 RESULT_CACHE = None
 CACHE_LOOKUP = ct.CFUNCTYPE(ct.c_size_t, ct.c_void_p, ct.c_size_t)
 
@@ -379,7 +380,7 @@ def train(args, pool):
     out.mkdir(parents=True, exist_ok=True)
     shared = HERE / "work/split-320-48"
     shared.mkdir(parents=True, exist_ok=True)
-    RESULT_CACHE = ResultCache(shared / "results.sqlite")
+    RESULT_CACHE = ResultCache(shared / "results-insane.sqlite")
     work = HERE / "work"
     work.mkdir(exist_ok=True)
     db = connect(work / "filter-records.sqlite")
@@ -590,7 +591,7 @@ def train(args, pool):
         if stale_epochs >= 60:
             print(f"Stopped. Best training epoch {leader}")
             break
-        stage = min(4, max(0, stale_epochs // 4))
+        stage = min(4, max(0, stale_epochs // STALE_EPOCH_STEP))
         if stage > rollback_stage:
             rates = {1: 0.5, 2: 2, 3: 0.25, 4: 0.125}
             theta = best.copy()

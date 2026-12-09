@@ -72,8 +72,14 @@ class ResultCacheTests(unittest.TestCase):
             wide = rng.integers(0, 256, (192, 512 * 3), dtype=np.uint8)
             deep = rng.integers(0, 256, (24, 64 * 8), dtype=np.uint8)
             deep[:, 6::8] = deep[:, 7::8] = 255
+            pattern_rng = np.random.default_rng(0)
+            tile = pattern_rng.integers(0, 256, (8, 16, 3), dtype=np.uint8)
+            patterned = np.tile(tile, (12, 8, 1))
+            mask = pattern_rng.random((96, 128)) < 0.03
+            patterned[mask] = pattern_rng.integers(0, 256, (mask.sum(), 3), dtype=np.uint8)
             fixtures = [(37, 19, 8, 6, rgba), (512, 192, 8, 2, wide),
-                        (32, 32, 8, 0, np.zeros((32, 32), dtype=np.uint8)), (64, 24, 16, 6, deep)]
+                        (32, 32, 8, 0, np.zeros((32, 32), dtype=np.uint8)), (64, 24, 16, 6, deep),
+                        (128, 96, 8, 2, patterned)]
             try:
                 theta = np.zeros(1293, dtype=np.float32)
                 model = train.pack(theta, np.zeros(210), np.ones(210))
