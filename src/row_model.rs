@@ -51,10 +51,18 @@ fn count_log(n: u32) -> i64 {
 }
 
 #[inline(always)]
-fn residual<const F: u8, const RGBA: bool>(raw: &[u8], above: &[u8], bpp: usize, i: usize) -> u8 {
-    // Future hidden RGB is replaced by its predictor; visible neighbours
+fn residual<const F: u8, const BPP: usize, const ALPHA: usize>(
+    raw: &[u8],
+    above: &[u8],
+    bpp: usize,
+    i: usize,
+) -> u8 {
+    // Future hidden colors are replaced by their predictor; visible neighbours
     // still use the original rows because their reconstruction is unknown.
-    if RGBA && i % 4 != 3 && raw[i / 4 * 4 + 3] == 0 {
+    if ALPHA != 0
+        && i % BPP < BPP - ALPHA
+        && super::alpha_zero::<BPP, ALPHA>(&raw.as_chunks::<BPP>().0[i / BPP])
+    {
         return 0;
     }
     if F == 0 {
@@ -78,24 +86,64 @@ impl Counts {
         }
     }
 
-    fn describe_row(&mut self, raw: &[u8], above: &[u8], bpp: usize, rgba: bool) -> RowFeatures {
+    fn describe_row<const BPP: usize, const ALPHA: usize>(
+        &mut self,
+        raw: &[u8],
+        above: &[u8],
+        bpp: usize,
+    ) -> RowFeatures {
         let mut features = RowFeatures::default();
         let mut scores = [[0i64; 3]; 5];
         let mut any = false;
         macro_rules! describe {
-            ($rgba:literal) => {
-                any |=
-                    self.describe_filter::<0, $rgba>(raw, above, bpp, &mut features, &mut scores);
-                self.describe_filter::<1, $rgba>(raw, above, bpp, &mut features, &mut scores);
-                self.describe_filter::<2, $rgba>(raw, above, bpp, &mut features, &mut scores);
-                self.describe_filter::<3, $rgba>(raw, above, bpp, &mut features, &mut scores);
-                self.describe_filter::<4, $rgba>(raw, above, bpp, &mut features, &mut scores);
+            ($pixel:tt, $alpha:tt) => {
+                any |= self.describe_filter::<0, $pixel, $alpha>(
+                    raw,
+                    above,
+                    bpp,
+                    &mut features,
+                    &mut scores,
+                );
+                self.describe_filter::<1, $pixel, $alpha>(
+                    raw,
+                    above,
+                    bpp,
+                    &mut features,
+                    &mut scores,
+                );
+                self.describe_filter::<2, $pixel, $alpha>(
+                    raw,
+                    above,
+                    bpp,
+                    &mut features,
+                    &mut scores,
+                );
+                self.describe_filter::<3, $pixel, $alpha>(
+                    raw,
+                    above,
+                    bpp,
+                    &mut features,
+                    &mut scores,
+                );
+                self.describe_filter::<4, $pixel, $alpha>(
+                    raw,
+                    above,
+                    bpp,
+                    &mut features,
+                    &mut scores,
+                );
             };
         }
-        if rgba && raw.as_chunks::<4>().0.iter().any(|pixel| pixel[3] == 0) {
-            describe!(true);
+        if ALPHA != 0
+            && raw
+                .as_chunks::<BPP>()
+                .0
+                .iter()
+                .any(super::alpha_zero::<BPP, ALPHA>)
+        {
+            describe!(BPP, ALPHA);
         } else {
-            describe!(false);
+            describe!(1, 0);
         }
         let bytes = raw.len();
         let stride = bytes + 1;
@@ -123,7 +171,7 @@ impl Counts {
         features
     }
 
-    fn describe_filter<const F: u8, const RGBA: bool>(
+    fn describe_filter<const F: u8, const BPP: usize, const ALPHA: usize>(
         &mut self,
         raw: &[u8],
         above: &[u8],
@@ -134,7 +182,7 @@ impl Counts {
         let bytes = raw.len();
         let stride = bytes + 1;
         let f = F as usize;
-        let residual = |i| residual::<F, RGBA>(raw, above, bpp, i);
+        let residual = |i| residual::<F, BPP, ALPHA>(raw, above, bpp, i);
         let any = (0..bytes).any(|i| residual(i) != 0);
         if !any {
             let tagged = usize::from(F != 0);
@@ -170,13 +218,18 @@ impl Counts {
                 previous = value;
             }};
         }
-        if RGBA {
-            let mut left = &[0; 4];
-            let mut corner = &[0; 4];
-            for (pixel, up) in raw.as_chunks::<4>().0.iter().zip(above.as_chunks::<4>().0) {
-                let hidden = pixel[3] == 0;
-                for c in 0..4 {
-                    count!(if hidden && c < 3 {
+        if ALPHA != 0 {
+            let mut left = &[0; BPP];
+            let mut corner = &[0; BPP];
+            for (pixel, up) in raw
+                .as_chunks::<BPP>()
+                .0
+                .iter()
+                .zip(above.as_chunks::<BPP>().0)
+            {
+                let hidden = super::alpha_zero::<BPP, ALPHA>(pixel);
+                for c in 0..BPP {
+                    count!(if hidden && c < BPP - ALPHA {
                         0
                     } else {
                         pixel[c].wrapping_sub(super::hidden_predict::<F>(left[c], up[c], corner[c]))
@@ -272,7 +325,12 @@ impl Lookahead {
         }
     }
 
-    fn advance(&mut self, image: &RowImage<'_>, end: usize, bpp: usize) {
+    fn advance<const BPP: usize, const ALPHA: usize>(
+        &mut self,
+        image: &RowImage<'_>,
+        end: usize,
+        bpp: usize,
+    ) {
         let window = self.moments.len();
         while self.next < end {
             let y = self.next;
@@ -286,12 +344,7 @@ impl Lookahead {
             let current = if repeated && self.repeated {
                 self.previous.clone()
             } else {
-                self.counts.describe_row(
-                    raw,
-                    above,
-                    bpp,
-                    image.color == ColorType::Rgba && image.depth == crate::BitDepth::Eight,
-                )
+                self.counts.describe_row::<BPP, ALPHA>(raw, above, bpp)
             };
             let slot = y % window;
             let [prev, next] = self
@@ -390,6 +443,31 @@ pub(crate) fn filter(
     image: &RowImage<'_>,
     bytes: usize,
     bpp: usize,
+    choose: impl FnMut(usize, usize, &Inputs) -> usize,
+    write: impl FnMut(&[u8]) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    use crate::BitDepth;
+    match (image.color, image.depth) {
+        (ColorType::GrayscaleAlpha, BitDepth::Eight) => {
+            filter_alpha::<2, 1>(image, bytes, bpp, choose, write)
+        }
+        (ColorType::GrayscaleAlpha, BitDepth::Sixteen) => {
+            filter_alpha::<4, 2>(image, bytes, bpp, choose, write)
+        }
+        (ColorType::Rgba, BitDepth::Eight) => {
+            filter_alpha::<4, 1>(image, bytes, bpp, choose, write)
+        }
+        (ColorType::Rgba, BitDepth::Sixteen) => {
+            filter_alpha::<8, 2>(image, bytes, bpp, choose, write)
+        }
+        _ => filter_alpha::<1, 0>(image, bytes, bpp, choose, write),
+    }
+}
+
+fn filter_alpha<const BPP: usize, const ALPHA: usize>(
+    image: &RowImage<'_>,
+    bytes: usize,
+    bpp: usize,
     mut choose: impl FnMut(usize, usize, &Inputs) -> usize,
     mut write: impl FnMut(&[u8]) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
@@ -397,7 +475,6 @@ pub(crate) fn filter(
         let mut trials = BandProbe::new();
         let stride = bytes + 1;
         let hints = [stride, bpp];
-        let rgba = image.color == ColorType::Rgba && image.depth == crate::BitDepth::Eight;
         let mut previous = vec![0; bytes];
         let mut recon = Vec::new();
         let mut hidden = super::HiddenPixels::default();
@@ -417,7 +494,7 @@ pub(crate) fn filter(
             .layout
             .try_visit_rows(image.rows, &[], |pos, raw, above| {
                 trials.trim_history(&mut trial);
-                lookahead.advance(image, height.min(pos + 256), bpp);
+                lookahead.advance::<BPP, ALPHA>(image, height.min(pos + 256), bpp);
                 let original_above = above;
                 let reconstructed_above = use_previous && pos > 0;
                 let above = if use_previous { &previous } else { above };
@@ -436,9 +513,19 @@ pub(crate) fn filter(
                         );
                     }
                 }
-                if rgba && (reconstructed_above || raw.as_chunks::<4>().0.iter().any(|p| p[3] == 0))
+                if ALPHA != 0
+                    && (reconstructed_above
+                        || raw
+                            .as_chunks::<BPP>()
+                            .0
+                            .iter()
+                            .any(super::alpha_zero::<BPP, ALPHA>))
                 {
-                    hidden.prepare(raw, reconstructed_above.then_some(original_above), above);
+                    hidden.prepare::<BPP, ALPHA>(
+                        raw,
+                        reconstructed_above.then_some(original_above),
+                        above,
+                    );
                     use_previous = hidden.any;
                     if hidden.any || hidden.above_changed {
                         recon.resize(5 * bytes, 0);
@@ -448,21 +535,21 @@ pub(crate) fn filter(
                             .enumerate()
                         {
                             match f {
-                                0 => {
-                                    super::patch_hidden::<0>(raw, above, plane, row, &hidden, true)
-                                }
-                                1 => {
-                                    super::patch_hidden::<1>(raw, above, plane, row, &hidden, true)
-                                }
-                                2 => {
-                                    super::patch_hidden::<2>(raw, above, plane, row, &hidden, true)
-                                }
-                                3 => {
-                                    super::patch_hidden::<3>(raw, above, plane, row, &hidden, true)
-                                }
-                                4 => {
-                                    super::patch_hidden::<4>(raw, above, plane, row, &hidden, true)
-                                }
+                                0 => super::patch_hidden::<0, BPP, ALPHA>(
+                                    raw, above, plane, row, &hidden, true,
+                                ),
+                                1 => super::patch_hidden::<1, BPP, ALPHA>(
+                                    raw, above, plane, row, &hidden, true,
+                                ),
+                                2 => super::patch_hidden::<2, BPP, ALPHA>(
+                                    raw, above, plane, row, &hidden, true,
+                                ),
+                                3 => super::patch_hidden::<3, BPP, ALPHA>(
+                                    raw, above, plane, row, &hidden, true,
+                                ),
+                                4 => super::patch_hidden::<4, BPP, ALPHA>(
+                                    raw, above, plane, row, &hidden, true,
+                                ),
                                 _ => unreachable!(),
                             }
                         }
@@ -553,23 +640,33 @@ pub(crate) fn filter(
                 last = best;
                 if use_previous {
                     let row = &mut recon[best * bytes..(best + 1) * bytes];
-                    for (dst, src) in row[..hidden.tail * 4]
-                        .as_chunks_mut::<4>()
+                    for (dst, src) in row[..hidden.tail * BPP]
+                        .as_chunks_mut::<BPP>()
                         .0
                         .iter_mut()
-                        .zip(raw.chunks_exact(4))
+                        .zip(raw.as_chunks::<BPP>().0)
                     {
-                        if src[3] != 0 {
-                            dst[..3].copy_from_slice(&src[..3]);
+                        if !super::alpha_zero::<BPP, ALPHA>(src) {
+                            dst[..BPP - ALPHA].copy_from_slice(&src[..BPP - ALPHA]);
                         }
-                        dst[3] = src[3];
+                        dst[BPP - ALPHA..].copy_from_slice(&src[BPP - ALPHA..]);
                     }
                     match best {
-                        0 => super::reconstruct_hidden_tail::<0>(row, above, hidden.tail),
-                        1 => super::reconstruct_hidden_tail::<1>(row, above, hidden.tail),
-                        2 => super::reconstruct_hidden_tail::<2>(row, above, hidden.tail),
-                        3 => super::reconstruct_hidden_tail::<3>(row, above, hidden.tail),
-                        4 => super::reconstruct_hidden_tail::<4>(row, above, hidden.tail),
+                        0 => {
+                            super::reconstruct_hidden_tail::<0, BPP, ALPHA>(row, above, hidden.tail)
+                        }
+                        1 => {
+                            super::reconstruct_hidden_tail::<1, BPP, ALPHA>(row, above, hidden.tail)
+                        }
+                        2 => {
+                            super::reconstruct_hidden_tail::<2, BPP, ALPHA>(row, above, hidden.tail)
+                        }
+                        3 => {
+                            super::reconstruct_hidden_tail::<3, BPP, ALPHA>(row, above, hidden.tail)
+                        }
+                        4 => {
+                            super::reconstruct_hidden_tail::<4, BPP, ALPHA>(row, above, hidden.tail)
+                        }
                         _ => unreachable!(),
                     }
                     use_previous = row != raw;
@@ -680,7 +777,7 @@ mod tests {
     }
 
     #[test]
-    fn direct_statistics_match_filtered_bytes_with_hidden_rgb_zeroed() {
+    fn direct_statistics_match_filtered_bytes_with_hidden_colors_zeroed() {
         for bpp in [1, 2, 3, 4, 6, 8] {
             for pixels in [1, 2, 3, 4, 13, 31, 128] {
                 for pattern in 0..5 {
@@ -700,14 +797,26 @@ mod tests {
                     } else {
                         (0..bytes).map(|i| (i * 37 + 11) as u8).collect()
                     };
-                    for rgba in [false, true] {
-                        if rgba && bpp != 4 {
+                    for alpha_bytes in [0, 1, 2] {
+                        if alpha_bytes == 1 && ![2, 4].contains(&bpp)
+                            || alpha_bytes == 2 && ![4, 8].contains(&bpp)
+                        {
                             continue;
                         }
                         let mut raw = raw.clone();
-                        if rgba {
-                            for (i, pixel) in raw.chunks_exact_mut(4).enumerate() {
-                                pixel[3] = if pattern != 0 && i % 3 == 0 { 0 } else { 255 };
+                        if alpha_bytes != 0 {
+                            for (i, pixel) in raw.chunks_exact_mut(bpp).enumerate() {
+                                let alpha = &mut pixel[bpp - alpha_bytes..];
+                                alpha.fill(255);
+                                if pattern == 0 {
+                                    continue;
+                                }
+                                match (i + pattern) % 4 {
+                                    0 => alpha.fill(0),
+                                    1 if alpha_bytes == 2 => alpha[0] = 0,
+                                    2 if alpha_bytes == 2 => alpha[1] = 0,
+                                    _ => {}
+                                }
                             }
                         }
                         let stride = bytes + 1;
@@ -724,12 +833,12 @@ mod tests {
                                     &mut plane[1..],
                                     &filter_paeth,
                                 );
-                                if rgba {
+                                if alpha_bytes != 0 {
                                     for (pixel, residual) in
-                                        raw.chunks_exact(4).zip(plane[1..].chunks_exact_mut(4))
+                                        raw.chunks_exact(bpp).zip(plane[1..].chunks_exact_mut(bpp))
                                     {
-                                        if pixel[3] == 0 {
-                                            residual[..3].fill(0);
+                                        if pixel[bpp - alpha_bytes..].iter().all(|&a| a == 0) {
+                                            residual[..bpp - alpha_bytes].fill(0);
                                         }
                                     }
                                 }
@@ -740,7 +849,14 @@ mod tests {
                         expected.base = u32::MAX - stride as u32;
                         actual.base = expected.base;
                         let expected = expected.describe(&planes, stride);
-                        let actual = actual.describe_row(&raw, &above, bpp, rgba);
+                        let actual = match (bpp, alpha_bytes) {
+                            (_, 0) => actual.describe_row::<1, 0>(&raw, &above, bpp),
+                            (2, 1) => actual.describe_row::<2, 1>(&raw, &above, bpp),
+                            (4, 1) => actual.describe_row::<4, 1>(&raw, &above, bpp),
+                            (4, 2) => actual.describe_row::<4, 2>(&raw, &above, bpp),
+                            (8, 2) => actual.describe_row::<8, 2>(&raw, &above, bpp),
+                            _ => unreachable!(),
+                        };
                         assert_eq!(actual.entropy, expected.entropy);
                         assert_eq!(actual.signature, expected.signature);
                         assert_eq!(actual.sample, expected.sample);

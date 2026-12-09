@@ -351,165 +351,151 @@ pub(super) fn pack_indices(rows: &[&[u8]], depth: BitDepth) -> Vec<u8> {
     pixels
 }
 
-pub(super) fn try_gray_background(image: &RowImage<'_>) -> Option<Indexed> {
-    if image.color != ColorType::Grayscale
-        || image.depth != BitDepth::Eight
+pub(super) struct Indexer {
+    keys: [u32; 256],
+    slots: [u16; 512],
+    colors: Vec<u8>,
+    alpha: Vec<u8>,
+    indices: Vec<u8>,
+    previous: Option<(u32, u8)>,
+}
+
+impl Indexer {
+    pub fn new(count: usize) -> Self {
+        Self {
+            keys: [0; 256],
+            slots: [u16::MAX; 512],
+            colors: Vec::new(),
+            alpha: Vec::new(),
+            indices: Vec::with_capacity(count.min(16384)),
+            previous: None,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.alpha.len()
+    }
+
+    #[inline]
+    pub fn extend_gray(&mut self, lut: &mut [u16; 256], gray: u8, count: usize) -> Option<()> {
+        let slot = &mut lut[gray as usize];
+        if *slot == u16::MAX {
+            let next = self.len();
+            self.extend::<true>([gray, gray, gray, 255], count)?;
+            *slot = next as u16;
+        } else {
+            let index = *slot as u8;
+            if count == 1 {
+                self.indices.push(index);
+            } else {
+                self.indices.resize(self.indices.len() + count, index);
+            }
+            self.previous = Some((u32::from_le_bytes([gray, gray, gray, 255]), index));
+        }
+        Some(())
+    }
+
+    #[inline]
+    pub fn extend<const CACHE_PREVIOUS: bool>(
+        &mut self,
+        rgba: [u8; 4],
+        count: usize,
+    ) -> Option<()> {
+        let key = u32::from_le_bytes(rgba);
+        if CACHE_PREVIOUS
+            && let Some((previous, index)) = self.previous
+            && previous == key
+        {
+            self.indices.resize(self.indices.len() + count, index);
+            return Some(());
+        }
+        let mut slot = ((key ^ (key >> 16)).wrapping_mul(0x9e3779b1) >> 23) as usize;
+        let index = loop {
+            let index = self.slots[slot] as usize;
+            if index == u16::MAX as usize {
+                let next = self.len();
+                if next == 256 {
+                    return None;
+                }
+                self.slots[slot] = next as u16;
+                self.keys[next] = key;
+                self.colors.extend_from_slice(&rgba[..3]);
+                self.alpha.push(rgba[3]);
+                break next as u8;
+            }
+            if self.keys[index] == key {
+                break index as u8;
+            }
+            slot = (slot + 1) & 511;
+        };
+        self.indices.resize(self.indices.len() + count, index);
+        if CACHE_PREVIOUS {
+            self.previous = Some((key, index));
+        }
+        Some(())
+    }
+
+    pub fn finish(mut self, width: usize, height: usize) -> Indexed {
+        let depth = match self.len() {
+            1..=2 => BitDepth::One,
+            3..=4 => BitDepth::Two,
+            5..=16 => BitDepth::Four,
+            _ => BitDepth::Eight,
+        };
+        while self.alpha.last() == Some(&255) {
+            self.alpha.pop();
+        }
+        if depth != BitDepth::Eight {
+            let bits = depth as usize;
+            let mut out = 0;
+            for y in 0..height {
+                let row = y * width;
+                for x in (0..width).step_by(8 / bits) {
+                    let mut byte = 0;
+                    for j in 0..(8 / bits).min(width - x) {
+                        byte |= self.indices[row + x + j] << (8 - bits * (j + 1));
+                    }
+                    self.indices[out] = byte;
+                    out += 1;
+                }
+            }
+            self.indices.truncate(out);
+        }
+        Indexed {
+            pixels: self.indices,
+            depth,
+            colors: self.colors,
+            alpha: self.alpha,
+        }
+    }
+}
+
+#[cfg(test)]
+fn try_index(image: &RowImage<'_>) -> Option<Indexed> {
+    if image.depth != BitDepth::Eight
         || image.transparency.is_some()
-        || image.width as usize * (image.height as usize) < 65_536
+        || image.color == ColorType::Indexed
     {
         return None;
     }
-    let w = image.width as usize;
-    let background = image.rows[0][0];
-    if background < 128 || background == 255 {
-        return None;
-    }
-    // Look for light margins and brighter highlights within the page.
-    let mut edges = 0;
-    let mut same = 0;
-    let mut brighter = 0;
-    for y in 0..16 {
-        let row_y = ((2 * y + 1) * u64::from(image.height) / 32) as usize;
-        let row = image.rows[row_y];
-        edges += usize::from(row[0] == background) + usize::from(row[w - 1] == background);
-        for x in 0..16 {
-            let v = row[((2 * x + 1) * u64::from(image.width) / 32) as usize];
-            same += usize::from(v == background);
-            brighter += usize::from(v > background);
-        }
-    }
-    if edges < 24 || same < 32 || brighter < 4 {
-        return None;
-    }
-    let mut present = [false; 256];
-    for &v in image.rows.iter().copied().flatten() {
-        present[v as usize] = true;
-    }
-    let mut colors = vec![background; 3];
-    let mut lut = [0; 256];
-    for v in (0..=255u8).rev() {
-        if v != background && present[v as usize] {
-            lut[v as usize] = (colors.len() / 3) as u8;
-            colors.extend_from_slice(&[v; 3]);
-        }
-    }
-    Some(Indexed {
-        pixels: remap_rows(image.rows, &lut),
-        depth: BitDepth::Eight,
-        colors,
-        alpha: Vec::new(),
-    })
-}
-
-pub(super) fn try_index(image: &RowImage<'_>) -> Option<Indexed> {
-    if image.depth != BitDepth::Eight || image.transparency.is_some() {
-        return None;
-    }
-    let limit = match image.color {
-        ColorType::Grayscale => 16,
-        ColorType::Rgb | ColorType::Rgba => 256,
-        _ => return None,
-    };
     let count = image.width as usize * image.height as usize;
     if count < 256 {
         return None;
     }
-    let mut colors = Vec::new();
-    let mut alpha = Vec::new();
-    let mut indices = Vec::with_capacity(count.min(16384));
-    if image.color == ColorType::Grayscale {
-        let mut lut = [u8::MAX; 256];
-        for row in image.rows {
-            for &gray in *row {
-                let index = &mut lut[usize::from(gray)];
-                if *index == u8::MAX {
-                    let next = colors.len() / 3;
-                    if next == limit {
-                        return None;
-                    }
-                    *index = next as u8;
-                    colors.extend_from_slice(&[gray; 3]);
-                }
-                indices.push(*index);
+    let mut indexed = Some(Indexer::new(count));
+    super::color::visit::<true>(image, |p, _, count| {
+        if let Some(indexer) = &mut indexed {
+            if indexer
+                .extend::<true>(if p[3] == 0 { [0; 4] } else { p }, count)
+                .is_none()
+                || (image.color == ColorType::Grayscale && indexer.len() > 16)
+            {
+                indexed = None;
             }
         }
-    } else {
-        let mut keys = [0u32; 256];
-        let mut slots = [u16::MAX; 512];
-        let mut add = |rgba: [u8; 4]| {
-            let key = u32::from_le_bytes(rgba);
-            let mut slot = ((key ^ (key >> 16)).wrapping_mul(0x9e3779b1) >> 23) as usize;
-            loop {
-                let index = slots[slot] as usize;
-                if index == u16::MAX as usize {
-                    let next = alpha.len();
-                    if next == limit {
-                        return None;
-                    }
-                    slots[slot] = next as u16;
-                    keys[next] = key;
-                    colors.extend_from_slice(&rgba[..3]);
-                    alpha.push(rgba[3]);
-                    return Some(next as u8);
-                }
-                if keys[index] == key {
-                    return Some(index as u8);
-                }
-                slot = (slot + 1) & 511;
-            }
-        };
-        for row in image.rows {
-            match (image.color, image.layout) {
-                (ColorType::Rgb, crate::PixelLayout::Rgbx) => {
-                    for &[r, g, b, _] in row.as_chunks::<4>().0 {
-                        indices.push(add([r, g, b, 255])?);
-                    }
-                }
-                (ColorType::Rgb, _) => {
-                    for run in row.as_chunks::<3>().0.chunk_by(|a, b| a == b) {
-                        let [r, g, b] = run[0];
-                        indices.resize(indices.len() + run.len(), add([r, g, b, 255])?);
-                    }
-                }
-                _ => {
-                    for &rgba in row.as_chunks::<4>().0 {
-                        indices.push(add(if rgba[3] == 0 { [0; 4] } else { rgba })?);
-                    }
-                }
-            }
-        }
-    }
-    let depth = match colors.len() / 3 {
-        1..=2 => BitDepth::One,
-        3..=4 => BitDepth::Two,
-        5..=16 => BitDepth::Four,
-        _ => BitDepth::Eight,
-    };
-    while alpha.last() == Some(&255) {
-        alpha.pop();
-    }
-    if depth != BitDepth::Eight {
-        let bits = depth as usize;
-        let mut out = 0;
-        for y in 0..image.height as usize {
-            let row = y * image.width as usize;
-            for x in (0..image.width as usize).step_by(8 / bits) {
-                let mut byte = 0;
-                for j in 0..(8 / bits).min(image.width as usize - x) {
-                    byte |= indices[row + x + j] << (8 - bits * (j + 1));
-                }
-                indices[out] = byte;
-                out += 1;
-            }
-        }
-        indices.truncate(out);
-    }
-    Some(Indexed {
-        pixels: indices,
-        depth,
-        colors,
-        alpha,
-    })
+        indexed.is_some()
+    });
+    Some(indexed?.finish(image.width as usize, image.height as usize))
 }
 
 #[cfg(test)]
@@ -544,12 +530,16 @@ mod tests {
             palette: None,
             transparency: None,
         };
-        let indexed = try_gray_background(&image).unwrap();
-        assert_eq!(indexed.colors.len(), 768);
-        assert_eq!(&indexed.colors[..3], &[200; 3]);
-        for (&index, &gray) in indexed.pixels.iter().zip(&pixels) {
+        let (info, indexed) = super::super::color::prepare(
+            &image,
+            &super::super::encode::color_transforms(super::super::Level::Extra.into()),
+        );
+        let colors = info.palette.unwrap();
+        assert_eq!(colors.len(), 768);
+        assert_eq!(&colors[..3], &[200; 3]);
+        for (&index, &gray) in indexed.unwrap().iter().zip(&pixels) {
             let offset = usize::from(index) * 3;
-            assert_eq!(indexed.colors[offset..offset + 3], [gray; 3]);
+            assert_eq!(colors[offset..offset + 3], [gray; 3]);
         }
     }
 

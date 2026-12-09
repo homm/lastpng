@@ -1,10 +1,40 @@
 use super::{
-    BitDepth, ColorType, Level, PixelFormat, PixelLayout, RowImage, compress, packed_rows, palette,
-    palette_score, prepare, row_bytes, row_model,
+    BitDepth, ColorType, Level, PixelFormat, PixelLayout, RowImage, color, compress, packed_rows,
+    palette, palette_score, prepare, row_bytes, row_model,
 };
 use std::borrow::Cow;
 use std::error::Error;
 use std::io::Write;
+
+// Choose permissions from the requested level, never an intermediate raster.
+pub(super) fn color_transforms(options: EncoderOptions) -> color::Transforms {
+    // Exact depth reduction, opaque-alpha removal and bilevel packing are
+    // allowed at every level; only the policies below depend on effort.
+    let (index, gray_index, sort_index, sort_new_index, palette_trials) = match options.level {
+        Level::Ultrafast => (false, false, false, false, false),
+        Level::Fast => (true, false, false, false, false),
+        Level::Balance => (true, true, false, false, false),
+        Level::High => (true, true, true, false, false),
+        Level::Extra => (true, true, true, true, false),
+        Level::MaxEffort => (true, true, true, true, true),
+    };
+    let mut transforms = color::Transforms {
+        grayscale: true,
+        index,
+        gray_index,
+        gray_background: sort_new_index,
+        sort_index,
+        sort_new_index,
+        pack_index: index,
+        palette_trials,
+        white_zero: palette_trials,
+        transparency_key: index,
+    };
+    if options.preserve_color_space {
+        transforms.preserve_color_space();
+    }
+    transforms
+}
 
 fn write_chunk(out: &mut impl Write, kind: &[u8; 4], data: &[u8]) -> std::io::Result<()> {
     let mut crc = crc32fast::Hasher::new();
@@ -179,9 +209,9 @@ impl<'a> Encoder<'a> {
     }
 
     fn prepare(source: Input<'a>, options: EncoderOptions) -> Result<Self, Box<dyn Error>> {
-        let (mut info, mut pixels) = prepare(&source.view(), options)?;
-        if !matches!(options.level, Level::Ultrafast)
-            && !options.preserve_color_space
+        let transforms = color_transforms(options);
+        let (mut info, mut pixels) = prepare(&source.view(), &transforms)?;
+        if transforms.pack_index
             && info.color == ColorType::Indexed
             && info.depth == BitDepth::Eight
             && info.palette.as_ref().is_some_and(|p| p.len() <= 48)
@@ -200,8 +230,7 @@ impl<'a> Encoder<'a> {
             ));
             info.depth = depth;
         }
-        if matches!(options.level, Level::MaxEffort)
-            && !options.preserve_color_space
+        if transforms.palette_trials
             && info.depth == BitDepth::Eight
             && (info.color == ColorType::Indexed
                 || (info.color == ColorType::Grayscale && info.transparency.is_none()))
@@ -558,7 +587,7 @@ fn lower_levels_keep_the_existing_palette_preparation() {
             format,
             rows: Cow::Owned(packed_rows(&pixels, height as usize)),
         };
-        let (info, reduced) = prepare(&source.view(), level.into()).unwrap();
+        let (info, reduced) = prepare(&source.view(), &color_transforms(level.into())).unwrap();
         let mut expected = Vec::new();
         Encoder {
             source,
