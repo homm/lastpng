@@ -78,7 +78,7 @@ fn normalize(image: &mut Prepared, encoder: &str) -> bool {
             _ => unreachable!(),
         };
     }
-    if matches!(encoder, "webp" | "qoi")
+    if matches!(encoder, "webp" | "qoi" | "fpng")
         && matches!(
             image.frame.color_type,
             ColorType::Grayscale | ColorType::GrayscaleAlpha

@@ -22,8 +22,10 @@ PRESETS = {
     "jixel": ("fast", "medium", "medium-slow", "slow", "extra-slow"),
     "qoi": ("default",),
     "optipng": tuple(map(str, range(1, 8))),
+    "fpng": ("default", "slower"),
 }
 NON_PNG = ("imagezero", "fnbli", "webp", "avif-aom", "jxl", "jixel", "qoi")
+DEFAULT_ENCODERS = tuple(encoder for encoder in PRESETS if encoder not in (*NON_PNG, "fpng"))
 DEFAULT_PRESETS = {
     **PRESETS,
     "zopflipng": (),

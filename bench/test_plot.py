@@ -312,7 +312,8 @@ class PlotTests(unittest.TestCase):
                     'optipng': ('1', '2'),
                     'oxipng-zopfli': (),
                     'webp': tuple(map(str, range(9))),
-                    'zopflipng': ()}
+                    'zopflipng': (),
+                    'fpng': ('default', 'slower')}
         with tempfile.TemporaryDirectory() as directory:
             database = Path(directory) / 'defaults.sqlite'
             with sqlite3.connect(database) as db:
@@ -330,7 +331,7 @@ class PlotTests(unittest.TestCase):
             expected = {(encoder, preset) for encoder, presets in defaults.items() for preset in presets}
             for selectors in ([], list(defaults)):
                 comparison = plot.load_comparison(database, selectors)
-                selected = expected if selectors else {p for p in expected if p[0] not in plot.NON_PNG}
+                selected = expected if selectors else {p for p in expected if p[0] not in (*plot.NON_PNG, 'fpng')}
                 self.assertEqual({(p.encoder, p.preset) for p in comparison.points}, selected)
                 self.assertEqual(comparison.images, 2)
             for encoder, presets in defaults.items():
@@ -342,7 +343,7 @@ class PlotTests(unittest.TestCase):
                         plot.load_comparison(database, [encoder])
                 comparison = plot.load_comparison(database, [f'{encoder}:all'])
                 self.assertEqual({p.preset for p in comparison.points}, set(plot.PRESETS[encoder]))
-                self.assertEqual(comparison.images, 1)
+                self.assertEqual(comparison.images, 2 if encoder == 'fpng' else 1)
             comparison = plot.load_comparison(database, ['spng-miniz:0', 'spng-ng:0', 'avif-aom:0,6,9',
                                                          'jxl:8,9,10,11', 'oxipng:3,4,5,6', 'webp:9', 'zopflipng:5'])
             self.assertEqual({(p.encoder, p.preset) for p in comparison.points},

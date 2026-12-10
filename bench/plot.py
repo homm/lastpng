@@ -6,7 +6,7 @@ import math
 from pathlib import Path
 import sqlite3
 from statistics import median
-from encoder_selection import DEFAULT_PRESETS, ENCODER_METAVAR, ENCODER_NAMES, NON_PNG, PRESET_HELP, PRESETS, EncoderHelpFormatter, parse_selectors
+from encoder_selection import DEFAULT_ENCODERS, DEFAULT_PRESETS, ENCODER_METAVAR, ENCODER_NAMES, NON_PNG, PRESET_HELP, PRESETS, EncoderHelpFormatter, parse_selectors
 
 
 @dataclass(frozen=True)
@@ -37,7 +37,7 @@ def load_comparison(database, selectors, speed=False, report=False):
             available_presets.setdefault(row[5], []).append(row[6])
         selected = parse_selectors(selectors, available_presets)
         if not selected:
-            selected = dict.fromkeys(encoder for encoder in available_presets if encoder in PRESETS and encoder not in NON_PNG)
+            selected = dict.fromkeys(encoder for encoder in available_presets if encoder in DEFAULT_ENCODERS)
         series = []
         for encoder, presets in selected.items():
             available = [row for row in rows if row[5] == encoder]

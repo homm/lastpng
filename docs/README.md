@@ -8,7 +8,7 @@
 
 uv run ./plot.py m4pro-default.sqlite -o ../docs/m4pro-default.png --encoder lastpng rust-png png-ng png-zlib spng-miniz spng-ng oxipng:0,1,2,3
 uv run ./plot.py m4pro-default.sqlite -o ../docs/m4pro-default-heavy.png --encoder lastpng:4,5,6 oxipng:all optipng zopflipng:default oxipng-zopfli:0,4
-uv run ./plot.py m4pro-default.sqlite -o ../docs/m4pro-default-formats.png --encoder lastpng webp qoi jxl:1,2,3,4,5,6,7,8,9 jixel:all avif-aom:all
+uv run ./plot.py m4pro-default.sqlite -o ../docs/m4pro-default-formats.png --encoder lastpng webp:all qoi jxl:1,2,3,4,5,6,7,8,9 jixel:all avif-aom:all fpng
 uv run ./plot.py m4pro-qoi-benchmark.sqlite -o ../docs/m4pro-qoi-benchmark.png --encoder lastpng png-zlib png-ng:2,3,4,5,6,7,8,9 rust-png oxipng:0,1,2,3 qoi
 ```
 

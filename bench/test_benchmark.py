@@ -269,8 +269,9 @@ class EncoderSelectionTests(unittest.TestCase):
         self.assertIn('{' + ','.join(benchmark.PRESETS) + '}[:PRESET,...]', stderr.getvalue())
 
     def test_defaults_exclude_slow_and_explicit_presets(self):
+        self.assertEqual(benchmark.select_encoders(['fpng']), {'fpng': ('default', 'slower')})
         self.assertEqual(benchmark.select_encoders(None),
-                         {e: p for e, p in benchmark.DEFAULT_PRESETS.items() if e not in benchmark.NON_PNG and p})
+                         {e: p for e, p in benchmark.DEFAULT_PRESETS.items() if e not in (*benchmark.NON_PNG, 'fpng') and p})
         self.assertEqual(benchmark.select_encoders(['avif-aom', 'jxl']),
                          {'avif-aom': ('7', '8', '9'), 'jxl': tuple(map(str, range(1, 8)))})
         self.assertEqual(benchmark.select_encoders(['oxipng', 'oxipng-zopfli', 'webp']),

@@ -22,7 +22,7 @@ import zlib
 from cffi import FFI
 from tqdm import tqdm
 from zlib_ng import zlib_ng
-from encoder_selection import DEFAULT_PRESETS, ENCODER_METAVAR, ENCODER_NAMES, NON_PNG, PRESET_HELP, PRESETS, EncoderHelpFormatter, parse_selectors
+from encoder_selection import DEFAULT_ENCODERS, DEFAULT_PRESETS, ENCODER_METAVAR, ENCODER_NAMES, NON_PNG, PRESET_HELP, PRESETS, EncoderHelpFormatter, parse_selectors
 
 HERE = Path(__file__).resolve().parent
 CORPUS = HERE.parent / "corpus"
@@ -50,7 +50,7 @@ class UnsupportedInput(ValueError):
 
 
 def select_encoders(values):
-    selected = parse_selectors(values or [e for e in PRESETS if e not in NON_PNG])
+    selected = parse_selectors(values or DEFAULT_ENCODERS)
     encoders = {}
     for encoder, presets in selected.items():
         if encoder not in PRESETS:
@@ -639,7 +639,7 @@ def main():
     parser.add_argument("--max-pixels", type=int, help="maximum width times height (inclusive)")
     parser.add_argument("--encoder", nargs="+", action="extend",
                         metavar=ENCODER_METAVAR,
-                        help="select encoders and optional presets (repeatable; default: eight PNG encoders)\n" + PRESET_HELP)
+                        help="select encoders and optional presets (repeatable; default: PNG encoders)\n" + PRESET_HELP)
     parser.add_argument("--overwrite", action="store_true", help="clear entire selected encoder/preset series before measuring")
     parser.add_argument("--resume", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
@@ -693,7 +693,7 @@ def main():
     manifest = args.manifest if args.manifest is not None else CORPUS / "main.jsonl"
     rows = [json.loads(line) for line in manifest.read_text().splitlines()]
     native = {e: ffi.dlopen(str(BIN / f"{'jxl' if e == 'jixel' else e}.{LIB_EXT}"))
-              for e in encoders if e in ("png-zlib", "png-ng", "spng-miniz", "spng-ng", "zopflipng", *NON_PNG)}
+              for e in encoders if e in ("png-zlib", "png-ng", "spng-miniz", "spng-ng", "zopflipng", "fpng", *NON_PNG)}
     adapters = {e: NativeAdapter(ffi, rust, library, e) for e, library in native.items()}
     if "optipng" in encoders:
         instances = [ffi.dlopen(str(BIN / f"optipng-{i + 1}.{LIB_EXT}")) for i in range(args.workers)]

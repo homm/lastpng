@@ -15,7 +15,7 @@ uv sync --project bench --locked
 bash bench/build/build.sh
 uv run --project bench bench/benchmark.py /tmp/lastpng-linux.sqlite \
     --encoder lastpng png-zlib png-ng spng-miniz spng-ng rust-png oxipng oxipng-zopfli:all \
-    optipng zopflipng:all imagezero fnbli webp avif-aom jxl jixel qoi
+    optipng zopflipng:all fpng imagezero fnbli webp avif-aom jxl jixel qoi
 ```
 
 The build includes fNBLI on Linux x86_64; running it requires AVX2. On other architectures, omit `fnbli` from the benchmark command. Check existing `bench/full-amd64.sqlite` or `bench/full-arm64.sqlite` results with `--list` before measuring. Use a separate database for new results.
@@ -52,7 +52,7 @@ python benchmark.py fnbli-amd64.sqlite --encoder fnbli
 
 ## Encoders and selection
 
-`--encoder` accepts multiple names with optional presets, for example `lastpng:1,2,3 webp:5,6`. Omitted, it selects the eight PNG encoders with default presets. Use `all` to select all encoders, including other formats, with their default presets. A name without presets selects all listed levels except those marked explicit; `oxipng-zopfli` and `zopflipng` have no default presets. Use `NAME:all` (for example, `jxl:all` or `avif-aom:all`) to select every supported preset, including explicit levels. Add `:all` to apply this to every named encoder, for example `jxl jixel :all`. Used alone, `:all` is equivalent to `all:all`: both select every listed encoder with every preset. In `plot.py`, these shortcuts use encoders and presets saved in the database, with `all` retaining their default preset selection.
+`--encoder` accepts multiple names with optional presets, for example `lastpng:1,2,3 webp:5,6`. Omitted, it selects the PNG encoders with default presets. Use `all` to select all encoders, including other formats, with their default presets. A name without presets selects all listed levels except those marked explicit; `oxipng-zopfli` and `zopflipng` have no default presets. Use `NAME:all` (for example, `jxl:all` or `avif-aom:all`) to select every supported preset, including explicit levels. Add `:all` to apply this to every named encoder, for example `jxl jixel :all`. Used alone, `:all` is equivalent to `all:all`: both select every listed encoder with every preset. In `plot.py`, these shortcuts use encoders and presets saved in the database, with `all` retaining their default preset selection.
 
 | Encoder | Presets | Settings / limits |
 |---|---|---|
@@ -60,6 +60,7 @@ python benchmark.py fnbli-amd64.sqlite --encoder fnbli
 | png-zlib / png-ng | 1–9 | libpng with zlib / zlib-ng; adaptive filters |
 | spng-miniz / spng-ng | 1–9; explicit 0 | libspng 0.7.4 with miniz 3.1.2 / zlib-ng 2.3.3; default filter selection |
 | rust-png | fastest, fast, 1–5, balanced, 7–8, high | balanced = 6; high = 9 |
+| fpng | default, slower | fpng 1.0.6; RGB/RGBA8 after lossless input expansion; dimensions ≤2²⁴, pixels ≤2³²−1 |
 | oxipng | 0–2; explicit 3–6 | libdeflate; hidden-color optimization enabled |
 | oxipng-zopfli | explicit 0–6 | OxiPNG with Zopfli (15 iterations); hidden-color optimization enabled |
 | optipng | 1–2; explicit 3–7 | OptiPNG 7.9.1; at most eight workers with isolated native instances; file-to-file timing |
@@ -71,6 +72,8 @@ python benchmark.py fnbli-amd64.sqlite --encoder fnbli
 | jxl | 1–7; explicit 8–11 | Lossless JPEG XL; higher effort is slower; supports 16-bit samples |
 | jixel | fast, medium; explicit medium-slow, slow, extra-slow | jixel 0.5.14 lossless JPEG XL; one thread; supports 16-bit samples; verified with libjxl |
 | qoi | default | Fewer than 400 million pixels |
+
+fpng is excluded from the default encoder selection in benchmarks and plots. Select it with `--encoder fpng`; `all` also includes it.
 
 Filter images with `--min-pixels` and `--max-pixels`: both are inclusive bounds on width times height. The minimum defaults to zero; there is no upper bound by default. Input conversion and eligibility follow the policy below.
 
@@ -92,7 +95,8 @@ L1–4 use 4 workers; L5–6 use 8 workers. `DB=PATH` passes an explicit databas
 
 Rust `png` decodes all inputs. Lossless conversion is allowed when the target codec has tools for that kind of image.
 
-- PNG encoders receive original rows and metadata. ZopfliPNG receives original PNG bytes and decodes them inside its API.
+- PNG encoders except fpng receive original rows and metadata. ZopfliPNG receives original PNG bytes and decodes them inside its API.
+- fpng expands grayscale, palettes and `tRNS` to RGB/RGBA8 outside the timer; Adam7 inputs are decoded before timing. Opaque alpha may be removed. All 16-bit sources are unsupported. Output is noninterlaced RGB/RGBA8, verified with Rust `png`.
 - WebP and QOI expand grayscale and palettes to RGB/RGBA, using their color-correlation and indexing tools.
 - AVIF and JPEG XL retain grayscale and expand palettes, using monochrome and palette coding tools. AVIF expands low-depth grayscale to 8 bits. JPEG XL retains its depth.
 - jixel retains grayscale and 16-bit samples; low-depth grayscale is expanded to 8 bits. Palettes and `tRNS` are expanded. Its 16-bit byte-order conversion is included in encoding time.

@@ -19,14 +19,25 @@ class NativeFormatTests(unittest.TestCase):
         self.ffi = FFI()
         self.rust = benchmark.load_rust(self.ffi)
 
-    def png(self, color, depth, pixels, width=1, palette=None, transparency=None, height=1):
-        chunks = [(b'IHDR', struct.pack('>IIBBBBB', width, height, depth, color, 0, 0, 0))]
+    def png(self, color, depth, pixels, width=1, palette=None, transparency=None, height=1, interlace=0):
+        chunks = [(b'IHDR', struct.pack('>IIBBBBB', width, height, depth, color, 0, 0, interlace))]
         if palette is not None:
             chunks.append((b'PLTE', palette))
         if transparency is not None:
             chunks.append((b'tRNS', transparency))
         stride = len(pixels) // height
         rows = b''.join(b'\0' + pixels[y * stride:(y + 1) * stride] for y in range(height))
+        if interlace:
+            assert depth == 8
+            channels = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}[color]
+            rows = b''
+            for x0, y0, dx, dy in ((0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8),
+                                   (2, 0, 4, 4), (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2)):
+                if x0 < width:
+                    for y in range(y0, height, dy):
+                        rows += b'\0' + b''.join(pixels[(y * width + x) * channels:
+                                                       (y * width + x + 1) * channels]
+                                                 for x in range(x0, width, dx))
         chunks.extend([(b'IDAT', zlib.compress(rows)), (b'IEND', b'')])
         self.serial += 1
         path = self.directory / f'{self.serial}.png'
@@ -41,6 +52,10 @@ class NativeFormatTests(unittest.TestCase):
             self.skipTest(f'build the {name} adapter first')
         library = self.ffi.dlopen(str(adapter))
         codec = benchmark.NativeAdapter(self.ffi, self.rust, library, name)
+        verify = codec.verify
+        if name == 'fpng':
+            self.ffi.cdef('long long verify_png_bytes(const char*,const unsigned char*,size_t);')
+            verify = lambda source, data: min(0, self.rust.verify_png_bytes(source, self.ffi.from_buffer(data), len(data)))
         rgba = bytes([11, 22, 33, 0, 254, 127, 1, 123])
         source = self.png(6, 8, rgba, width=2)
         exact16 = self.png(6, 16, b''.join(bytes([x, x]) for x in rgba), width=2)
@@ -93,11 +108,11 @@ class NativeFormatTests(unittest.TestCase):
                     self.assertGreaterEqual(ns, 0)
                     if name == 'qoi' and path in (source, opaque):
                         self.assertEqual(bytes(data)[12], 4 if path == source else 3)
-                    self.assertEqual(codec.verify(reference, data), 0)
+                    self.assertEqual(verify(reference, data), 0)
                     if path == source:
-                        self.assertLess(codec.verify(changed, data), 0)
-                        self.assertLess(codec.verify(different_shape, data), 0)
-                        self.assertLess(codec.verify(source, data[:1]), 0)
+                        self.assertLess(verify(changed, data), 0)
+                        self.assertLess(verify(different_shape, data), 0)
+                        self.assertLess(verify(source, data[:1]), 0)
         for path in unsupported:
             with self.assertRaises(benchmark.UnsupportedInput):
                 codec.encode(presets[0], path)
@@ -110,6 +125,45 @@ class NativeFormatTests(unittest.TestCase):
 
     def test_qoi_lossless_and_unsupported_samples(self):
         self.check_encoder('qoi', ('default',))
+
+    def test_fpng_lossless_formats_and_unsupported_16bit_at_both_presets(self):
+        self.check_encoder('fpng', ('default', 'slower'))
+
+    def test_fpng_packed_palette_and_adam7_inputs(self):
+        library = self.ffi.dlopen(str(benchmark.BIN / f'fpng.{benchmark.LIB_EXT}'))
+        codec = benchmark.NativeAdapter(self.ffi, self.rust, library, 'fpng')
+        self.ffi.cdef('long long verify_png_bytes(const char*,const unsigned char*,size_t);')
+        cases = []
+        for depth in (1, 2, 4, 8):
+            width, height = 17, 5
+            stride = (width * depth + 7) // 8
+            pixels = bytes((i * 71 + i // 13) % 256 for i in range(stride * height))
+            palette = bytes(channel for i in range(1 << depth) for channel in (i, 255 - i, i))
+            cases.append(self.png(3, depth, pixels, width=width, height=height,
+                                  palette=palette, transparency=bytes(range(1 << depth))))
+        for color, channels in ((0, 1), (2, 3), (3, 1), (4, 2), (6, 4)):
+            pixels = bytes((i * 71 + i // 13) % 256 for i in range(17 * 19 * channels))
+            palette = bytes(channel for i in range(256) for channel in (i, 255 - i, i)) if color == 3 else None
+            cases.append(self.png(color, 8, pixels, width=17, height=19, palette=palette, interlace=1))
+        for preset in ('default', 'slower'):
+            for source in cases:
+                with self.subTest(preset=preset, source=source):
+                    ns, data = codec.encode(preset, source)
+                    self.assertGreaterEqual(ns, 0)
+                    self.assertGreaterEqual(self.rust.verify_png_bytes(source, self.ffi.from_buffer(data), len(data)), 0)
+                    color, depth, interlace = benchmark.structure(bytes(data))[2:5]
+                    self.assertIn(color, (2, 6))
+                    self.assertEqual((depth, interlace), (8, 0))
+        for color, channels in ((0, 1), (2, 3), (4, 2), (6, 4)):
+            source = self.png(color, 16, b'\x12\x34' * channels)
+            with self.subTest(color=color), self.assertRaises(benchmark.UnsupportedInput):
+                codec.encode('default', source)
+        for width, height in (((1 << 24) + 1, 1), (1, (1 << 24) + 1), (65536, 65536)):
+            image = self.ffi.new('ImageView*', dict(width=width, height=height, depth=8, color=2))
+            data, size, owner = self.ffi.new('const unsigned char**'), self.ffi.new('size_t*'), self.ffi.new('void**')
+            with self.subTest(width=width, height=height):
+                self.assertEqual(library.encode_native(b'default', image, data, size, owner), -2)
+                self.assertEqual(owner[0], self.ffi.NULL)
 
     def test_fnbli_lossless_scalar_and_avx2_images_and_unsupported_inputs(self):
         adapter = benchmark.BIN / f'fnbli.{benchmark.LIB_EXT}'
@@ -230,7 +284,7 @@ class NativeFormatTests(unittest.TestCase):
 
     def test_preparation_preserves_sample_depth_and_removes_opaque_alpha(self):
         source = self.png(6, 16, bytes([17, 17, 34, 34, 51, 51, 255, 255]))
-        for name in ('jxl', 'jixel', 'webp', 'avif-aom', 'qoi', 'imagezero', 'fnbli'):
+        for name in ('jxl', 'jixel', 'webp', 'avif-aom', 'qoi', 'imagezero', 'fnbli', 'fpng'):
             owner, view, error = self.ffi.new('void**'), self.ffi.new('ImageView*'), self.ffi.new('char[1501]')
             result = self.rust.prepare_native_source(name.encode(), source, owner, view, error, len(error))
             if name in ('jxl', 'jixel'):
