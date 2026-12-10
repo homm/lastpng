@@ -14,6 +14,15 @@ let compressed = encoder.finish()?;
 
 For a single slice, use `compress(input, level, options)`.
 
+For x86-64 builds, we recommend `x86-64-v2`. Set this in your application's `.cargo/config.toml`:
+
+```toml
+[target.'cfg(target_arch = "x86_64")']
+rustflags = ["-C", "target-cpu=x86-64-v2"]
+```
+
+This setting applies to the application and its Rust dependencies. Applications using the crate through crates.io choose their own build settings. ARM64 builds are unaffected.
+
 Pass up to four backward byte offsets in `Options::extra_distances`. All levels except Ultrafast consider the supplied hints. Zeros, duplicates and offsets beyond the 32 KiB window are ignored.
 
 ## Internal API
@@ -22,5 +31,5 @@ The optional `internals` feature exposes row compression probes (`BandProbe`, `T
 
 ```toml
 [dependencies]
-lastpng-deflate = { version = "=0.1.0", features = ["internals"] }
+lastpng-deflate = { version = "=0.4.0", features = ["internals"] }
 ```

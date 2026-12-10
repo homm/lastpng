@@ -1,8 +1,10 @@
 """Benchmark image encoders on the PNG corpus manifest."""
 import argparse
+from contextlib import nullcontext
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import fcntl
 import json
+import math
 import os
 from pathlib import Path
 import platform
@@ -14,12 +16,13 @@ import struct
 import subprocess
 import sys
 import threading
+from tempfile import TemporaryDirectory
 from time import monotonic, time_ns
 import zlib
 from cffi import FFI
 from tqdm import tqdm
 from zlib_ng import zlib_ng
-from encoder_selection import DEFAULT_PRESETS, ENCODER_METAVAR, NON_PNG, PRESET_HELP, PRESETS, EncoderHelpFormatter, parse_selectors
+from encoder_selection import DEFAULT_PRESETS, ENCODER_METAVAR, ENCODER_NAMES, NON_PNG, PRESET_HELP, PRESETS, EncoderHelpFormatter, parse_selectors
 
 HERE = Path(__file__).resolve().parent
 CORPUS = HERE.parent / "corpus"
@@ -54,7 +57,8 @@ def select_encoders(values):
             raise ValueError(f"unknown encoder: {encoder}; choose from {', '.join(PRESETS)}")
         available = PRESETS[encoder]
         if presets is None:
-            encoders[encoder] = DEFAULT_PRESETS[encoder]
+            if DEFAULT_PRESETS[encoder]:
+                encoders[encoder] = DEFAULT_PRESETS[encoder]
         else:
             missing = presets.difference(available)
             if missing:
@@ -81,6 +85,7 @@ NATIVE_CDEF = """
     long long encode_native(const char *, const ImageView *, const unsigned char **, size_t *, void **);
     long long verify_native(const ImageView *, const unsigned char *, size_t);
     void free_native(void *);
+    long long encode_optipng(const char *, const char *, const char *);
 """
 
 
@@ -274,8 +279,8 @@ def list_series(db, database, external_corpus=None, manifest=None):
         environment = (series['corpus'], series['os'], series['arch'], series['cpu'])
         groups.setdefault(environment, []).append([
             f"{series['encoder']}:{series['preset']}", f"{ok} {ok + unsupported} {total}",
-            ok, unsupported, errors, missing, series['workers'], series['version'],
             '+' if series['preset'] in DEFAULT_PRESETS.get(series['encoder'], ()) else '',
+            series['workers'], series['version'],
         ])
         if errors or missing:
             incomplete.append((environment, series))
@@ -291,8 +296,7 @@ def list_series(db, database, external_corpus=None, manifest=None):
             print(f"{name} {run} {workload} {workers} workers: {start:.1f} -> {delta}")
     for (corpus, operating_system, arch, cpu), rows in groups.items():
         print(f"\n{corpus} | {operating_system}/{arch} | {cpu}")
-        table = [["Encoder:preset", "OK Done total", "OK", "Unsupported", "Errors", "Missing",
-                  "Workers", "Version", "Default"],
+        table = [["Encoder:preset", "OK Done total", "Default", "Workers", "Version"],
                  *[[str(value) if value is not None else "?" for value in row] for row in rows]]
         widths = [max(map(len, column)) for column in zip(*table)]
         for row in table:
@@ -315,6 +319,35 @@ def list_series(db, database, external_corpus=None, manifest=None):
         corpus_args += ['--manifest', str(manifest)] if manifest is not None else []
         print(shlex.join(['python', sys.argv[0], str(database), *corpus_args, '--encoder', selector,
                           '--workers', str(series['workers'])]))
+
+
+def print_table(database, selectors):
+    from plot import load_comparison
+
+    comparison = load_comparison(database, selectors or [])
+    points = sorted(comparison.points, key=lambda point: point.megabytes, reverse=True)
+    with sqlite3.connect(database.resolve().as_uri() + '?mode=ro', uri=True) as db:
+        counts = {(encoder, preset): count for encoder, preset, count in db.execute('''
+            SELECT s.encoder,s.preset,count(*) FROM measurements m
+            JOIN benchmark_series s ON s.id=m.series_id WHERE m.status='ok'
+            GROUP BY s.encoder,s.preset''')}
+    show_ok = len({counts[point.encoder, point.preset] for point in points}) > 1
+    table = [['Encoder', 'Preset', 'time, s', 'size, MB'] + (['ok'] if show_ok else [])]
+    for point in points:
+        row = [ENCODER_NAMES.get(point.encoder, point.encoder), point.preset]
+        for value, digits in ((point.seconds, 3), (point.megabytes, 4)):
+            decimals = max(0, digits - 1 - math.floor(math.log10(value)))
+            row.append(f'{value:.{decimals}f}')
+        if show_ok:
+            row.append(str(counts[point.encoder, point.preset]))
+        table.append(row)
+    widths = [max(3, *map(len, column)) for column in zip(*table)]
+    for index, row in enumerate(table):
+        print('| ' + ' | '.join(value.rjust(width) if i >= 2 else value.ljust(width)
+                               for i, (value, width) in enumerate(zip(row, widths))) + ' |')
+        if index == 0:
+            print('| ' + ' | '.join('-' * (width - 1) + ':' if i >= 2 else '-' * width
+                                   for i, width in enumerate(widths)) + ' |')
 
 
 def measurement_batches(jobs):
@@ -432,12 +465,6 @@ def prepare_series(db, selected, overwrite):
     return ids
 
 
-def pixel_bytes(row):
-    channels = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}[row["color_type"]]
-    row_bytes = (row["width"] * channels * row["depth"] + 7) // 8
-    return row_bytes * row["height"]
-
-
 def migrate_filters(db):
     columns = {row[1] for row in db.execute("PRAGMA table_info(measurements)")}
     if "filters" not in columns:
@@ -492,6 +519,32 @@ def structure(data, inflate=None):
     if offset != len(raw) or max(filters) > 4:
         raise ValueError("invalid scanline structure")
     return len(data), len(idat), color, depth, adam7, filters
+
+
+def repack_idat(data):
+    chunks = []
+    idat = []
+    offset = 8
+    while offset < len(data):
+        size, tag = struct.unpack_from(">I4s", data, offset)
+        chunk = data[offset:offset + size + 12]
+        chunks.append((tag, chunk))
+        if tag == b"IDAT":
+            idat.append(chunk[8:-4])
+        offset += size + 12
+    # Repair the zlib wrapper without changing the decoded PNG scanlines.
+    compressed = zlib.compress(zlib.decompress(b"".join(idat)[2:], -zlib.MAX_WBITS))
+    replacement = struct.pack(">I", len(compressed)) + b"IDAT" + compressed
+    replacement += struct.pack(">I", zlib.crc32(replacement[4:]))
+    output = [data[:8]]
+    for tag, chunk in chunks:
+        if tag == b"IDAT":
+            if replacement:
+                output.append(replacement)
+                replacement = b""
+        else:
+            output.append(chunk)
+    return b"".join(output)
 
 
 def run_one(job, verify_output, encode_image, stopped):
@@ -569,27 +622,41 @@ def record_linkage(db, ffi, encoders):
 def main():
     global CORPUS
     parser = argparse.ArgumentParser(formatter_class=EncoderHelpFormatter)
-    parser.add_argument("database", type=Path)
+    arch = platform.machine()
+    arch = {"x86_64": "amd64", "aarch64": "arm64"}.get(arch, arch)
+    default_database = HERE / f"iteration-{arch}.sqlite"
+    parser.add_argument("database", type=Path, nargs="?", default=default_database,
+                        help=f"result database (default: {default_database.name})")
     parser.add_argument("--corpus", type=Path, help="external corpus directory (requires --corpus-id)")
     parser.add_argument("--manifest", type=Path, help="image manifest path (default: main.jsonl in the corpus directory)")
     parser.add_argument("--corpus-id", help="immutable external corpus identifier (requires --corpus)")
-    parser.add_argument("--list", action="store_true", help="list saved series and commands to resume incomplete measurements without modifying the database")
+    reports = parser.add_mutually_exclusive_group()
+    reports.add_argument("--list", action="store_true", help="list saved series and commands to resume incomplete measurements without modifying the database")
+    reports.add_argument("--table", action="store_true", help="show selected series on shared successful files, sorted by decreasing output size, without modifying the database")
     parser.add_argument("--linkage-only", action="store_true", help="record libpng adapter dependencies without measuring images")
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--min-pixels", type=int, default=0, help="minimum width times height (inclusive)")
-    parser.add_argument("--raw-bytes-below", type=int, help="only measure inputs with fewer packed pixel bytes")
+    parser.add_argument("--max-pixels", type=int, help="maximum width times height (inclusive)")
     parser.add_argument("--encoder", nargs="+", action="extend",
                         metavar=ENCODER_METAVAR,
-                        help="select encoders and optional presets (repeatable; default: nine PNG encoders)\n" + PRESET_HELP)
+                        help="select encoders and optional presets (repeatable; default: eight PNG encoders)\n" + PRESET_HELP)
     parser.add_argument("--overwrite", action="store_true", help="clear entire selected encoder/preset series before measuring")
     parser.add_argument("--resume", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.workers < 1:
         parser.error("use a positive worker count")
+    if args.min_pixels < 0 or (args.max_pixels is not None and args.max_pixels < 0):
+        parser.error("pixel limits must be nonnegative")
     if (args.corpus is None) != (args.corpus_id is None):
         parser.error("use --corpus and --corpus-id together")
     if args.corpus is not None:
         CORPUS = args.corpus.resolve()
+    if args.table:
+        try:
+            print_table(args.database, args.encoder)
+        except (sqlite3.Error, ValueError) as exc:
+            parser.error(str(exc))
+        return
     if args.list:
         try:
             with sqlite3.connect(args.database.resolve().as_uri() + '?mode=ro', uri=True) as db:
@@ -602,6 +669,8 @@ def main():
         encoders = select_encoders(args.encoder)
     except ValueError as exc:
         parser.error(str(exc))
+    if "optipng" in encoders and args.workers > 8:
+        parser.error("OptiPNG has eight isolated native instances; use at most eight workers when selecting optipng")
     ffi = FFI()
     if args.linkage_only:
         adapters = {name: ffi.dlopen(str(BIN / f"{name}.{LIB_EXT}")) for name in ("png-zlib", "png-ng")}
@@ -621,13 +690,16 @@ def main():
                     raise ValueError("cannot decode reference PNG")
             return rust.verify_reference(worker.reference, ffi.from_buffer(data), len(data))
         return rust.verify_png_bytes(source, ffi.from_buffer(data), len(data))
-    if args.min_pixels < 0 or (args.raw_bytes_below is not None and args.raw_bytes_below <= 0):
-        parser.error("image limits require a nonnegative pixel minimum and a positive byte limit")
     manifest = args.manifest if args.manifest is not None else CORPUS / "main.jsonl"
     rows = [json.loads(line) for line in manifest.read_text().splitlines()]
     native = {e: ffi.dlopen(str(BIN / f"{'jxl' if e == 'jixel' else e}.{LIB_EXT}"))
               for e in encoders if e in ("png-zlib", "png-ng", "spng-miniz", "spng-ng", "zopflipng", *NON_PNG)}
     adapters = {e: NativeAdapter(ffi, rust, library, e) for e, library in native.items()}
+    if "optipng" in encoders:
+        instances = [ffi.dlopen(str(BIN / f"optipng-{i + 1}.{LIB_EXT}")) for i in range(args.workers)]
+        native["optipng"] = instances[0]
+        opt_instances = iter(instances)
+        opt_lock = threading.Lock()
     ffi.cdef("const char *encoder_version(const char *);")
     worker = threading.local()
     rust_encoders = ("rust-png", "oxipng", "oxipng-zopfli", "lastpng")
@@ -645,6 +717,19 @@ def main():
             raise ValueError("invalid IDAT stream or inflated length")
         return raw
     def encode_image(encoder, preset, source):
+        if encoder == "optipng":
+            if not hasattr(worker, "optipng"):
+                with opt_lock:
+                    worker.optipng = next(opt_instances)
+            dest = Path(tmp) / f"{threading.get_ident()}.png"
+            ns = worker.optipng.encode_optipng(preset.encode(), source, os.fsencode(dest))
+            if ns == -3:
+                repaired = Path(tmp) / f"{threading.get_ident()}-input.png"
+                repaired.write_bytes(repack_idat(Path(os.fsdecode(source)).read_bytes()))
+                ns = worker.optipng.encode_optipng(preset.encode(), os.fsencode(repaired), os.fsencode(dest))
+            if ns < 0:
+                raise ValueError("optipng encoding failed")
+            return ns, dest.read_bytes()
         if encoder in rust_encoders:
             error = ffi.new("char[1501]")
             output = ffi.new("unsigned char **")
@@ -673,7 +758,7 @@ def main():
                        workers=args.workers, repeats=2, repeat_max_mb=None,
                        rustc=subprocess.check_output(["rustc","-V"], text=True).strip())
     profiles = [(e, ffi.string((native[e] if e in native and e != 'jixel' else rust).encoder_version(e.encode())).decode(),
-                 {"zopflipng": "png-memory-to-png", "imagezero": "pixels-to-iz", "fnbli": "pixels-to-fnbli",
+                 {"optipng": "file-to-file", "zopflipng": "png-memory-to-png", "imagezero": "pixels-to-iz", "fnbli": "pixels-to-fnbli",
                   "webp": "pixels-to-webp", "avif-aom": "pixels-to-avif",
                   "jxl": "pixels-to-jxl", "jixel": "pixels-to-jxl", "qoi": "pixels-to-qoi"}.get(e, "pixels-to-png"))
                 for e in encoders]
@@ -688,7 +773,7 @@ def main():
     db = sqlite3.connect(args.database)
     db.execute("PRAGMA foreign_keys=ON")
     selected_rows = [r for r in rows if r["width"] * r["height"] >= args.min_pixels
-                     and (args.raw_bytes_below is None or pixel_bytes(r) < args.raw_bytes_below)]
+                     and (args.max_pixels is None or r["width"] * r["height"] <= args.max_pixels)]
     complete_keys = set()
     try:
         saved = read_series(db)
@@ -752,7 +837,8 @@ def main():
             if worker.reference != ffi.NULL:
                 rust.free_reference(worker.reference)
     worker.scratch = bytearray()
-    with (ThreadPoolExecutor(args.workers) as pool,
+    with ((TemporaryDirectory(prefix="lastpng-optipng-") if "optipng" in encoders else nullcontext()) as tmp,
+          ThreadPoolExecutor(args.workers) as pool,
           tqdm(total=complete + len(jobs), initial=complete, unit="obs",
                desc="Measurements", smoothing=0.03) as progress):
         if jobs:

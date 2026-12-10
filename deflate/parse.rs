@@ -173,7 +173,7 @@ enum Pricing<'a> {
     Mixed,
 }
 
-fn price<const FLAT: bool>(
+fn price<const FLAT: bool, const DENSE: bool>(
     raw: &[u8],
     matches: &[Match],
     extra: Option<&[Match]>,
@@ -188,7 +188,7 @@ fn price<const FLAT: bool>(
     unsafe {
         match super::x86::backend() {
             super::x86::Backend::Avx2 => {
-                return price_avx2::<FLAT>(
+                return price_avx2::<FLAT, DENSE>(
                     raw,
                     matches,
                     extra,
@@ -199,8 +199,8 @@ fn price<const FLAT: bool>(
                     initial,
                 );
             }
-            super::x86::Backend::Sse41 => {
-                return price_sse41::<FLAT>(
+            super::x86::Backend::Sse41 if !cfg!(target_feature = "sse4.1") => {
+                return price_sse41::<FLAT, DENSE>(
                     raw,
                     matches,
                     extra,
@@ -211,10 +211,10 @@ fn price<const FLAT: bool>(
                     initial,
                 );
             }
-            super::x86::Backend::Scalar => {}
+            _ => {}
         }
     }
-    price_inner::<FLAT>(
+    price_inner::<FLAT, DENSE, false>(
         raw,
         matches,
         extra,
@@ -228,7 +228,7 @@ fn price<const FLAT: bool>(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn price_avx2<const FLAT: bool>(
+unsafe fn price_avx2<const FLAT: bool, const DENSE: bool>(
     raw: &[u8],
     matches: &[Match],
     extra: Option<&[Match]>,
@@ -238,7 +238,7 @@ unsafe fn price_avx2<const FLAT: bool>(
     prior: f64,
     initial: u32,
 ) -> Vec<Token> {
-    price_inner::<FLAT>(
+    price_inner::<FLAT, DENSE, true>(
         raw,
         matches,
         extra,
@@ -252,7 +252,7 @@ unsafe fn price_avx2<const FLAT: bool>(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "sse4.1")]
-unsafe fn price_sse41<const FLAT: bool>(
+unsafe fn price_sse41<const FLAT: bool, const DENSE: bool>(
     raw: &[u8],
     matches: &[Match],
     extra: Option<&[Match]>,
@@ -262,7 +262,7 @@ unsafe fn price_sse41<const FLAT: bool>(
     prior: f64,
     initial: u32,
 ) -> Vec<Token> {
-    price_inner::<FLAT>(
+    price_inner::<FLAT, DENSE, false>(
         raw,
         matches,
         extra,
@@ -274,8 +274,80 @@ unsafe fn price_sse41<const FLAT: bool>(
     )
 }
 
+// Short ranges fit in two overlapping groups of four. Lengths below
+// three have infinite cost and remain excluded after saturating addition.
+// For longer ranges, the first eight and complete groups from the right
+// cover every length. Any overlap leaves the minimum unchanged.
 #[inline(always)]
-fn price_inner<const FLAT: bool>(
+fn minimum_match_cost<const AVX2: bool>(
+    length: &[u32; 259],
+    suffix: &[u32],
+    limit: usize,
+    overlap: bool,
+) -> u32 {
+    #[cfg(target_arch = "x86_64")]
+    if AVX2 && limit >= 18 {
+        use std::arch::x86_64::*;
+        // SAFETY: AVX2=true is only used by the AVX2 pricing specialization.
+        // Each load covers eight valid costs; the final load overlaps the tail.
+        unsafe {
+            let mut best = _mm256_set1_epi32(-1);
+            let mut at = 3;
+            while at + 8 <= limit + 1 {
+                let a = _mm256_lddqu_si256(length.as_ptr().add(at).cast());
+                let b = _mm256_lddqu_si256(suffix.as_ptr().add(at).cast());
+                best = _mm256_min_epu32(best, _mm256_add_epi32(a, b));
+                at += 8;
+            }
+            let a = _mm256_lddqu_si256(length.as_ptr().add(limit - 7).cast());
+            let b = _mm256_lddqu_si256(suffix.as_ptr().add(limit - 7).cast());
+            best = _mm256_min_epu32(best, _mm256_add_epi32(a, b));
+            let low = _mm_min_epu32(
+                _mm256_castsi256_si128(best),
+                _mm256_extracti128_si256::<1>(best),
+            );
+            let low = _mm_min_epu32(low, _mm_shuffle_epi32::<0x4e>(low));
+            return _mm_cvtsi128_si32(_mm_min_epu32(low, _mm_shuffle_epi32::<0xb1>(low))) as u32;
+        }
+    }
+    if !overlap {
+        return length[3..=limit]
+            .iter()
+            .zip(&suffix[3..=limit])
+            .map(|(l, s)| l + s)
+            .min()
+            .unwrap();
+    }
+    let length = &length[..=limit];
+    let suffix = &suffix[..=limit];
+    if limit <= 10 {
+        let last = limit - 3;
+        let first = last.min(3);
+        let mut best = u32::MAX;
+        for j in 0..4 {
+            best = best
+                .min(length[first + j].saturating_add(suffix[first + j]))
+                .min(length[last + j].saturating_add(suffix[last + j]));
+        }
+        return best;
+    }
+    let mut best = [u32::MAX; 8];
+    for j in 0..8 {
+        best[j] = length[3 + j] + suffix[3 + j];
+    }
+    for (a, b) in length[3..]
+        .rchunks_exact(8)
+        .zip(suffix[3..].rchunks_exact(8))
+    {
+        for j in 0..8 {
+            best[j] = best[j].min(a[j] + b[j]);
+        }
+    }
+    best.into_iter().min().unwrap()
+}
+
+#[inline(always)]
+fn price_inner<const FLAT: bool, const DENSE: bool, const AVX2: bool>(
     raw: &[u8],
     matches: &[Match],
     extra: Option<&[Match]>,
@@ -347,7 +419,8 @@ fn price_inner<const FLAT: bool>(
         .enumerate()
         .map(|(i, &n)| cost(n, dt, &dd, i) + u32::from(DISTANCE_EXTRA[i]) * 256)
         .collect();
-    let mut length_cost = [0; 259];
+    let overlap = DENSE || !FLAT;
+    let mut length_cost = [u32::MAX; 259];
     for len in 3..=258 {
         let slot = length_slot(len as u16);
         length_cost[len] = literal_cost[257 + slot] + u32::from(LENGTH_EXTRA[slot]) * 256;
@@ -377,20 +450,39 @@ fn price_inner<const FLAT: bool>(
         let mut best = literal_cost[raw[at] as usize] + costs[at + 1];
         let mut priced = 2;
         let mut long_limit = 0;
+        let mut long_minimum = 0;
         let others = alternatives.map_or(&[][..], |(items, offsets)| {
             &items[offsets[at]..offsets[at + 1]]
         });
-        let (m, near) = if FLAT {
+        let implicit =
+            DENSE && matches[at].len == 258 && matches[at].distance == 1 && others.is_empty();
+        let (m, near) = if implicit {
+            (matches[at], Match::default())
+        } else if FLAT {
             (others.last().copied().unwrap_or_default(), Match::default())
         } else {
             (matches[at], extra.map_or(Match::default(), |m| m[at]))
         };
+        // Search stores every full zero run at distance one implicitly.
+        // A local block boundary can still shorten its available match.
+        if implicit && at + 258 <= raw.len() {
+            let cost = length_cost[258] + distance_cost[0] + costs[at + 258];
+            if cost <= best {
+                best = cost;
+                chosen[at] = Match {
+                    len: 258,
+                    distance: 1,
+                };
+            }
+            costs[at] = best;
+            continue;
+        }
         if m.len == 0 && near.len == 0 && others.is_empty() {
             costs[at] = best;
             // Skipped match searches leave runs of literal-only positions.
             if FLAT && let Some((_, offsets)) = alternatives {
                 let end = offsets[at];
-                while at != 0 && offsets[at - 1] == end {
+                while at != 0 && offsets[at - 1] == end && !(DENSE && matches[at - 1].len != 0) {
                     at -= 1;
                     best += literal_cost[raw[at] as usize];
                     costs[at] = best;
@@ -411,29 +503,16 @@ fn price_inner<const FLAT: bool>(
         // prefix table. Keep the longest length on ties, as below.
         let same = |other: Match| other.len == m.len && other.distance == m.distance;
         let limit = usize::from(m.len).min(raw.len() - at);
-        if (3..48).contains(&limit)
+        if limit >= 3
             && (near.len == 0 || same(near))
             && (others.is_empty() || others.len() == 1 && same(others[0]))
         {
-            let mut min = u32::MAX;
-            let mut length = 0;
-            for (i, (&length_bits, &suffix)) in length_cost[3..=limit]
-                .iter()
-                .zip(&costs[at + 3..=at + limit])
-                .enumerate()
-            {
-                let n = i + 3;
-                let cost = length_bits + suffix;
-                if cost <= min {
-                    min = cost;
-                    length = n;
-                }
-            }
+            let min = minimum_match_cost::<AVX2>(&length_cost, &costs[at..], limit, overlap);
             let cost = min + distance_bits_for(m.distance);
             if cost <= best {
                 best = cost;
                 chosen[at] = Match {
-                    len: length as u16,
+                    len: limit as u16,
                     distance: m.distance,
                 };
             }
@@ -458,31 +537,31 @@ fn price_inner<const FLAT: bool>(
                 continue;
             }
             covered = (limit, distance_bits);
-            if limit >= 48 {
+            let minimum = if overlap || limit >= 48 {
                 // A reduction over independent sums can be vectorized. Keep
-                // the longest length on ties, as in the short prefix scan.
+                // the longest length on ties during traceback.
                 if limit != long_limit {
-                    let sums = length_cost[3..=limit]
-                        .iter()
-                        .zip(&costs[at + 3..=at + limit])
-                        .map(|(length, suffix)| length + suffix);
-                    let min = sums.min().unwrap();
-                    prefix[limit] = min;
+                    long_minimum =
+                        minimum_match_cost::<AVX2>(&length_cost, &costs[at..], limit, overlap);
                     long_limit = limit;
                 }
-            } else if priced < limit {
-                let start = priced + 1;
-                for ((&length, &suffix), slot) in length_cost[start..=limit]
-                    .iter()
-                    .zip(&costs[at + start..=at + limit])
-                    .zip(&mut prefix[start..=limit])
-                {
-                    cheapest = cheapest.min(length + suffix);
-                    *slot = cheapest;
+                long_minimum
+            } else {
+                if priced < limit {
+                    let start = priced + 1;
+                    for ((&length, &suffix), slot) in length_cost[start..=limit]
+                        .iter()
+                        .zip(&costs[at + start..=at + limit])
+                        .zip(&mut prefix[start..=limit])
+                    {
+                        cheapest = cheapest.min(length + suffix);
+                        *slot = cheapest;
+                    }
+                    priced = limit;
                 }
-                priced = limit;
-            }
-            let cost = prefix[limit] + distance_bits;
+                prefix[limit]
+            };
+            let cost = minimum + distance_bits;
             if cost < best_match {
                 best_match = cost;
                 winner = Match {
@@ -558,7 +637,10 @@ const SLOTS: [usize; 259] = {
 impl Parser {
     pub fn new(options: Options, level: super::Level) -> Self {
         use super::Level;
-        let carry_prices = matches!(level, Level::High | Level::Extra | Level::MaxEffort);
+        let carry_prices = matches!(
+            level,
+            Level::High | Level::Extra | Level::MaxEffort | Level::Insane
+        );
         let refine = options.refine;
         let tree = refine & TREE != 0;
         let dual = refine & DUAL != 0;
@@ -598,7 +680,8 @@ impl Parser {
             next_token: 0,
             skip_until: 0,
             matches: Vec::new(),
-            near: (dual && !matches!(level, Level::Extra | Level::MaxEffort)).then(Vec::new),
+            near: (dual && !matches!(level, Level::Extra | Level::MaxEffort | Level::Insane))
+                .then(Vec::new),
             alternatives: (refine & ALTERNATIVES != 0).then(|| Alternatives {
                 offsets: Vec::new(),
                 items: Vec::new(),
@@ -903,12 +986,18 @@ impl Parser {
     ) -> Option<Vec<Block>> {
         use super::Level;
         match self.preset {
-            Level::High => self.search::<true>(raw, origin, last, extra_distances),
-            _ => self.search::<false>(raw, origin, last, extra_distances),
+            Level::Ultrafast | Level::Fast | Level::Balance => {
+                unreachable!("lower presets use separate encoders or sequence parsing")
+            }
+            Level::High => self.search::<true, false>(raw, origin, last, extra_distances),
+            Level::Extra | Level::MaxEffort => {
+                self.search::<false, false>(raw, origin, last, extra_distances)
+            }
+            Level::Insane => self.search::<false, true>(raw, origin, last, extra_distances),
         }
     }
 
-    fn search<const LONG_HASH: bool>(
+    fn search<const LONG_HASH: bool, const DENSE: bool>(
         &mut self,
         raw: &[u8],
         origin: usize,
@@ -1094,6 +1183,55 @@ impl Parser {
                     );
                 }
             }
+            if DENSE
+                && cache_matches
+                && input[0] == 0
+                && at > origin
+                && raw[at - origin - 1] == 0
+                && run_end == at + 258
+                && at + 258 <= end
+            {
+                let room = stop
+                    .min(end - 257)
+                    .saturating_sub(cursor)
+                    .min(available - run_end);
+                let extra = match_len(raw, run_end - origin, 1, room);
+                let after = cursor + extra;
+                matches[at - base..after - base].fill(Match {
+                    len: 258,
+                    distance: 1,
+                });
+                if let Some(a) = alternatives.as_mut() {
+                    a.offsets.resize(a.offsets.len() + extra, a.items.len());
+                }
+                if tree {
+                    let links = children[at & 32767];
+                    for pos in cursor..after {
+                        children[pos & 32767] = links;
+                    }
+                } else {
+                    for pos in cursor..after {
+                        previous[pos & 32767] = 1;
+                    }
+                }
+                while next_token < after {
+                    let pos = next_token.max(at);
+                    seed.push(Token::Match {
+                        len: 258,
+                        distance: 1,
+                    });
+                    next_token = pos + 258;
+                    skip_until = next_token.saturating_sub(tail).max(pos + 1);
+                }
+                cursor = after;
+                run_end += extra;
+                heads[hash] = cursor - 1;
+                if LONG_HASH {
+                    long_heads[long_hash] = (cursor - 1) as u16;
+                }
+                recent[(word.wrapping_mul(0x1e35a7bd) >> 16) as usize] = cursor - 1;
+                continue;
+            }
             if at < skip_until || (passes == 0 && at < next_token) {
                 // Consecutive full-length runs hash identically. Link skipped
                 // positions in order and publish only the last dictionary head.
@@ -1141,7 +1279,7 @@ impl Parser {
                         if let Some(near) = near {
                             near[at - base] = best;
                         } else {
-                            // Extra and MaxEffort record all matches in priority order.
+                            // Extra, MaxEffort and Insane record all matches in priority order.
                             // The longest match used for seeding is already in this list.
                             alternatives.as_mut().unwrap().items.push(best);
                         }
@@ -1254,7 +1392,7 @@ impl Parser {
             if cache_matches {
                 matches[at - base] = best;
             }
-            if matches!(self.preset, super::Level::MaxEffort) {
+            if matches!(self.preset, super::Level::MaxEffort | super::Level::Insane) {
                 // Keep the last occurrence, which wins ties in the backward parse.
                 let a = alternatives.as_mut().unwrap();
                 let start = a.offsets[at - base];
@@ -1317,11 +1455,13 @@ impl Parser {
             refine,
             ..
         } = self.options;
-        let max_effort = matches!(self.preset, super::Level::MaxEffort);
-        let price = if matches!(self.preset, super::Level::Extra | super::Level::MaxEffort) {
-            price::<true>
+        let max_effort = matches!(self.preset, super::Level::MaxEffort | super::Level::Insane);
+        let price = if matches!(self.preset, super::Level::Insane) {
+            price::<true, true>
+        } else if max_effort || matches!(self.preset, super::Level::Extra) {
+            price::<true, false>
         } else {
-            price::<false>
+            price::<false, false>
         };
         let initial = (refine >> 17) & 7;
         let seed = std::mem::take(&mut self.seed);
@@ -1498,6 +1638,62 @@ mod tests {
     use super::*;
 
     #[test]
+    fn match_cost_minimum_preserves_all_limits_and_ties() {
+        #[cfg(target_arch = "x86_64")]
+        #[target_feature(enable = "avx2")]
+        unsafe fn avx_minimum(
+            length: &[u32; 259],
+            suffix: &[u32],
+            limit: usize,
+            overlap: bool,
+        ) -> u32 {
+            minimum_match_cost::<true>(length, suffix, limit, overlap)
+        }
+        let mut state = 0x123456789abcdefu64;
+        let mut random = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state as u32
+        };
+        for mask in [0, 3, 255, (1 << 28) - 1] {
+            for _ in 0..256 {
+                let mut length = [u32::MAX; 259];
+                let mut suffix = [0; 259];
+                for value in &mut length[3..] {
+                    *value = random() & mask;
+                }
+                for value in &mut suffix {
+                    *value = random() & mask;
+                }
+                let mut expected = u32::MAX;
+                for limit in 3..=258 {
+                    expected = expected.min(length[limit] + suffix[limit]);
+                    assert_eq!(
+                        minimum_match_cost::<false>(&length, &suffix[..=limit], limit, true),
+                        expected
+                    );
+                    assert_eq!(
+                        minimum_match_cost::<false>(&length, &suffix[..=limit], limit, false),
+                        expected
+                    );
+                    #[cfg(target_arch = "x86_64")]
+                    if std::is_x86_feature_detected!("avx2") {
+                        assert_eq!(
+                            unsafe { avx_minimum(&length, &suffix[..=limit], limit, true) },
+                            expected
+                        );
+                        assert_eq!(
+                            unsafe { avx_minimum(&length, &suffix[..=limit], limit, false) },
+                            expected
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn literal_runs_preserve_primary_and_extra_match_boundaries() {
         let raw = b"abcabcabcXYZXYZXYZ!";
         let expected = vec![
@@ -1533,7 +1729,7 @@ mod tests {
         };
         for alternatives in [None, Some((&alternatives, 0))] {
             assert_eq!(
-                price::<false>(
+                price::<false, false>(
                     raw,
                     &matches,
                     Some(&extra),
@@ -1549,7 +1745,7 @@ mod tests {
         matches[3] = Match::default();
         extra[12] = Match::default();
         assert_eq!(
-            price::<false>(
+            price::<false, false>(
                 raw,
                 &matches,
                 Some(&extra),
@@ -1609,7 +1805,7 @@ mod tests {
             },
         ];
         for entropy in [false, true] {
-            let legacy = price::<false>(
+            let legacy = price::<false, false>(
                 raw,
                 &matches,
                 Some(&extra),
@@ -1623,7 +1819,7 @@ mod tests {
                 0.5,
                 0,
             );
-            let flattened = price::<true>(
+            let flattened = price::<true, false>(
                 raw,
                 &matches,
                 None,

@@ -51,6 +51,8 @@ pub enum Level {
     High,
     Extra,
     MaxEffort,
+    #[doc(hidden)]
+    Insane,
 }
 
 /// Settings shared by one-shot and incremental compression.
@@ -131,12 +133,17 @@ fn settings(level: Level) -> scanline::Options {
             refine: search | SHIFT | competing_starts,
             ..base
         },
-        Level::MaxEffort => scanline::Options {
+        Level::MaxEffort | Level::Insane => scanline::Options {
             header: 5,
             max_bits: 2,
             passes: 3,
             depth: 64,
             nice: 258,
+            tail: if matches!(level, Level::Insane) {
+                258
+            } else {
+                base.tail
+            },
             refine: search | SHIFT | LOCAL | competing_starts,
             ..base
         },
@@ -384,6 +391,36 @@ impl<W: Write> Standard<W> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn insane_preserves_bytes_across_chunk_boundaries() {
+        let raw: Vec<_> = (0..262_145usize)
+            .map(|i| {
+                if i % 4093 < 600 {
+                    0
+                } else {
+                    (i ^ (i / 32768)) as u8
+                }
+            })
+            .collect();
+        for len in [0, 1, 2, 3, 258, 32769, raw.len()] {
+            let raw = &raw[..len];
+            let options = Options {
+                extra_distances: [3, 257, 254, 260],
+                max_block_bytes: std::num::NonZeroUsize::new(4097),
+            };
+            let expected = compress(raw, Level::Insane, options);
+            assert_eq!(
+                miniz_oxide::inflate::decompress_to_vec_zlib(&expected).unwrap(),
+                raw
+            );
+            let mut encoder = Compressor::new(Vec::new(), Level::Insane, options);
+            for chunk in raw.chunks(257) {
+                encoder.write(chunk).unwrap();
+            }
+            assert_eq!(encoder.finish().unwrap(), expected, "length {len}");
+        }
+    }
 
     #[test]
     fn chunk_boundaries_preserve_the_stream() {

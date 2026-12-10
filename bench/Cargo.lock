@@ -118,7 +118,7 @@ dependencies = [
 
 [[package]]
 name = "lastpng"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "crc32fast",
  "lastpng-deflate",
@@ -137,7 +137,7 @@ dependencies = [
 
 [[package]]
 name = "lastpng-deflate"
-version = "0.1.0"
+version = "0.4.0"
 
 [[package]]
 name = "libdeflate-sys"

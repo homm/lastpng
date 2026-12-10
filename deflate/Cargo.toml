@@ -1,10 +1,11 @@
 [package]
 name = "lastpng-deflate"
-version = "0.1.0"
+version = "0.4.0"
 edition = "2024"
 license = "MIT"
 description = "Streaming zlib compression with optional match-distance hints"
 repository = "https://github.com/homm/lastpng"
+publish = ["crates-io"]
 
 [lints]
 workspace = true

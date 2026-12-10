@@ -59,7 +59,7 @@ fn trial_size(info: &OutputInfo, filtered: &[u8]) -> Result<usize, Box<dyn Error
     let bpp = (info.color.samples() * info.depth as usize).div_ceil(8);
     let mut compressor = Compressor::new(
         Count(0),
-        DeflateLevel::MaxEffort,
+        DeflateLevel::Insane,
         Options { extra_distances: [stride, bpp, 0, 0], ..Default::default() },
     );
     for row in filtered.chunks_exact(stride) {

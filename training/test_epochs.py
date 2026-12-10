@@ -16,21 +16,21 @@ import train
 
 
 class EpochTests(unittest.TestCase):
-    def test_worst_files_rank_previous_network_on_greedy_to_record_scale(self):
-        greedy = np.array([1000, 100, 100, 100, 100, 100])
-        records = np.array([800, 90, 80, 100, 80, 80])
-        previous = np.array([900, 99, 110, 100, 80, 70])
-        # Remaining fractions are .5, .9, 1, 0, 0, and 0 after clipping.
-        np.testing.assert_array_equal(train.worst_files(greedy, previous, records), [2, 1, 0, 3, 4, 5])
-        np.testing.assert_array_equal(
-            train.worst_files(-greedy, -previous, -records), [2, 1, 0, 3, 4, 5])
+    def test_worst_files_balance_byte_gap_and_fraction_of_record_size(self):
+        records = np.array([10000, 100, 10000, 100])
+        previous = records + [1000, 20, 100, 1]
+        # Scores are 10, 2, 1, and .1, unlike either bytes or fractions alone.
+        np.testing.assert_array_equal(train.worst_files(previous, records), [0, 1, 2, 3])
 
-    def test_tiny_record_gaps_cannot_outrank_greedy_and_zero_span_ignores_network(self):
-        greedy = np.array([1000, 1000, 1000, 1000])
-        records = np.array([800, 999, 800, 1000])
-        previous = np.array([1000, 1200, 700, 10000])
-        # The first two tie at 1; the last two tie at 0.
-        np.testing.assert_array_equal(train.worst_files(greedy, previous, records), [0, 1, 2, 3])
+    def test_worst_files_keep_large_scores_and_stable_ties_and_ignore_improvements(self):
+        records = np.array([100, 400, 100, 100, 100, 100])
+        previous = np.array([110, 420, 100, 99, 150, 200])
+        np.testing.assert_array_equal(train.worst_files(previous, records), [5, 4, 0, 1, 2, 3])
+
+    def test_worst_files_select_only_the_highest_forty_scores(self):
+        records = np.full(45, 100)
+        previous = records + np.arange(45)
+        np.testing.assert_array_equal(train.worst_files(previous, records), np.arange(44, 4, -1))
 
     def test_each_epoch_covers_train_once_plus_four_distinct_worst_files_per_batch(self):
         hardest = np.arange(40)
@@ -66,7 +66,6 @@ class EpochTests(unittest.TestCase):
             events, ranks, sampled, evaluations, replayed = [], [], [], [], []
             batches = []
             trial_started = {p: Event() for p in paths}
-            prefetched = Event()
             overlap = {}
             check_overlap = True
             original_batches = train.epoch_batches
@@ -76,14 +75,11 @@ class EpochTests(unittest.TestCase):
                 result = original_batches(count, hardest, rng)
                 batches.extend(result)
                 overlap["blocked"] = str(result[0][0])
-                overlap["next"] = str(next(i for i in result[1] if i not in result[0]))
                 return result
 
             def encoded(path, model, mode="score", tags=b"", **kwargs):
                 if mode == "replay":
                     replayed.append(path)
-                    if path == overlap.get("next"):
-                        prefetched.set()
                     return 80, tags, np.zeros((1, 1055), dtype=np.float32)
                 is_leader = np.isclose(np.frombuffer(model, dtype="<f4")[420], .01)
                 size = 90 if is_leader else 99 if int(path) < 40 else 95
@@ -91,7 +87,6 @@ class EpochTests(unittest.TestCase):
                     ranks.append((path, model))
                     if check_overlap and path == overlap["blocked"]:
                         self.assertTrue(trial_started[path].wait(5), "Trial must run while its baseline is pending")
-                        self.assertTrue(prefetched.wait(5), "Next batch inputs must start before current trials finish")
                     return size, b"\0", None
                 if mode == "sample":
                     sampled.append(path)
@@ -115,16 +110,9 @@ class EpochTests(unittest.TestCase):
                  patch.object(train, "image_for", return_value=SimpleNamespace(height=1, fixed_size=None)), \
                  patch.object(train, "epoch_batches", side_effect=planned):
                 train.train(args, pool)
-            cursor = 0
-            for _ in range(20):
-                self.assertEqual(events[cursor:cursor + 20], ["record"] * 20)
-                cursor += 20
-                count = 0
-                while cursor < len(events) and events[cursor] == "png":
-                    cursor += 1
-                    count += 1
-                self.assertLessEqual(count, 20)
-            self.assertEqual(cursor, len(events))
+            self.assertEqual(events[:320], ["record"] * 320)
+            self.assertEqual(set(events[320:]), {"png"})
+            self.assertLessEqual(len(events[320:]), 400)
             for i, batch in enumerate(batches):
                 self.assertEqual({p for p, _ in ranks[i * 20:(i + 1) * 20]}, {str(p) for p in batch})
             self.assertEqual(len(sampled), 400)
@@ -135,7 +123,7 @@ class EpochTests(unittest.TestCase):
             self.assertEqual(set(evaluations[-320:]), set(paths))
             with np.load(out / "state2.npz") as saved:
                 parallel_state = dict(saved)
-                self.assertEqual(int(saved["step"]), 40)
+                self.assertEqual(int(saved["step"]), 21)
                 self.assertEqual(int(saved["leader"]), 0)
                 self.assertEqual(float(saved["record_weight"]), .15)
                 np.testing.assert_array_equal(saved["latest_sizes"], [99] * 40 + [95] * 280)
@@ -167,8 +155,29 @@ class EpochTests(unittest.TestCase):
                 train.train(args, pool)
             with np.load(out / "state3.npz") as saved:
                 self.assertEqual(float(saved["record_weight"]), 0.)
-                self.assertEqual(int(saved["step"]), 60)
+                self.assertEqual(int(saved["step"]), 41)
                 self.assertEqual(float(saved["guide_scale"]), float(parallel_state["guide_scale"]))
+
+            args.epochs = 4
+            args.record_weight = .15
+            replayed.clear()
+            sampled.clear()
+
+            def fixed_encoded(path, model, mode="score", seed=0, **kwargs):
+                if path == "319":
+                    self.assertEqual(mode, "score", "Fixed images must not replay stale record filters or sample")
+                    return 95, b"", None
+                return encoded(path, model, mode, **kwargs)
+
+            with patch.object(train, "HERE", here), patch.object(train, "encode", side_effect=fixed_encoded), \
+                 patch.object(train, "gradient", side_effect=gradient), \
+                 patch.object(train, "record_gradient", side_effect=record_gradient), \
+                 patch.object(train, "image_for", side_effect=lambda path: SimpleNamespace(
+                     height=1, fixed_size=95 if path == "319" else None)):
+                train.train(args, pool)
+            self.assertNotIn("319", replayed)
+            self.assertNotIn("319", sampled)
+            self.assertIn("318", replayed)
 
 
 if __name__ == "__main__":

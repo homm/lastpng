@@ -13,7 +13,7 @@ import train
 
 
 class ResumeTests(unittest.TestCase):
-    def test_four_epoch_rollbacks_catch_crossed_threshold_once_and_preserve_resume(self):
+    def test_eight_epoch_rollbacks_catch_crossed_threshold_once_and_preserve_resume(self):
         with tempfile.TemporaryDirectory() as directory, ThreadPoolExecutor(1) as pool:
             here = Path(directory)
             run = here / "work/run"
@@ -31,21 +31,26 @@ class ResumeTests(unittest.TestCase):
             np.savez(run / "state0.npz", **state)
             state["theta"] = np.ones(1293, dtype=np.float32)
             np.savez(run / "state7.npz", **state)
-            args = SimpleNamespace(out=run, validate=False, lr=None, record_weight=None, epochs=17)
+            args = SimpleNamespace(out=run, validate=False, lr=None, record_weight=None, epochs=33)
             def encoded(path, model, mode="score", seed=0, **kwargs):
                 return 95, b"", np.empty((0, 1055), dtype=np.float32)
             with patch.object(train, "HERE", here), patch.object(train, "encode", side_effect=encoded), \
                  patch.object(train, "image_for", return_value=SimpleNamespace(height=1, fixed_size=None)):
                 train.train(args, pool)
-                for epoch, stage, rate in ((8, 1, .003), (9, 2, .012), (13, 3, .0015), (17, 4, .00075)):
+                with np.load(run / "state8.npz") as saved:
+                    self.assertEqual(int(saved["rollback_stage"]), 0)
+                    self.assertEqual(int(saved["step"]), 300)
+                    self.assertAlmostEqual(float(saved["lr"]), .006)
+                for epoch, stage, rate in ((9, 1, .003), (17, 2, .012), (25, 3, .0015), (33, 4, .00075)):
                     with np.load(run / f"state{epoch}.npz") as saved:
                         self.assertEqual(int(saved["rollback_stage"]), stage)
                         self.assertEqual(int(saved["step"]), 20)
+                        self.assertEqual(float(saved["record_weight"]), .4)
                         self.assertAlmostEqual(float(saved["lr"]), rate)
                         np.testing.assert_array_equal(saved["theta"], 0)
-                args.epochs = 18
+                args.epochs = 34
                 train.train(args, pool)
-                with np.load(run / "state18.npz") as saved:
+                with np.load(run / "state34.npz") as saved:
                     self.assertEqual(int(saved["step"]), 40)
                     self.assertEqual(int(saved["rollback_stage"]), 4)
 

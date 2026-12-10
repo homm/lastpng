@@ -31,6 +31,7 @@ import numpy as np  # noqa: E402  Set BLAS thread limits before importing NumPy.
 HERE = Path(__file__).resolve().parent
 MODEL = HERE.parent / "models/rows.f32le"
 MODEL_COUNT = 2657
+STALE_EPOCH_STEP = 8
 RESULT_CACHE = None
 CACHE_LOOKUP = ct.CFUNCTYPE(ct.c_size_t, ct.c_void_p, ct.c_size_t)
 
@@ -99,11 +100,9 @@ def export_epoch(run, epoch, output):
     print(f"Exported {run.name} epoch {epoch} to {output} ({len(data):,} bytes)")
 
 
-def worst_files(greedy, sizes, records):
-    span = greedy - records
-    remaining = np.divide(sizes - records, span, out=np.zeros(len(sizes), dtype=np.float64), where=span != 0)
-    remaining = np.clip(remaining, 0., 1.)
-    return np.argsort(-remaining, kind="stable")[:40]
+def worst_files(sizes, records):
+    score = np.maximum(sizes - records, 0) / np.sqrt(records)
+    return np.argsort(-score, kind="stable")[:40]
 
 
 def epoch_batches(count, hardest, rng):
@@ -381,7 +380,7 @@ def train(args, pool):
     out.mkdir(parents=True, exist_ok=True)
     shared = HERE / "work/split-320-48"
     shared.mkdir(parents=True, exist_ok=True)
-    RESULT_CACHE = ResultCache(shared / "results.sqlite")
+    RESULT_CACHE = ResultCache(shared / "results-insane.sqlite")
     work = HERE / "work"
     work.mkdir(exist_ok=True)
     db = connect(work / "filter-records.sqlite")
@@ -390,7 +389,7 @@ def train(args, pool):
     replay_model = bytes(MODEL_COUNT * 4)
     rng = np.random.default_rng()
     tied = np.zeros(len(train), dtype=bool)
-    record_weight = 0.15
+    record_weight = 0.4
     batch_scale = guide_scale = 0.0
     if latest is None:
         print("New model, 1293 parameters, computing training normalization")
@@ -414,7 +413,7 @@ def train(args, pool):
             loaded_state.pop("encoder_fingerprint", None)
             loaded_state.pop("applied_learning_rate", None)
             saved_train = s["train_paths"].tolist() if "train_paths" in s else None
-            record_weight = float(s.get("record_weight", .15))
+            record_weight = float(s.get("record_weight", .4))
             theta, m, v, previous, mean, inv = (
                 s[k] if k == "previous" else s[k].astype(np.float32, copy=False)
                 for k in ("theta", "m", "v", "previous", "mean", "inv")
@@ -532,12 +531,12 @@ def train(args, pool):
         for i in sorted(batch, key=lambda i: cost[train[i]], reverse=True):
             path = train[i]
             record = records[path]
-            if record[1] and (path not in cache or cache[path][0] != record):
+            if record[1] and image_for(path).fixed_size is None and (path not in cache or cache[path][0] != record):
                 cache[path] = record, pool.submit(record_inputs, path, record)
 
     def record_gradients(batch):
         prepare_records(batch)
-        examples = [i for i in batch if records[train[i]][1]]
+        examples = [i for i in batch if records[train[i]][1] and image_for(train[i]).fixed_size is None]
         pending = {cache[train[i]][1]: i for i in examples}
         gradients = {}
         for ready in as_completed(pending):
@@ -592,7 +591,7 @@ def train(args, pool):
         if stale_epochs >= 60:
             print(f"Stopped. Best training epoch {leader}")
             break
-        stage = min(4, max(0, stale_epochs // 4))
+        stage = min(4, max(0, stale_epochs // STALE_EPOCH_STEP))
         if stage > rollback_stage:
             rates = {1: 0.5, 2: 2, 3: 0.25, 4: 0.125}
             theta = best.copy()
@@ -603,16 +602,16 @@ def train(args, pool):
             rollback_stage = stage
             print(f"After {stale_epochs} stale epochs restored epoch {leader}, reset Adam, lr={lr:g}")
         if epoch:
+            lessons = record_gradients(np.arange(len(train))) if record_weight else []
+            if lessons:
+                guide = np.sum(lessons, axis=0)
+                guide, guide_scale = limit_gradient(guide, guide_scale)
+                update(guide * record_weight)
             record_sizes = np.array([records[p][0] for p in train])
-            hardest = worst_files(base[:320], latest_sizes, record_sizes)
+            hardest = worst_files(latest_sizes, record_sizes)
             batches = epoch_batches(len(train), hardest, rng)
             diagnostics = []
             for batch_number, batch in enumerate(batches, 1):
-                lessons = record_gradients(batch) if record_weight else []
-                if lessons:
-                    guide = np.sum(lessons, axis=0)
-                    guide, guide_scale = limit_gradient(guide, guide_scale)
-                    update(guide * record_weight)
                 packed = pack(theta, mean, inv)
                 jobs = [(i, rng.bit_generator.random_raw()) for i in batch]
                 pending = {}
@@ -621,8 +620,6 @@ def train(args, pool):
                     original = pool.submit(baseline_trial, i, packed)
                     pending[i] = (original, None if fixed else pool.submit(
                         sample, (i, seed), packed, .54 if tied[i] else .18, original))
-                if record_weight and batch_number < len(batches):
-                    prepare_records(batches[batch_number])
                 results = []
                 for i, _ in jobs:
                     original_size, original, original_seconds = pending[i][0].result()
@@ -724,7 +721,7 @@ if __name__ == "__main__":
     parser.add_argument("--workers", type=int, choices=range(1, 9), default=8)
     parser.add_argument("--epochs", type=int)
     parser.add_argument("--lr", type=float, help="set the learning rate and reset Adam and stale epochs on every start")
-    parser.add_argument("--record-weight", type=float, help="record gradient weight; 0 disables record lessons; new runs default to 0.15")
+    parser.add_argument("--record-weight", type=float, help="record gradient weight; 0 disables record lessons; new runs default to 0.4")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--validate", action="store_true")
     mode.add_argument("--export", type=int)

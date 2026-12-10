@@ -188,12 +188,16 @@ fn incremental_checksum_matches_scalar_at_vector_and_batch_edges() {
     let mut scalar = Adler32::new();
     let (mut a, mut b) = (1u32, 0u32);
     for len in (0..=128).chain([
-        4095, 4096, 4097, 5503, 5504, 5505, 5535, 5536, 5537, 5551, 5552, 5553, 131072,
+        255, 256, 257, 4095, 4096, 4097, 5503, 5504, 5505, 5535, 5536, 5537, 5551, 5552, 5553,
+        131072,
     ]) {
         for bytes in [vec![255; len], (0..len).map(|i| i as u8).collect()] {
+            let mut unaligned = vec![0];
+            unaligned.extend_from_slice(&bytes);
+            let bytes = &unaligned[1..];
             actual.write_slice(&bytes);
             scalar.write_scalar(&bytes);
-            for x in bytes {
+            for &x in bytes {
                 a = (a + x as u32) % 65521;
                 b = (b + a) % 65521;
             }

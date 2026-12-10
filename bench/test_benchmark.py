@@ -1,6 +1,8 @@
 import io
 import argparse
+import json
 from pathlib import Path
+import re
 import shlex
 import sqlite3
 import tempfile
@@ -14,6 +16,129 @@ from zlib_ng import zlib_ng
 
 
 class EncoderSelectionTests(unittest.TestCase):
+    def test_table_cli_sums_shared_files_sorts_by_size_and_is_read_only(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'table.sqlite'
+            with sqlite3.connect(path) as db:
+                db.executescript('''
+                    CREATE TABLE benchmark_series(id INTEGER PRIMARY KEY,corpus,os,arch,cpu,encoder,preset);
+                    CREATE TABLE measurements(path,series_id,status,encode_ns,png_bytes);
+                    INSERT INTO benchmark_series VALUES
+                        (1,'corpus','darwin','arm64','CPU','lastpng','1'),
+                        (2,'corpus','darwin','arm64','CPU','lastpng','2'),
+                        (3,'corpus','darwin','arm64','CPU','qoi','default');
+                    INSERT INTO measurements VALUES
+                        ('a',1,'ok',2000000000,100),('b',1,'ok',3000000000,50),
+                        ('unshared',1,'ok',40000000000,9000),('zero',1,'ok',1000000000,1000),
+                        ('a',2,'ok',1000000000,150),('b',2,'ok',4000000000,25),
+                        ('zero',2,'ok',0,1000),
+                        ('a',3,'ok',3000000000,125),('b',3,'unsupported',0,0);
+                ''')
+            before = path.read_bytes()
+            for selectors, expected in [
+                ([], [['LastPNG', '2', '5.00', '0.0001750', '3'], ['LastPNG', '1', '5.00', '0.0001500', '4']]),
+                *[(['--encoder', selector], [['LastPNG', '2', '1.00', '0.0001500', '3'],
+                                             ['qoi', 'default', '3.00', '0.0001250', '1'],
+                                             ['LastPNG', '1', '2.00', '0.0001000', '4']])
+                  for selector in ('all', 'all:all', ':all')],
+            ]:
+                with self.subTest(selectors=selectors), \
+                        patch('sys.argv', ['benchmark.py', str(path), '--table', *selectors]), \
+                        patch('sys.stdout', new_callable=io.StringIO) as output, \
+                        patch.object(benchmark, 'FFI') as ffi, \
+                        patch.object(benchmark, 'CORPUS', Path(directory) / 'missing-corpus'):
+                    benchmark.main()
+                ffi.assert_not_called()
+                cells = [[cell.strip() for cell in line.split('|')[1:-1]]
+                         for line in output.getvalue().splitlines()]
+                self.assertEqual(cells[0], ['Encoder', 'Preset', 'time, s', 'size, MB', 'ok'])
+                self.assertEqual(cells[2:], expected)
+                self.assertRegex(cells[1][0], r'^-{3,}$')
+                self.assertRegex(cells[1][1], r'^-{3,}$')
+                for separator in cells[1][2:]:
+                    self.assertRegex(separator, r'^-{2,}:$')
+                self.assertEqual(path.read_bytes(), before)
+                self.assertEqual([p.name for p in Path(directory).iterdir()], ['table.sqlite'])
+
+    def test_table_omits_ok_column_when_full_success_counts_are_equal(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'equal.sqlite'
+            with sqlite3.connect(path) as db:
+                db.executescript('''
+                    CREATE TABLE benchmark_series(id INTEGER PRIMARY KEY,corpus,os,arch,cpu,encoder,preset);
+                    CREATE TABLE measurements(path,series_id,status,encode_ns,png_bytes);
+                    INSERT INTO benchmark_series VALUES
+                        (1,'corpus','darwin','arm64','CPU','lastpng','1'),
+                        (2,'corpus','darwin','arm64','CPU','lastpng','2');
+                    INSERT INTO measurements VALUES
+                        ('a',1,'ok',2000000000,100),('b',1,'ok',1000000000,9000),
+                        ('a',2,'ok',1000000000,150),('c',2,'ok',1000000000,9000);
+                ''')
+            with patch('sys.argv', ['benchmark.py', str(path), '--table']), \
+                    patch('sys.stdout', new_callable=io.StringIO) as output:
+                benchmark.main()
+            cells = [[cell.strip() for cell in line.split('|')[1:-1]]
+                     for line in output.getvalue().splitlines()]
+            self.assertEqual(cells[0], ['Encoder', 'Preset', 'time, s', 'size, MB'])
+            self.assertEqual(cells[2:], [['LastPNG', '2', '1.00', '0.0001500'], ['LastPNG', '1', '2.00', '0.0001000']])
+
+    def test_table_formats_three_significant_time_digits_and_four_size_digits(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'precision.sqlite'
+            with sqlite3.connect(path) as db:
+                db.executescript('''
+                    CREATE TABLE benchmark_series(id INTEGER PRIMARY KEY,corpus,os,arch,cpu,encoder,preset);
+                    CREATE TABLE measurements(path,series_id,status,encode_ns,png_bytes);
+                    INSERT INTO benchmark_series VALUES
+                        (1,'corpus','darwin','arm64','CPU','lastpng','1');
+                    INSERT INTO measurements VALUES ('a',1,'ok',1,1);
+                ''')
+                for ns, size, expected in [
+                    (6_500_000, 6500, ['0.00650', '0.006500']),
+                    (76_634_300_000, 76_634_300, ['76.6', '76.63']),
+                    (1_271_005_000_000, 1_271_005_000, ['1271', '1271']),
+                ]:
+                    db.execute('UPDATE measurements SET encode_ns=?,png_bytes=?', (ns, size))
+                    db.commit()
+                    with self.subTest(ns=ns, size=size), patch('sys.stdout', new_callable=io.StringIO) as output:
+                        benchmark.print_table(path, [])
+                    cells = [cell.strip() for cell in output.getvalue().splitlines()[-1].split('|')[1:-1]]
+                    self.assertEqual(cells, ['LastPNG', '1', *expected])
+
+    def test_table_missing_database_reports_an_error_without_creating_database(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'missing.sqlite'
+            with patch('sys.argv', ['benchmark.py', str(path), '--table']), \
+                    patch('sys.stderr', new_callable=io.StringIO), \
+                    patch.object(benchmark, 'FFI') as ffi, self.assertRaises(SystemExit) as caught:
+                benchmark.main()
+            self.assertEqual(caught.exception.code, 2)
+            self.assertFalse(path.exists())
+            ffi.assert_not_called()
+
+    def test_table_reports_no_shared_successful_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'disjoint.sqlite'
+            with sqlite3.connect(path) as db:
+                db.executescript('''
+                    CREATE TABLE benchmark_series(id INTEGER PRIMARY KEY,corpus,os,arch,cpu,encoder,preset);
+                    CREATE TABLE measurements(path,series_id,status,encode_ns,png_bytes);
+                    INSERT INTO benchmark_series VALUES
+                        (1,'corpus','darwin','arm64','CPU','lastpng','1'),
+                        (2,'corpus','darwin','arm64','CPU','lastpng','2');
+                    INSERT INTO measurements VALUES ('a',1,'ok',100,100),('b',2,'ok',100,100);
+                ''')
+            before = path.read_bytes()
+            with patch('sys.argv', ['benchmark.py', str(path), '--table']), \
+                    patch('sys.stderr', new_callable=io.StringIO) as error, \
+                    patch('sys.stdout', new_callable=io.StringIO) as output, \
+                    self.assertRaises(SystemExit) as caught:
+                benchmark.main()
+            self.assertEqual(caught.exception.code, 2)
+            self.assertIn('no shared successful samples', error.getvalue())
+            self.assertEqual(output.getvalue(), '')
+            self.assertEqual(path.read_bytes(), before)
+
     def test_cpu_samples_keep_each_worker_phase_and_run(self):
         db = sqlite3.connect(':memory:')
         db.execute(benchmark.SERIES_SCHEMA)
@@ -58,17 +183,45 @@ class EncoderSelectionTests(unittest.TestCase):
                          (2, 1))
         db.close()
 
-    def test_repeat_options_are_rejected_before_loading_native_libraries(self):
-        for option in ('--repeats', '--repeat-max-mb'):
+    def test_negative_pixel_limits_fail_before_loading_native_libraries(self):
+        for option in ('--min-pixels', '--max-pixels'):
             with self.subTest(option=option), \
-                    patch('sys.argv', ['benchmark.py', '/tmp/unused.sqlite', option, '2']), \
+                    patch('sys.argv', ['benchmark.py', '/tmp/unused.sqlite', option, '-1']), \
                     patch('sys.stderr', new_callable=io.StringIO) as stderr, \
                     patch.object(benchmark, 'FFI') as ffi:
                 with self.assertRaises(SystemExit) as caught:
                     benchmark.main()
                 self.assertEqual(caught.exception.code, 2)
-                self.assertIn(f'unrecognized arguments: {option} 2', stderr.getvalue())
+                self.assertIn('pixel limits must be nonnegative', stderr.getvalue())
                 ffi.assert_not_called()
+
+    def test_pixel_limits_select_images_inclusively_and_default_to_no_upper_limit(self):
+        class SelectionChecked(Exception):
+            pass
+
+        cases = [([], {1, 2, 3, 4}), (['--min-pixels', '4'], {2, 3, 4}),
+                 (['--max-pixels', '6'], {1, 2, 3}),
+                 (['--min-pixels', '4', '--max-pixels', '6'], {2, 3}),
+                 (['--max-pixels', '0'], set())]
+        with tempfile.TemporaryDirectory() as directory:
+            manifest = Path(directory) / 'images.jsonl'
+            manifest.write_text('\n'.join(json.dumps(dict(path=f'{width}.png', width=width, height=2,
+                group='test', size=1, color_type=2, depth=8, adam7=0)) for width in range(1, 5)))
+            for options, widths in cases:
+                def check_selection(db, saved, selected, paths):
+                    self.assertEqual(paths, {f'{width}.png' for width in widths})
+                    raise SelectionChecked
+                with self.subTest(options=options), \
+                        patch('sys.argv', ['benchmark.py', str(Path(directory) / 'results.sqlite'),
+                              '--manifest', str(manifest), '--encoder', 'lastpng:1', *options]), \
+                        patch.object(benchmark, 'FFI') as ffi, \
+                        patch.object(benchmark, 'load_rust'), \
+                        patch.object(benchmark, 'LINUX', False), \
+                        patch.object(benchmark.subprocess, 'check_output', return_value='test'), \
+                        patch.object(benchmark, 'pending_series', side_effect=check_selection):
+                    ffi.return_value.string.return_value = b'test'
+                    with self.assertRaises(SelectionChecked):
+                        benchmark.main()
 
     def test_nonpositive_workers_fail_before_loading_native_libraries(self):
         for value in ('0', '-1'):
@@ -104,30 +257,30 @@ class EncoderSelectionTests(unittest.TestCase):
                 benchmark.main()
             self.assertEqual(caught.exception.code, 0)
         help_text = stdout.getvalue()
-        self.assertRegex(help_text, r'^usage: .* database(?: \[|\n)')
+        self.assertRegex(help_text, r'^usage: .* \[database\](?: \[|\n)')
         options = help_text.split('options:', 1)[1]
         self.assertNotIn('{' + ','.join(benchmark.PRESETS) + '}', options)
         self.assertIn('--encoder NAME[:PRESET,...]', options)
         for encoder, presets in benchmark.PRESETS.items():
             self.assertIn(f"{encoder}:{','.join(presets)}", [line.strip() for line in help_text.splitlines()])
-        with patch('sys.argv', ['benchmark.py']), patch('sys.stderr', new_callable=io.StringIO) as stderr:
+        with patch('sys.argv', ['benchmark.py', '--unknown']), patch('sys.stderr', new_callable=io.StringIO) as stderr:
             with self.assertRaises(SystemExit):
                 benchmark.main()
         self.assertIn('{' + ','.join(benchmark.PRESETS) + '}[:PRESET,...]', stderr.getvalue())
 
     def test_defaults_exclude_slow_and_explicit_presets(self):
         self.assertEqual(benchmark.select_encoders(None),
-                         {e: p for e, p in benchmark.DEFAULT_PRESETS.items() if e not in benchmark.NON_PNG})
+                         {e: p for e, p in benchmark.DEFAULT_PRESETS.items() if e not in benchmark.NON_PNG and p})
         self.assertEqual(benchmark.select_encoders(['avif-aom', 'jxl']),
                          {'avif-aom': ('7', '8', '9'), 'jxl': tuple(map(str, range(1, 8)))})
         self.assertEqual(benchmark.select_encoders(['oxipng', 'oxipng-zopfli', 'webp']),
-                         {'oxipng': ('0', '1', '2'), 'oxipng-zopfli': ('0', '1', '2'), 'webp': tuple(map(str, range(9)))})
+                         {'oxipng': ('0', '1', '2'), 'webp': tuple(map(str, range(9)))})
         self.assertEqual(benchmark.select_encoders(['avif-aom:9', 'jxl:11']),
                          {'avif-aom': ('9',), 'jxl': ('11',)})
         self.assertEqual(benchmark.select_encoders(['fnbli']), {'fnbli': ('default',)})
         self.assertEqual(benchmark.select_encoders(['jixel']),
                          {'jixel': ('fast', 'medium')})
-        self.assertEqual(benchmark.select_encoders(['zopflipng']), {'zopflipng': ('default',)})
+        self.assertEqual(benchmark.select_encoders(['zopflipng', 'oxipng-zopfli']), {})
         self.assertEqual(benchmark.select_encoders(['zopflipng:default']), {'zopflipng': ('default',)})
         self.assertEqual(benchmark.select_encoders(['zopflipng:5']), {'zopflipng': ('5',)})
         self.assertEqual(benchmark.select_encoders(['oxipng-zopfli:3,4,5,6']),
@@ -140,7 +293,9 @@ class EncoderSelectionTests(unittest.TestCase):
             self.assertEqual(benchmark.select_encoders([encoder + ':0']), {encoder: ('0',)})
 
     def test_all_selects_every_registered_preset_including_explicit_levels(self):
-        self.assertEqual(benchmark.select_encoders([':all']), benchmark.PRESETS)
+        for selectors in (['all:all'], [':all'], ['all', ':all'], [':all', 'all']):
+            with self.subTest(selectors=selectors):
+                self.assertEqual(benchmark.select_encoders(selectors), benchmark.PRESETS)
         self.assertEqual(benchmark.select_encoders(['jxl:1', ':all', 'jxl:2']),
                          {'jxl': benchmark.PRESETS['jxl']})
         for selectors in (['jxl', 'jixel', ':all'], [':all', 'jxl', 'jixel']):
@@ -156,6 +311,12 @@ class EncoderSelectionTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             benchmark.select_encoders(['jxl:all,invalid'])
 
+    def test_all_encoders_uses_default_presets_including_non_png(self):
+        expected = {encoder: presets for encoder, presets in benchmark.DEFAULT_PRESETS.items() if presets}
+        self.assertEqual(benchmark.select_encoders(['all']), expected)
+        self.assertEqual(benchmark.select_encoders(['all', 'qoi']), expected)
+        self.assertEqual(benchmark.select_encoders(['qoi', 'all']), expected)
+
     def test_presets_belong_to_each_encoder_and_repeated_selections_merge(self):
         self.assertEqual(benchmark.select_encoders(['lastpng:3,1', 'webp:5,6', 'lastpng:2']),
                          {'lastpng': ('1', '2', '3'), 'webp': ('5', '6')})
@@ -163,6 +324,20 @@ class EncoderSelectionTests(unittest.TestCase):
                          {'lastpng': benchmark.PRESETS['lastpng']})
         self.assertEqual(benchmark.select_encoders(['lastpng', 'lastpng:1']),
                          {'lastpng': benchmark.PRESETS['lastpng']})
+
+    def test_optipng_presets_and_worker_limit(self):
+        self.assertEqual(benchmark.select_encoders(['optipng']), {'optipng': ('1', '2')})
+        self.assertEqual(benchmark.select_encoders(['optipng:all']), {'optipng': tuple(map(str, range(1, 8)))})
+        with self.assertRaisesRegex(ValueError, 'unknown presets for optipng: 0'):
+            benchmark.select_encoders(['optipng:0'])
+        self.assertEqual(benchmark.select_encoders(['optipng:2']), {'optipng': ('2',)})
+        with patch('sys.argv', ['benchmark.py', 'test.sqlite', '--encoder', 'optipng', '--workers', '9']), \
+                patch('sys.stderr', new_callable=io.StringIO) as stderr, patch.object(benchmark, 'load_rust') as load:
+            with self.assertRaises(SystemExit) as caught:
+                benchmark.main()
+            self.assertEqual(caught.exception.code, 2)
+            self.assertIn('at most eight workers', stderr.getvalue())
+            load.assert_not_called()
 
     def test_invalid_selections_fail_before_loading_native_libraries(self):
         for selection in ('unknown', 'lastpng:fastest', 'lastpng:', ':1', ':', ':all,1', ':all,',
@@ -434,12 +609,12 @@ class MigrationTests(unittest.TestCase):
             benchmark.list_series(db, Path('some database.sqlite'))
         text = output.getvalue()
         lines = text.splitlines()
-        self.assertEqual(next(line.split()[:8] for line in lines if line.startswith('lastpng:1')),
-                         ['lastpng:1', '3', '4', '4', '3', '1', '0', '0'])
-        self.assertEqual(next(line.split()[:10] for line in lines if line.startswith('lastpng:2')),
-                         ['lastpng:2', '1', '2', '4', '1', '1', '1', '1', '8', 'version'])
-        self.assertEqual(next(line.split()[:8] for line in lines if line.startswith('lastpng:3')),
-                         ['lastpng:3', '0', '0', '4', '0', '0', '0', '4'])
+        self.assertEqual(re.split(r' {2,}', next(line for line in lines if line.startswith('Encoder:preset'))),
+                         ['Encoder:preset', 'OK Done total', 'Default', 'Workers', 'Version'])
+        self.assertEqual([re.split(r' {2,}', line) for line in lines if line.startswith('lastpng:')],
+                         [['lastpng:1', '3 4 4', '+', '4', 'version'],
+                          ['lastpng:2', '1 2 4', '+', '8', 'version'],
+                          ['lastpng:3', '0 0 4', '+', '4', 'version']])
         commands = [shlex.split(line) for line in lines if line.startswith('python ')]
         self.assertEqual(commands, [
             ['python', 'benchmark.py', 'some database.sqlite', '--encoder', 'lastpng:2',
@@ -462,9 +637,9 @@ class MigrationTests(unittest.TestCase):
             benchmark.list_series(db, Path('test.sqlite'))
         text = output.getvalue()
         self.assertIn('another | darwin/arch | cpu', text)
-        self.assertEqual([line.split()[:8] for line in text.splitlines() if line.startswith('lastpng:1')],
-                         [['lastpng:1', '0', '1', '1', '0', '1', '0', '0'],
-                          ['lastpng:1', '2', '2', '2', '2', '0', '0', '0']])
+        self.assertEqual([line.split() for line in text.splitlines() if line.startswith('lastpng:1')],
+                         [['lastpng:1', '0', '1', '1', '+', '4', 'version'],
+                          ['lastpng:1', '2', '2', '2', '+', '4', 'version']])
         self.assertIn('All series are complete.', text)
         self.assertNotIn('python ', text)
 
@@ -474,8 +649,8 @@ class MigrationTests(unittest.TestCase):
         before = list(db.iterdump())
         with patch('sys.stdout', new_callable=io.StringIO) as output:
             benchmark.list_series(db, Path('test.sqlite'))
-        self.assertEqual(next(line.split()[:8] for line in output.getvalue().splitlines()
-                              if line.startswith('lastpng:1')), ['lastpng:1', '1', '1', '2', '1', '0', '1', '0'])
+        self.assertEqual(next(line.split() for line in output.getvalue().splitlines()
+                              if line.startswith('lastpng:1')), ['lastpng:1', '1', '1', '2', '+', '4', 'version'])
         self.assertIn('--encoder lastpng:1 --workers 4', output.getvalue())
         self.assertNotIn('--repeats', output.getvalue())
         self.assertNotIn('--repeat-max-mb', output.getvalue())
@@ -499,6 +674,21 @@ class MigrationTests(unittest.TestCase):
             self.assertIn('lastpng:1', output.getvalue())
             self.assertEqual(path.read_bytes(), before)
             self.assertEqual(sorted(p.name for p in Path(directory).iterdir()), ['test.sqlite'])
+            for machine, arch in [('arm64','arm64'), ('aarch64','arm64'), ('x86_64','amd64')]:
+                default_path = Path(directory) / f'iteration-{arch}.sqlite'
+                with sqlite3.connect(default_path) as db:
+                    source.backup(db)
+                default_before = default_path.read_bytes()
+                with self.subTest(machine=machine), \
+                        patch('sys.argv', ['benchmark.py', '--list']), \
+                        patch.object(benchmark, 'HERE', Path(directory)), \
+                        patch.object(benchmark.platform, 'machine', return_value=machine), \
+                        patch('sys.stdout', new_callable=io.StringIO) as output, \
+                        patch.object(benchmark, 'FFI') as ffi:
+                    benchmark.main()
+                ffi.assert_not_called()
+                self.assertIn('lastpng:1', output.getvalue())
+                self.assertEqual(default_path.read_bytes(), default_before)
             manifest = Path(directory) / 'subset.jsonl'
             with patch('sys.argv', ['benchmark.py', str(path), '--list', '--manifest', str(manifest)]), \
                     patch('sys.stdout', new_callable=io.StringIO) as output, \
