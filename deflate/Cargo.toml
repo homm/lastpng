@@ -5,6 +5,7 @@ edition = "2024"
 license = "MIT"
 description = "Streaming zlib compression with optional match-distance hints"
 repository = "https://github.com/homm/lastpng"
+publish = ["crates-io"]
 
 [lints]
 workspace = true
