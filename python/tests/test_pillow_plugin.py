@@ -4,7 +4,7 @@ import importlib.util
 import io
 import random
 import struct
-import tracemalloc
+import sys
 import weakref
 import zlib
 from unittest.mock import Mock, call, patch
@@ -18,6 +18,8 @@ import LastPNGImagePlugin
 
 @pytest.fixture
 def rust_decoder():
+    if LastPNGImagePlugin._PILLOW_LAYOUT is None:
+        pytest.skip("requires an audited Pillow ABI")
     with patch.dict(Image.OPEN), patch.dict(Image.DECODERS):
         LastPNGImagePlugin.register_as_default(encoder=False)
         yield
@@ -78,6 +80,8 @@ def test_static_png_uses_rust_with_either_truncated_loading_setting(rust_decoder
 
 @pytest.mark.parametrize("allow_truncated", [False, True])
 def test_static_png_streams_compressed_data(rust_decoder, monkeypatch, allow_truncated):
+    import tracemalloc
+
     monkeypatch.setattr(ImageFile, "LOAD_TRUNCATED_IMAGES", allow_truncated)
     source = Image.frombytes("RGB", (512, 512), random.Random(371).randbytes(512 * 512 * 3))
     fp = io.BytesIO()
@@ -292,7 +296,7 @@ def test_apng_subframes_blending_disposal_and_metadata_match_pillow(
         for index in [0, 1, 2, 0, 2, 1]:
             reference.seek(index)
             decoded.seek(index)
-            if mode == "I;16" and blend == 1 and index > 0:
+            if reference.mode == "I;16" and blend == 1 and index > 0:
                 # Pillow's shared compositor cannot convert I;16 to an RGBA mask.
                 for image in (reference, decoded):
                     with pytest.raises(ValueError, match="conversion from I;16 to RGBA"):
@@ -596,6 +600,8 @@ def test_apng_restores_positions_without_underlying_backward_seek(rust_decoder):
 
 @pytest.mark.parametrize("operation", ["load", "verify", "reload"])
 def test_apng_shared_buffer_memory_stays_bounded(rust_decoder, monkeypatch, operation):
+    import tracemalloc
+
     rng = random.Random(371)
     frames = [Image.frombytes("RGB", (256, 256), rng.randbytes(256 * 256 * 3)) for _ in range(16)]
     fp = io.BytesIO()
@@ -620,6 +626,8 @@ def test_apng_shared_buffer_memory_stays_bounded(rust_decoder, monkeypatch, oper
 
 @pytest.mark.parametrize("kind", ["static_header", "apng_header", "apng_tail"])
 def test_png_metadata_does_not_accumulate_in_replay_buffer(rust_decoder, kind):
+    import tracemalloc
+
     frames = [Image.new("RGB", (1, 1), color) for color in ("red", "blue")]
     fp = io.BytesIO()
     frames[0].save(fp, format="PNG", save_all=kind != "static_header", append_images=frames[1:])
@@ -791,8 +799,9 @@ def encode(image, **options):
     return Image.open(io.BytesIO(buffer.getvalue()))
 
 
+@pytest.mark.skipif(LastPNGImagePlugin._PILLOW_LAYOUT is None, reason="requires an audited Pillow ABI")
 @pytest.mark.parametrize("mode", ["L", "P", "RGB", "RGBA", "LA"])
-def test_multiblock_round_trip(mode):
+def test_native_rows_encoding_does_not_copy_pixels(mode):
     previous = Image.core.get_block_size()
     try:
         Image.core.set_block_size(4096)
@@ -806,8 +815,10 @@ def test_multiblock_round_trip(mode):
             value = 1 + (x * 7 + y * 11) % 79
             pixel = tuple(value + i * 31 for i in range(len(mode)))
             source.putpixel((x, y), pixel if len(mode) > 1 else value)
-    with patch.object(Image.Image, "tobytes", side_effect=AssertionError):
+    with patch.object(Image.Image, "tobytes", side_effect=AssertionError), \
+            patch.object(LastPNGImagePlugin, "_raster", wraps=LastPNGImagePlugin._raster) as raster:
         actual = encode(source, level=2)
+    raster.assert_called_once()
     assert actual.convert("RGBA").tobytes() == source.convert("RGBA").tobytes()
 
 
@@ -826,8 +837,11 @@ def test_grayscale_sample_depth(mode, level):
     assert b"\x00\x00\x00\x02tRNS" + wire_key.to_bytes(2, "big") in buffer.getvalue()
     buffer.seek(0)
     result = Image.open(buffer)
-    assert result.mode == mode
-    assert result.tobytes() == source.tobytes()
+    reference = io.BytesIO()
+    source.save(reference, format="PNG")
+    reference.seek(0)
+    assert result.mode == Image.open(reference).mode
+    assert result.convert(mode).tobytes() == source.tobytes()
 
 
 @pytest.fixture
@@ -843,7 +857,9 @@ def plugin_at_version(monkeypatch):
         yield load
 
 
-@pytest.mark.parametrize("suffix", [".post0", ".post3", ".dev0"])
+@pytest.mark.skipif(LastPNGImagePlugin._PILLOW_LAYOUT is None,
+                    reason="requires an audited Pillow decoder ABI")
+@pytest.mark.parametrize("suffix", [".post0", ".post3", ".dev0", "rc1", "+custom"])
 def test_version_suffixes_use_native_encoding_and_decoding(plugin_at_version, suffix):
     plugin = plugin_at_version(PIL.__version__ + suffix)
     plugin.register_as_default(encoder=False)
@@ -858,24 +874,64 @@ def test_version_suffixes_use_native_encoding_and_decoding(plugin_at_version, su
 
 
 @pytest.mark.parametrize(("version", "layout"), [
+    ("10.3.0", "Imaging11 *"),
+    ("10.4.0", "Imaging11 *"),
     ("11.99.7", "Imaging11 *"),
     ("12.99.7.post0", "Imaging12 *"),
     ("13.0.1", "Imaging12 *"),
 ])
-def test_supported_pillow_major_versions_import(plugin_at_version, version, layout):
-    assert plugin_at_version(version)._PILLOW_LAYOUT == layout
+def test_supported_pillow_versions_import(plugin_at_version, version, layout):
+    expected = layout if sys.implementation.name == "cpython" else None
+    assert plugin_at_version(version)._PILLOW_LAYOUT == expected
 
 
-@pytest.mark.parametrize("version", ["10.9.9", "14.0.0", "14.0.0.post0"])
-def test_unsupported_pillow_version_rejected_on_import(plugin_at_version, version):
-    with pytest.raises(OSError, match="unsupported Pillow ABI"):
-        plugin_at_version(version)
+@pytest.mark.parametrize("version", ["9.5.0", "10.2.0", "14.0.0", "14.0.0.post0", "14.0.0rc1"])
+@pytest.mark.parametrize("animated", [False, True])
+def test_unknown_pillow_abi_decodes_through_pillow_public_api(plugin_at_version, version, animated):
+    frames = [Image.new("RGBA", (3, 2), color) for color in ((10, 20, 30, 128), (40, 50, 60, 255))]
+    stream = io.BytesIO()
+    frames[0].save(stream, format="PNG", save_all=animated, append_images=frames[1:] if animated else [])
+    opener = Image.OPEN["PNG"]
+    plugin = plugin_at_version(version)
+    plugin.register_as_default()
+    assert plugin._PILLOW_LAYOUT is None
+    assert Image.OPEN["PNG"] == opener
+    assert Image.SAVE["PNG"] == plugin.save
+    with patch.object(plugin, "_library", side_effect=AssertionError("unexpected native decoding")), \
+            patch.object(plugin, "_raster", side_effect=AssertionError("unexpected internal API")):
+        with Image.open(io.BytesIO(stream.getvalue())) as decoded:
+            for index, frame in enumerate(frames if animated else frames[:1]):
+                decoded.seek(index)
+                assert decoded.tobytes() == frame.tobytes()
 
 
-@pytest.mark.parametrize("version", ["13.0.0rc1", "13.0.0+custom"])
-def test_nonnumeric_version_components_rejected_on_import(plugin_at_version, version):
-    with pytest.raises(ValueError):
-        plugin_at_version(version)
+@pytest.mark.parametrize("mode", ["1", "L", "P", "RGB", "RGBA", "LA", "I;16"])
+@pytest.mark.parametrize("level", range(1, 7))
+@pytest.mark.parametrize("version", ["9.5.0", "10.2.0", "14.0.0"])
+def test_public_api_encoding_round_trips_without_native_raster(plugin_at_version, mode, level, version):
+    plugin = plugin_at_version(version)
+    source = Image.new(mode, (9, 5))
+    if mode == "P":
+        source.putpalette(bytes(range(240)))
+    for y in range(source.height):
+        for x in range(source.width):
+            value = 1 + (x * 7 + y * 11) % 79
+            if mode == "1":
+                pixel = 255 if (x + y) % 2 else 0
+            elif mode == "I;16":
+                pixel = value * 257 + 1
+            else:
+                pixel = tuple(value + i * 31 for i in range(len(mode))) if len(mode) > 1 else value
+            source.putpixel((x, y), pixel)
+    with patch.object(source, "getim", side_effect=AssertionError("unexpected internal API")), \
+            patch.object(plugin, "_raster", side_effect=AssertionError("unexpected internal API")), \
+            patch.object(source, "tobytes", wraps=source.tobytes) as tobytes:
+        actual = encode(source, level=level)
+    tobytes.assert_called_once_with()
+    if mode == "I;16":
+        assert actual.convert(mode).tobytes() == source.tobytes()
+    else:
+        assert actual.convert("RGBA").tobytes() == source.convert("RGBA").tobytes()
 
 
 def test_metadata_and_icc_family():
@@ -1038,6 +1094,8 @@ def test_output_callback_error_propagates_and_releases_image():
         with pytest.raises(BrokenPipeError, match="from sink"):
             image.save(Broken(), format="LASTPNG")
         del image
+        if sys.implementation.name != "cpython":
+            gc.collect()
         assert reference() is None
     finally:
         if gc_enabled:

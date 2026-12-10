@@ -316,14 +316,14 @@ jobs:
         run: sh .github/scripts/test-wheel.sh wheels/*.whl
 
   test-python:
-    name: Test / CPython ${{ matrix.python }}
+    name: Test / Python ${{ matrix.python }}
     needs: build-linux
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     strategy:
       fail-fast: false
       matrix:
-        python: ['3.10', '3.11', '3.13', '3.14', '3.15', '3.15t']
+        python: ['3.10', '3.11', '3.13', '3.14', '3.15', '3.15t', 'pypy3.11']
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -340,10 +340,35 @@ jobs:
           python -m pip install --only-binary=:all: pytest wheels/*.whl
           python -m pytest -q -p no:cacheprovider python/tests
 
+  test-legacy-pillow:
+    name: Test / Pillow ${{ matrix.pillow }}
+    needs: build-linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        pillow: ['9.5.0', '10.2.0']
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: '*-py3-none-manylinux_2_28_x86_64.whl'
+          path: wheels
+          merge-multiple: true
+          skip-decompress: true
+      - name: Test installed wheel
+        run: |
+          python -m pip install --only-binary=:all: pytest 'Pillow==${{ matrix.pillow }}' wheels/*.whl
+          python -m pytest -q -p no:cacheprovider python/tests
+
   publish:
     name: Publish to PyPI
     if: github.ref == 'refs/heads/main'
-    needs: [test-linux, test-macos, test-windows, test-python]
+    needs: [test-linux, test-macos, test-windows, test-python, test-legacy-pillow]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     environment: pypi

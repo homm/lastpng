@@ -16,14 +16,15 @@ from _lastpng._abi import ffi
 
 # Audited prefixes from src/libImaging/Imaging.h up to and including image.
 _LAYOUTS = {
+    10: "Imaging11 *",
     11: "Imaging11 *",
     12: "Imaging12 *",
     13: "Imaging12 *",
 }
-_PILLOW_VERSION = tuple(map(int, PIL.__version__.split(".")[:3]))
-_PILLOW_LAYOUT = _LAYOUTS.get(_PILLOW_VERSION[0]) if sys.implementation.name == "cpython" else None
-if _PILLOW_LAYOUT is None:
-    raise OSError(f"unsupported Pillow ABI: {sys.implementation.name} / Pillow {PIL.__version__}")
+_PILLOW_VERSION = tuple(map(int, PIL.__version__.split(".")[:2]))
+_PILLOW_MAJOR = _PILLOW_VERSION[0]
+_PILLOW_LAYOUT = (_LAYOUTS.get(_PILLOW_MAJOR)
+                  if sys.implementation.name == "cpython" and _PILLOW_VERSION >= (10, 3) else None)
 
 
 @lru_cache(maxsize=2)
@@ -37,7 +38,8 @@ def _raster(capsule, layout, size):
     get_pointer = ctypes.pythonapi.PyCapsule_GetPointer
     get_pointer.argtypes = (ctypes.py_object, ctypes.c_char_p)
     get_pointer.restype = ctypes.c_void_p
-    raster = ffi.cast(layout, get_pointer(capsule, b"Pillow Imaging"))
+    name = b"PIL Imaging" if _PILLOW_MAJOR == 10 else b"Pillow Imaging"
+    raster = ffi.cast(layout, get_pointer(capsule, name))
     if (raster.xsize, raster.ysize) != size or raster.image == ffi.NULL:
         raise OSError("unexpected Pillow raster layout")
     return raster
@@ -294,8 +296,12 @@ class _PngImageFile(PngImagePlugin.PngImageFile):
     def _close_fp(self):
         self._release_reader()
         # Release handles while preserving the pending tile of an unloaded frame.
-        self.tile = [tile._replace(args=(None,)) if tile.codec_name == "lastpng_png" else tile
-                     for tile in self.tile]
+        if _PILLOW_MAJOR == 10:
+            self.tile = [(tile[0], tile[1], tile[2], (None,)) if tile[0] == "lastpng_png" else tile
+                         for tile in self.tile]
+        else:
+            self.tile = [tile._replace(args=(None,)) if tile.codec_name == "lastpng_png" else tile
+                         for tile in self.tile]
         super()._close_fp()
 
     def load_prepare(self):
@@ -338,9 +344,9 @@ class _PngImageFile(PngImagePlugin.PngImageFile):
                 state = self._lastpng_reader = [reader, allow_truncated, errors]
             # Pillow has already read the chunk header and any fdAT sequence number.
             args = (self.png, state, self.tell(), self._PngImageFile__idat)
-        self.tile = [self.tile[0]._replace(
-            codec_name="lastpng_png",
-            args=args,
+        tile = self.tile[0]
+        self.tile = [("lastpng_png", tile[1], tile[2], args)] if _PILLOW_MAJOR == 10 else [tile._replace(
+            codec_name="lastpng_png", args=args,
         )]
         self._PngImageFile__idat = 0
 
@@ -434,6 +440,8 @@ def save(im, fp, filename):
     if im.mode not in formats:
         raise OSError(f"cannot write mode {im.mode} as LASTPNG")
     color, depth, packing = formats[im.mode]
+    if layout is None and im.mode != "I;16":
+        packing = lib.LASTPNG_PACKED
     if im.encoderinfo.get("bits", depth) != depth:
         raise ValueError("LASTPNG selects the output bit depth automatically")
     level = im.encoderinfo.get("level", 3)
@@ -442,15 +450,19 @@ def save(im, fp, filename):
     icc = im.encoderinfo.get("icc_profile", im.info.get("icc_profile"))
     before, after = _metadata(im, icc)
     palette, trns = _palette_and_transparency(im)
-    capsule = im.getim()
-    raster = _raster(capsule, layout, im.size)
     config = ffi.new("lastpng_config *", dict(width=im.width, height=im.height, depth=depth,
                      color=color, layout=packing, level=level, preserve_color_space=bool(icc),
                      palette=ffi.from_buffer(palette), palette_len=len(palette),
                      transparency=ffi.from_buffer(trns), transparency_len=len(trns)))
     error = ffi.new("lastpng_error *")
     handle = ffi.new("lastpng_encoder **")
-    handle[0] = lib.lastpng_encoder_from_rows(config, raster.image, error)
+    if layout is None:
+        pixels = im.tobytes()
+        handle[0] = lib.lastpng_encoder_from_buffer(config, ffi.from_buffer(pixels), len(pixels), error)
+    else:
+        capsule = im.getim()
+        raster = _raster(capsule, layout, im.size)
+        handle[0] = lib.lastpng_encoder_from_rows(config, raster.image, error)
     if handle[0] == ffi.NULL:
         raise ValueError(ffi.string(error.message).decode())
     try:
@@ -498,8 +510,9 @@ Image.register_save_all("LASTPNG", save_all)
 
 
 def register_as_default(encoder=True):
-    """Enable Rust PNG decoding and, by default, LastPNG for ordinary PNG saves."""
-    Image.register_decoder("lastpng_png", _PngDecoder)
-    Image.register_open("PNG", _PngImageFile, PngImagePlugin._accept)
+    """Enable Rust decoding on audited Pillow ABIs and, by default, LastPNG saves."""
+    if _PILLOW_LAYOUT is not None:
+        Image.register_decoder("lastpng_png", _PngDecoder)
+        Image.register_open("PNG", _PngImageFile, PngImagePlugin._accept)
     if encoder:
         Image.register_save("PNG", save)

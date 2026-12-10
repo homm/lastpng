@@ -2,13 +2,13 @@
 
 The LastPNG Pillow plugin bundles the LastPNG encoder and a PNG/APNG decoder based on Rust's `png` crate. It accelerates image loading and PNG saving through Pillow's standard API. You can select LastPNG explicitly when saving or register it as the default PNG reader and writer, with Pillow handling metadata and animation composition.
 
-The LastPNG encoder is written in Rust and offers six compression levels and a C API. It is up to 16 times faster than `libpng` with `zlib` and up to 5 times faster than Rust's `png` crate, with comparable output sizes. The fastest preset achieves a throughput of 4.34 GB/s on a single Apple M4 Pro core, with an 8.23:1 compression ratio. [See the full benchmark results.](https://github.com/homm/lastpng#full-corpus-comparison)
+LastPNG is a high-performance optimizing lossless PNG encoder in Rust, with six compression levels and a C API. It encodes 22 times faster than `libpng` with `zlib` at its default compression level of 6 and 14 times faster than Rust's `png` crate at its default `balanced` preset, while producing files about 2.5% smaller. The fastest preset achieves a throughput of 6 GB/s on a single Apple M4 Pro core, with an 8.3:1 compression ratio. [See the full benchmark results.](https://github.com/homm/lastpng#encoding-benchmarks)
 
 LastPNG automatically chooses the palette, bit depth, and color type to save space. Output remains standard PNG, preserving visible colors and transparency. RGB values in fully transparent pixels may change.
 
 ## Installation
 
-Requires Python ≥3.10 and Pillow ≥11, ≤13.0.0.
+Requires Python ≥3.10 and Pillow ≥9.5.0.
 
 ```sh
 pip install lastpng
@@ -34,7 +34,7 @@ with Image.open("input.png") as image:
 
 Use `register_as_default(encoder=False)` to enable only Rust decoding and keep the current PNG encoder.
 
-Choose a compression level from 1 (fastest) to 6 (experimental, highest effort). The default is 3.
+Choose a compression level from 1 (fastest) to 6 (highest effort). The default is 3.
 
 ### Save options
 
@@ -52,7 +52,7 @@ HDR `mDCV` (24 bytes) and `cLLI` (8 bytes) are accepted once each through `pngin
 
 Encoding supports single images in modes `1`, `L`, `I;16`, `P`, `RGB`, `LA`, and `RGBA`. APNG saving uses Pillow's encoder. Decoding supports Adam7 interlacing and APNG.
 
-Supports CPython with Pillow major versions 11, 12, and 13. Unsupported versions raise an error when importing the plugin.
+On CPython with Pillow 10.3 through 13.x, encoding and decoding use direct access to Pillow's internal raster. Other versions and Python implementations encode through Pillow's public API with a pixel-buffer copy and retain Pillow's PNG/APNG decoder.
 
 ### Image access and animation
 

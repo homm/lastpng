@@ -4,13 +4,13 @@ build-backend = "hatchling.build"
 
 [project]
 name = "lastpng"
-version = "0.4.0"
+version = "0.4.1"
 description = "A vibe-coded, blazingly fast PNG compressor for Pillow"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE", "licenses/*"]
 requires-python = ">=3.10"
-dependencies = ["Pillow>=11,<=13.0.0", "cffi>=1.17"]
+dependencies = ["Pillow>=9.5.0", "cffi>=1.17"]
 
 [tool.hatch.build.targets.wheel]
 only-include = ["src/LastPNGImagePlugin.py"]
