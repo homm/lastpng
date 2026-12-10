@@ -62,6 +62,8 @@ class LastPngBuild(BuildHookInterface):
             libraries = []
             for target in targets:
                 command = ["cargo", "build", "--lib", "--release", "--locked", "--message-format=json-render-diagnostics"]
+                if name == "lastpng":
+                    command += ["--features", "c-api"]
                 if target:
                     command += ["--target", target]
                 artifacts = subprocess.check_output(command, cwd=crate, text=True)

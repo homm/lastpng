@@ -13,6 +13,7 @@
 use std::error::Error;
 pub mod deflate;
 mod encode;
+#[cfg(feature = "c-api")]
 mod ffi;
 pub use encode::*;
 mod color;

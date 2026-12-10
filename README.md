@@ -223,7 +223,7 @@ For custom metadata handling, inspect `output_info()` and use `write_image_chunk
 
 ## C API
 
-Build with `cargo build --release` and link against `lastpng` in `target/release`. Pass a contiguous pixel buffer or an array of row pointers. Keep pixel, palette, and transparency data alive and unchanged until writing finishes.
+Build with `cargo build --release --features c-api` and link against `lastpng` in `target/release`. Pass a contiguous pixel buffer or an array of row pointers. Keep pixel, palette, and transparency data alive and unchanged until writing finishes.
 
 Use `lastpng_encoder_write_png` for a complete file. To write your own metadata, query `lastpng_encoder_output_info` for the header and use `lastpng_encoder_write_image_chunks` for the palette, transparency, and image data. Both write functions consume the encoder. See the [C API and callback contract](include/lastpng.h).
 

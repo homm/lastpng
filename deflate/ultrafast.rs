@@ -2,6 +2,7 @@
 use super::Adler32;
 use std::io::{self, Write};
 use std::mem::MaybeUninit;
+use std::sync::LazyLock;
 
 // The pretrained tree and its serialized header come from fdeflate 0.3.7.
 // See licenses/fdeflate-LICENSE-MIT.
@@ -50,7 +51,7 @@ const CODES: [u16; 286] = {
 };
 
 // Each entry packs two little-endian literal codes and their total bit count.
-static PAIRS: [u32; 65536] = {
+static PAIRS: LazyLock<[u32; 65536]> = LazyLock::new(|| {
     let mut pairs = [0; 65536];
     let mut i = 0;
     while i < pairs.len() {
@@ -62,7 +63,7 @@ static PAIRS: [u32; 65536] = {
         i += 1;
     }
     pairs
-};
+});
 
 // A zero run starts with a literal. Encode the remaining 0..257 zeros
 // as literals or a single length with distance one (one zero bit).
@@ -99,6 +100,7 @@ impl Bits<'_> {
     // Keep the hot loop independent of the output writer so the literal
     // and zero-run paths can be compiled together inside this crate.
     fn encode(&mut self, mut input: &[u8]) {
+        let pairs = LazyLock::force(&PAIRS);
         // Four zeros already encode as four literals. Only longer runs
         // need a scan, and the last four bytes can always use symbol().
         while input.len() >= 5 {
@@ -122,12 +124,12 @@ impl Bits<'_> {
                 input = &input[n..];
                 continue;
             }
-            let (a, n) = Self::literal_codes(word);
+            let (a, n) = Self::literal_codes(pairs, word);
             input = &input[4..];
             if let Some(next) = input.first_chunk() {
                 let next = u32::from_le_bytes(*next);
                 if next != 0 {
-                    let (b, m) = Self::literal_codes(next);
+                    let (b, m) = Self::literal_codes(pairs, next);
                     self.put_pair(a, n, b, m);
                     input = &input[4..];
                     continue;
@@ -180,9 +182,9 @@ impl Bits<'_> {
         self.put(u64::from(code) << prefix, prefix + u32::from(bits));
     }
 
-    fn literal_codes(word: u32) -> (u64, u32) {
-        let lo = PAIRS[word as u16 as usize];
-        let hi = PAIRS[(word >> 16) as usize];
+    fn literal_codes(pairs: &[u32; 65536], word: u32) -> (u64, u32) {
+        let lo = pairs[word as u16 as usize];
+        let hi = pairs[(word >> 16) as usize];
         let bits = u64::from(lo & 0xffffff) | (u64::from(hi & 0xffffff) << (lo >> 24));
         (bits, (lo >> 24) + (hi >> 24))
     }
