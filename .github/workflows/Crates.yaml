@@ -59,8 +59,15 @@ jobs:
         uses: actions/attest@v4
         with:
           subject-path: target/package/tmp-registry/*.crate
-      - uses: actions/upload-artifact@v7
+      - name: Upload LastPNG crate
+        uses: actions/upload-artifact@v7
         with:
           archive: false
-          path: target/package/tmp-registry/*.crate
+          path: target/package/tmp-registry/lastpng-[0-9]*.crate
+          if-no-files-found: error
+      - name: Upload DEFLATE crate
+        uses: actions/upload-artifact@v7
+        with:
+          archive: false
+          path: target/package/tmp-registry/lastpng-deflate-[0-9]*.crate
           if-no-files-found: error
