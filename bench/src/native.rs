@@ -105,7 +105,10 @@ fn normalize(image: &mut Prepared, encoder: &str) -> bool {
         return false;
     }
     if encoder == "fnbli"
-        && !matches!(image.frame.color_type, ColorType::Rgb | ColorType::Grayscale)
+        && !matches!(
+            image.frame.color_type,
+            ColorType::Rgb | ColorType::Grayscale
+        )
     {
         return false;
     }

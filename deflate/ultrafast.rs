@@ -6,10 +6,11 @@ use std::sync::LazyLock;
 
 // The pretrained tree and its serialized header come from fdeflate 0.3.7.
 // See licenses/fdeflate-LICENSE-MIT.
-const HEADER: [u8; 54] = [
-    120, 1, 237, 192, 3, 160, 36, 89, 150, 198, 241, 255, 119, 238, 141, 200, 204, 167, 114, 75,
-    99, 174, 109, 219, 182, 109, 219, 182, 109, 219, 182, 109, 105, 140, 158, 150, 74, 175, 158,
-    50, 51, 34, 238, 249, 118, 183, 106, 122, 166, 135, 59, 107, 213, 15,
+// BFINAL is clear. The last byte contains five bits of the dynamic header.
+const BLOCK_HEADER: [u8; 52] = [
+    236, 192, 3, 160, 36, 89, 150, 198, 241, 255, 119, 238, 141, 200, 204, 167, 114, 75, 99, 174,
+    109, 219, 182, 109, 219, 182, 109, 219, 182, 109, 105, 140, 158, 150, 74, 175, 158, 50, 51, 34,
+    238, 249, 118, 183, 106, 122, 166, 135, 59, 107, 213, 15,
 ];
 const HUFFMAN_LENGTHS: [u8; 286] = [
     2, 3, 4, 5, 5, 6, 6, 7, 7, 7, 8, 8, 8, 8, 8, 9, 9, 9, 9, 9, 9, 9, 10, 10, 10, 10, 10, 10, 10,
@@ -163,6 +164,13 @@ impl Bits<'_> {
         };
     }
 
+    fn align(&mut self) {
+        let padding = self.position.next_multiple_of(8) - self.position;
+        if padding != 0 {
+            self.put(0, padding as u32);
+        }
+    }
+
     fn symbol(&mut self, symbol: usize) {
         self.put(CODES[symbol] as u64, HUFFMAN_LENGTHS[symbol] as u32);
     }
@@ -205,7 +213,7 @@ impl Bits<'_> {
     }
 }
 
-pub const BLOCK_BYTES: usize = 32768;
+pub const BLOCK_BYTES: usize = 8 * 1024;
 
 pub(super) struct Encoder<W> {
     writer: W,
@@ -213,6 +221,7 @@ pub(super) struct Encoder<W> {
     out: Vec<u8>,
     pending: u64,
     count: u32,
+    compressed: bool,
     checksum: Adler32,
     failed: bool,
 }
@@ -222,43 +231,75 @@ impl<W: Write> Encoder<W> {
         Self {
             writer,
             input: Vec::new(),
-            out: HEADER[..53].to_vec(),
-            pending: u64::from(HEADER[53]),
-            count: 5,
+            out: vec![120, 1],
+            pending: 0,
+            count: 0,
+            compressed: false,
             checksum: Adler32::new(),
             failed: false,
         }
     }
 
-    fn chunk(&mut self, chunk: &[u8], last: bool) -> io::Result<()> {
-        self.checksum.write_slice(chunk);
+    fn append_bits(&mut self, capacity: usize, encode: impl FnOnce(&mut Bits<'_>)) {
+        self.out.reserve(capacity);
         let start = self.out.len();
-        // Twelve bits per literal, the trailer and a wide store.
-        self.out.reserve((chunk.len() * 3).div_ceil(2) + 16);
         let mut bits = Bits {
             dst: self.out.spare_capacity_mut(),
             position: self.count as usize,
             pending: self.pending,
         };
-        bits.encode(chunk);
-        if last {
-            bits.symbol(256);
-            if !bits.position.is_multiple_of(8) {
-                bits.put(0, 8 - (bits.position % 8) as u32);
-            }
-        }
+        encode(&mut bits);
         self.pending = bits.pending;
         self.count = (bits.position % 8) as u32;
         let used = bits.position / 8;
-        // Every put initializes the entire committed prefix, including
-        // overlapping stores. No uninitialized suffix is exposed.
+        // Every put initializes the committed prefix, including overlapping stores.
         unsafe { self.out.set_len(start + used) };
-        if last {
-            self.out
-                .extend_from_slice(&self.checksum.checksum().to_be_bytes());
+    }
+
+    fn chunk(&mut self, chunk: &[u8]) -> io::Result<()> {
+        self.checksum.write_slice(chunk);
+        let (before, pending, count) = (self.out.len(), self.pending, self.count);
+        if !self.compressed {
+            let (&tail, prefix) = BLOCK_HEADER.split_last().unwrap();
+            self.out.extend_from_slice(prefix);
+            self.pending = u64::from(tail);
+            self.count = 5;
         }
+        // Twelve bits per literal and room for a wide store.
+        self.append_bits((chunk.len() * 3).div_ceil(2) + 16, |bits| {
+            bits.encode(chunk)
+        });
+
+        // Charge both alternatives for closing any compressed block they leave open.
+        let end_bits = usize::from(HUFFMAN_LENGTHS[256]);
+        let compressed_bits = 8 * (self.out.len() - before) + self.count as usize + end_bits;
+        let close_bits = if self.compressed { end_bits } else { 0 };
+        let stored_bits =
+            (count as usize + close_bits + 3).next_multiple_of(8) + 32 + 8 * chunk.len();
+        let stored = stored_bits <= compressed_bits;
+        if stored {
+            self.out.truncate(before);
+            self.pending = pending;
+            self.count = count;
+            let compressed = self.compressed;
+            self.append_bits(16, |bits| {
+                if compressed {
+                    bits.symbol(256);
+                }
+                bits.put(0, 3);
+                bits.align();
+            });
+            let len = chunk.len() as u16;
+            self.out.extend_from_slice(&len.to_le_bytes());
+            self.out.extend_from_slice(&(!len).to_le_bytes());
+        }
+        self.compressed = !stored;
+
         self.failed = true;
         self.writer.write_all(&self.out)?;
+        if stored {
+            self.writer.write_all(chunk)?;
+        }
         self.failed = false;
         self.out.clear();
         Ok(())
@@ -270,7 +311,7 @@ impl<W: Write> Encoder<W> {
         }
         while !bytes.is_empty() {
             if self.input.is_empty() && bytes.len() >= BLOCK_BYTES {
-                self.chunk(&bytes[..BLOCK_BYTES], false)?;
+                self.chunk(&bytes[..BLOCK_BYTES])?;
                 bytes = &bytes[BLOCK_BYTES..];
             } else {
                 let take = bytes.len().min(BLOCK_BYTES - self.input.len());
@@ -278,7 +319,7 @@ impl<W: Write> Encoder<W> {
                 bytes = &bytes[take..];
                 if self.input.len() == BLOCK_BYTES {
                     let mut input = std::mem::take(&mut self.input);
-                    self.chunk(&input, false)?;
+                    self.chunk(&input)?;
                     input.clear();
                     self.input = input;
                 }
@@ -291,8 +332,22 @@ impl<W: Write> Encoder<W> {
         if self.failed {
             return Err(io::Error::other("previous output write failed"));
         }
-        let input = std::mem::take(&mut self.input);
-        self.chunk(&input, true)?;
+        if !self.input.is_empty() {
+            let input = std::mem::take(&mut self.input);
+            self.chunk(&input)?;
+        }
+        let compressed = self.compressed;
+        self.append_bits(16, |bits| {
+            if compressed {
+                bits.symbol(256);
+            }
+            // A final fixed block with only the seven-bit end-of-block code.
+            bits.put(0b011, 10);
+            bits.align();
+        });
+        self.out
+            .extend_from_slice(&self.checksum.checksum().to_be_bytes());
+        self.writer.write_all(&self.out)?;
         Ok(self.writer)
     }
 }
@@ -302,16 +357,16 @@ mod tests {
     use super::super::{Level, Options, compress};
 
     #[test]
-    fn partial_writes_use_one_block_regardless_of_limit() {
+    fn partial_writes_keep_one_compressed_block_regardless_of_limit() {
         use super::super::Compressor;
         for limit in [None, Some(17), Some(32769)] {
             let options = Options {
                 max_block_bytes: limit.and_then(std::num::NonZeroUsize::new),
                 ..Default::default()
             };
-            let boundary = limit.unwrap_or(32768);
+            let boundary = super::BLOCK_BYTES;
             for n in [boundary - 1, boundary, boundary + 1, 2 * boundary] {
-                let data: Vec<_> = (0..n).map(|i| (i % 257) as u8).collect();
+                let data = vec![0; n];
                 let mut encoder = Compressor::new(Vec::new(), Level::Ultrafast, options);
                 for part in data.chunks(13) {
                     encoder.write(part).unwrap();
@@ -322,13 +377,60 @@ mod tests {
                     data
                 );
                 let blocks = super::super::bitstream::tests::decode_zlib(&stream).unwrap();
-                assert_eq!(blocks.len(), 1);
+                assert_eq!(blocks.iter().map(|b| b.raw_len).collect::<Vec<_>>(), [n, 0]);
                 assert_eq!(
                     stream,
                     compress(&data, Level::Ultrafast, Options::default())
                 );
             }
         }
+    }
+
+    #[test]
+    fn stored_chunks_split_compressed_runs() {
+        use super::super::bitstream::{Token, tests::decode_zlib};
+        let block = super::BLOCK_BYTES;
+        let mut data = vec![0; 2 * block];
+        data.resize(4 * block, b'a');
+        data.resize(6 * block, 0);
+
+        let stream = compress(&data, Level::Ultrafast, Options::default());
+        assert_eq!(
+            miniz_oxide::inflate::decompress_to_vec_zlib(&stream).unwrap(),
+            data
+        );
+        let blocks = decode_zlib(&stream).unwrap();
+        assert_eq!(
+            blocks.iter().map(|b| b.raw_len).collect::<Vec<_>>(),
+            [2 * block, block, block, 2 * block, 0]
+        );
+        for b in &blocks[1..3] {
+            assert!(b.tokens.iter().all(|&token| token == Token::Literal(b'a')));
+        }
+
+        let stored = compress(
+            &data[2 * block..3 * block],
+            Level::Ultrafast,
+            Options::default(),
+        );
+        assert_eq!(stored[2] & 7, 0);
+        assert_eq!(
+            miniz_oxide::inflate::decompress_to_vec_zlib(&stored).unwrap(),
+            &data[2 * block..3 * block]
+        );
+    }
+
+    #[test]
+    fn empty_stream_has_a_final_block() {
+        let stream = compress(&[], Level::Ultrafast, Options::default());
+        assert!(
+            miniz_oxide::inflate::decompress_to_vec_zlib(&stream)
+                .unwrap()
+                .is_empty()
+        );
+        let blocks = super::super::bitstream::tests::decode_zlib(&stream).unwrap();
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].raw_len, 0);
     }
 
     #[test]
@@ -341,7 +443,8 @@ mod tests {
             data.push(255);
             data.resize(data.len() + n, 0);
         }
-        for n in [1, 2, 3, 4, 32767, 32768, 32769, data.len()] {
+        let block = super::BLOCK_BYTES;
+        for n in [1, 2, 3, 4, block - 1, block, block + 1, data.len()] {
             let decoded = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(
                 &compress(&data[..n], Level::Ultrafast, Options::default()),
                 n,

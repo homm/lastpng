@@ -43,7 +43,7 @@ pub mod internals {
 /// Individual inputs may compress better at a cheaper level.
 #[derive(Clone, Copy, Debug)]
 pub enum Level {
-    /// Pretrained codes and zero runs. Ignores distance hints and can expand noisy data.
+    /// Pretrained codes, zero runs, and stored fallback. Ignores distance hints.
     Ultrafast,
     /// Greedy search with one dictionary entry per hash and reusable block storage.
     Fast,
@@ -64,7 +64,7 @@ pub struct Options {
     /// Maximum uncompressed bytes per block, normally 2 MiB. Smaller blocks
     /// bound pending input and tokens but can change compression. The limit
     /// applies to each block. None allows merging up to internal arithmetic limits.
-    /// Ultrafast ignores this limit and streams one block with bounded memory.
+    /// Ultrafast ignores this limit and evaluates stored fallback in 8 KiB chunks.
     pub max_block_bytes: Option<std::num::NonZeroUsize>,
 }
 
@@ -557,7 +557,7 @@ mod tests {
             let expected = compress(&raw, level, options);
             let blocks = bitstream::tests::decode_zlib(&expected).unwrap();
             if matches!(level, Level::Ultrafast) {
-                assert_eq!(blocks.len(), 1);
+                assert_eq!(blocks[0].raw_len, raw.len());
             } else {
                 assert!(blocks.iter().all(|b| b.raw_len <= 4096));
             }

@@ -1276,7 +1276,7 @@ mod tests {
 
     #[test]
     fn ultrafast_batches_preserve_fixed_filter_stream_at_block_boundaries() {
-        let block = 32768;
+        let block = lastpng_deflate::internals::ULTRAFAST_BLOCK_BYTES;
         for stride in [127, block - 2, block - 1, block, 2 * block + 3] {
             let height = (3 * block / stride + 2) as u32;
             let pixels: Vec<_> = (0..stride * height as usize)

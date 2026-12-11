@@ -21,7 +21,7 @@ The **Practical frontier** consists of Pareto-optimal presets that reduce file s
 
 The benchmark measures in-memory PNG encoding on an Apple M4 Pro using a [1 GB test corpus](corpus/) of 4,079 images. Each encoded image is decoded and verified against the original.
 
-- LastPNG 0.4.0. This library.
+- LastPNG 0.4.2. This library.
 - Rust's `png` crate 0.18.1.
 - `libpng` 1.6.59 built with `zlib` 1.4. Preset 6 selects zlib compression level 6.
 - `libpng` 1.6.59 built with `zlib-ng` 2.3.3 for DEFLATE compression.
@@ -31,7 +31,6 @@ The benchmark measures in-memory PNG encoding on an Apple M4 Pro using a [1 GB t
 - OxiPNG 10.2.1 using Zopfli for DEFLATE compression.
 - OptiPNG 7.9.1, a long-established PNG optimizer and the original basis for OxiPNG.
 - ZopfliPNG 1.0.3, Google's PNG optimizer built around Zopfli compression.
-- QOI, the reference Quite OK Image encoder (commit `ffb2d2c`).
 
 <img src="docs/m4pro-default.png"/>
 
@@ -140,12 +139,13 @@ This comparison shows where PNG remains competitive when the output format is un
 
 The benchmark measures in-memory encoding on an Apple M4 Pro using the 4,035 images from the [main corpus](corpus/) supported by all five formats.
 
-- LastPNG, the PNG encoder described above.
+- LastPNG 0.4.2. This library.
 - `libwebp` 1.6.0 in lossless mode, using presets equivalent to `cwebp -z N`.
 - QOI, the reference Quite OK Image encoder (commit `ffb2d2c`).
 - `libjxl` 0.13.0 in lossless JPEG XL mode, preserving the original color space and sample depth.
 - `jixel` 0.5.14, a single-threaded Rust encoder for lossless JPEG XL.
 - `libheif` 1.23.7.4 with the AOM AV1 encoder 3.15.2 in lossless AVIF mode, using the RGB/GBR identity transform and 4:4:4 sampling for color images.
+- `fpng` 1.0.6, included in this comparison because its PNG output is limited to non-interlaced 8-bit RGB and RGBA.
 
 <img src="docs/m4pro-default-formats.png"/>
 

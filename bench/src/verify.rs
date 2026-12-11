@@ -179,15 +179,24 @@ mod tests {
     fn oxipng_zopfli_preserves_pixels_at_every_preset() {
         for (depth, color, samples) in [
             (png::BitDepth::Eight, png::ColorType::Rgb, &[17, 34, 51][..]),
-            (png::BitDepth::Eight, png::ColorType::Rgba, &[17, 34, 51, 128][..]),
-            (png::BitDepth::Sixteen, png::ColorType::Rgba, &[17, 18, 34, 35, 51, 52, 128, 129][..]),
+            (
+                png::BitDepth::Eight,
+                png::ColorType::Rgba,
+                &[17, 34, 51, 128][..],
+            ),
+            (
+                png::BitDepth::Sixteen,
+                png::ColorType::Rgba,
+                &[17, 18, 34, 35, 51, 52, 128, 129][..],
+            ),
             (png::BitDepth::One, png::ColorType::Grayscale, &[128][..]),
         ] {
             let input = image(depth, color, samples);
             let reference = decode(&input).unwrap();
             for preset in 0..=6 {
                 let mut prepared = crate::decode(&input, png::Transformations::IDENTITY).unwrap();
-                let (_, output) = crate::encode("oxipng-zopfli", &preset.to_string(), &mut prepared).unwrap();
+                let (_, output) =
+                    crate::encode("oxipng-zopfli", &preset.to_string(), &mut prepared).unwrap();
                 compare(&reference, &output).unwrap();
             }
         }

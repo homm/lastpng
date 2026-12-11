@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "lastpng"
-version = "0.4.1"
+version = "0.4.2"
 description = "A vibe-coded, blazingly fast PNG compressor for Pillow"
 readme = "README.md"
 license = "MIT"

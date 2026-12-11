@@ -65,7 +65,10 @@ pub extern "C" fn measure_cpu(seconds: f64) -> CpuSample {
         iterations += 1;
         let elapsed = start.elapsed();
         if elapsed.as_secs_f64() >= seconds {
-            return CpuSample { iterations, elapsed_ns: elapsed.as_nanos() as u64 };
+            return CpuSample {
+                iterations,
+                elapsed_ns: elapsed.as_nanos() as u64,
+            };
         }
     }
 }
@@ -345,7 +348,10 @@ pub unsafe extern "C" fn encode_prepared_png(
 ) -> i64 {
     unsafe {
         ffi_result(error, error_len, || {
-            if matches!(CStr::from_ptr(encoder).to_bytes(), b"oxipng" | b"oxipng-zopfli") {
+            if matches!(
+                CStr::from_ptr(encoder).to_bytes(),
+                b"oxipng" | b"oxipng-zopfli"
+            ) {
                 return Err("OxiPNG requires an owned pixel buffer".into());
             }
             encode_buffer(encoder, preset, &mut *source, data, size)
