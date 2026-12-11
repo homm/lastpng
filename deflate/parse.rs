@@ -358,11 +358,23 @@ fn price_inner<const FLAT: bool, const DENSE: bool, const AVX2: bool>(
     initial: u32,
 ) -> Vec<Token> {
     let (mut lit, mut dist) = if initial == 2 {
-        let mut lit = [0; 286];
-        lit[256] = 1;
-        for &byte in raw {
-            lit[usize::from(byte)] += 1;
+        let mut histograms = [[0u32; 256]; 4];
+        let (groups, tail) = raw.as_chunks::<4>();
+        for &[a, b, c, d] in groups {
+            histograms[0][usize::from(a)] += 1;
+            histograms[1][usize::from(b)] += 1;
+            histograms[2][usize::from(c)] += 1;
+            histograms[3][usize::from(d)] += 1;
         }
+        for &byte in tail {
+            histograms[0][usize::from(byte)] += 1;
+        }
+        let [a, b, c, d] = &histograms;
+        let mut lit = [0; 286];
+        for (i, count) in lit[..256].iter_mut().enumerate() {
+            *count = a[i] + b[i] + c[i] + d[i];
+        }
+        lit[256] = 1;
         (lit, [0; 30])
     } else {
         frequencies(seed)

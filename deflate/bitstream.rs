@@ -1,5 +1,7 @@
 //! RFC 1950/1951 framing and token costs for the compression experiments.
 
+use super::scanline::Histogram;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Token {
     Literal(u8),
@@ -53,20 +55,43 @@ pub fn distance_slot(distance: u16) -> usize {
     (2 * extra + (x >> extra)) as usize
 }
 
-pub fn frequencies(tokens: &[Token]) -> ([u32; 286], [u32; 30]) {
-    let mut lit = [0; 286];
-    let mut dist = [0; 30];
-    lit[256] = 1;
-    for &token in tokens {
-        match token {
-            Token::Literal(byte) => lit[byte as usize] += 1,
-            Token::Match { len, distance } => {
-                lit[257 + length_slot(len)] += 1;
-                dist[distance_slot(distance)] += 1;
-            }
+#[inline]
+fn count_token((lit, dist): &mut Histogram, token: Token) {
+    match token {
+        Token::Literal(byte) => lit[byte as usize] += 1,
+        Token::Match { len, distance } => {
+            lit[257 + length_slot(len)] += 1;
+            dist[distance_slot(distance)] += 1;
         }
     }
+}
+
+fn sum_histograms([a, b, c, d]: &[Histogram; 4]) -> Histogram {
+    let mut lit = [0; 286];
+    let mut dist = [0; 30];
+    for (i, count) in lit.iter_mut().enumerate() {
+        *count = a.0[i] + b.0[i] + c.0[i] + d.0[i];
+    }
+    for (i, count) in dist.iter_mut().enumerate() {
+        *count = a.1[i] + b.1[i] + c.1[i] + d.1[i];
+    }
+    lit[256] = 1;
     (lit, dist)
+}
+
+pub fn frequencies(tokens: &[Token]) -> Histogram {
+    let mut histograms = [([0; 286], [0; 30]); 4];
+    let (groups, tail) = tokens.as_chunks::<4>();
+    for &[a, b, c, d] in groups {
+        count_token(&mut histograms[0], a);
+        count_token(&mut histograms[1], b);
+        count_token(&mut histograms[2], c);
+        count_token(&mut histograms[3], d);
+    }
+    for &token in tail {
+        count_token(&mut histograms[0], token);
+    }
+    sum_histograms(&histograms)
 }
 
 /// Build a complete tree, including a second one-bit code for singleton alphabets.
@@ -675,10 +700,9 @@ impl Stream {
         let mut sequences = std::mem::take(&mut self.scratch);
         sequences.clear();
         let mut pos = 0;
-        let mut lit = [0; 286];
-        let mut dist = [0; 30];
-        lit[256] = 1;
-        for &token in &block.tokens {
+        let mut histograms = [([0; 286], [0; 30]); 4];
+        for (i, &token) in block.tokens.iter().enumerate() {
+            let (lit, dist) = &mut histograms[i & 3];
             match token {
                 Token::Literal(byte) => {
                     lit[byte as usize] += 1;
@@ -694,7 +718,8 @@ impl Stream {
             }
         }
         debug_assert_eq!(pos, raw.len());
-        let result = self.sequences(sink, &sequences, (lit, dist), raw, last, header, max_bits);
+        let counts = sum_histograms(&histograms);
+        let result = self.sequences(sink, &sequences, counts, raw, last, header, max_bits);
         self.scratch = sequences;
         result
     }
