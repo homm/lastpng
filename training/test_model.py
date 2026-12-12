@@ -16,7 +16,8 @@ import train
 def scores(theta, x):
     a, w, u, b, *tail = train.parameters(theta)
     z = np.concatenate(
-        [x[:, :50], (x[:, 50:].reshape(-1, 20) @ a).reshape(-1, 32)], 1
+        [x[:, :train.ROW_INPUTS], x[:, -train.LITERAL_INPUTS:],
+         (x[:, train.ROW_INPUTS:-train.LITERAL_INPUTS].reshape(-1, 20) @ a).reshape(-1, 32)], 1
     )
     h = np.maximum(
         np.maximum(z @ w, 0).reshape(-1, 40) @ u + b, 0
@@ -53,11 +54,11 @@ class ModelTests(unittest.TestCase):
 
     def test_cached_normalized_record_inputs_preserve_gradient_across_chunks(self):
         rng = np.random.default_rng()
-        theta = rng.normal(0, .08, 1293).astype(np.float32)
-        mean = rng.normal(size=210).astype(np.float32)
-        inv = rng.uniform(.5, 2, 210).astype(np.float32)
+        theta = rng.normal(0, .08, train.PARAM_COUNT).astype(np.float32)
+        mean = rng.normal(size=train.INPUT_COUNT).astype(np.float32)
+        inv = rng.uniform(.5, 2, train.INPUT_COUNT).astype(np.float32)
         for count in (1, 257, 515):
-            rows = rng.normal(size=(count, 1055)).astype(np.float32)
+            rows = rng.normal(size=(count, train.TRACE_WIDTH)).astype(np.float32)
             tags = rng.integers(0, 5, count, dtype=np.uint8).tobytes()
             prepared = train.prepare_record(rows, mean, inv, tags)
             expected = train.gradient(rows, theta, mean, inv, tags)
@@ -65,10 +66,10 @@ class ModelTests(unittest.TestCase):
 
     def test_gradient_matches_loss_for_both_training_signals(self):
         rng = np.random.default_rng()
-        x = rng.normal(size=(15, 210))
+        x = rng.normal(size=(15, train.INPUT_COUNT))
         ds = rng.normal(size=(3, 5))
         tags = np.array([0, 2, 4])
-        count = 1293
+        count = train.PARAM_COUNT
         theta = rng.normal(0, .08, count)
         for replay in [False, True]:
             def loss(v):
@@ -101,10 +102,10 @@ class ModelTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "input.png"
             path.write_bytes(png)
-            count = 1293
+            count = train.PARAM_COUNT
             theta = rng.normal(0, .08, count).astype(np.float32)
-            mean = rng.normal(0, .1, 210).astype(np.float32)
-            inv = rng.uniform(.5, 2, 210).astype(np.float32)
+            mean = rng.normal(0, .1, train.INPUT_COUNT).astype(np.float32)
+            inv = rng.uniform(.5, 2, train.INPUT_COUNT).astype(np.float32)
             model = train.pack(theta, mean, inv)
             self.assertEqual(len(model), train.MODEL_COUNT * 4)
             size, tags, rust = train.encode(str(path), model, "rank")
@@ -113,8 +114,9 @@ class ModelTests(unittest.TestCase):
             self.assertGreater(len(trace), 0)
             replay_size, replay_tags, replay_trace = train.encode(str(path), bytes(train.MODEL_COUNT * 4), "replay", tags=tags)
             self.assertEqual((replay_size, replay_tags), (actual, chosen))
-            np.testing.assert_array_equal(replay_trace[:, :1050], trace[:, :1050])
-            raw_inputs = trace[:, :1050].reshape(-1, 210)
+            np.testing.assert_array_equal(replay_trace[:, :train.TRACE_INPUTS], trace[:, :train.TRACE_INPUTS])
+            raw_inputs = trace[:, :train.TRACE_INPUTS].reshape(-1, train.INPUT_COUNT)
+            self.assertTrue(np.any(raw_inputs[:, -train.LITERAL_INPUTS:] > 0))
             x = np.clip((raw_inputs - mean) * inv, -5, 5)
             expected = scores(theta, x)
             expected += np.maximum(-.55 * raw_inputs[:, 0].reshape(-1, 5), -12)

@@ -81,8 +81,8 @@ class ResultCacheTests(unittest.TestCase):
                         (32, 32, 8, 0, np.zeros((32, 32), dtype=np.uint8)), (64, 24, 16, 6, deep),
                         (128, 96, 8, 2, patterned)]
             try:
-                theta = np.zeros(1293, dtype=np.float32)
-                model = train.pack(theta, np.zeros(210), np.ones(210))
+                theta = np.zeros(train.PARAM_COUNT, dtype=np.float32)
+                model = train.pack(theta, np.zeros(train.INPUT_COUNT), np.ones(train.INPUT_COUNT))
                 for i, (width, height, depth, color, pixels) in enumerate(fixtures):
                     path = root / f"{i}.png"
                     png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, depth, color, 0, 0, 0))

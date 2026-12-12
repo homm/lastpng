@@ -53,13 +53,14 @@ class EpochTests(unittest.TestCase):
                 writer.writerow(["path", "split", "greedy", "max", "record", "filters"])
                 for i in range(368):
                     writer.writerow([str(i), "train" if i < 320 else "valid", 100, 90, 80, labels])
-            state = dict(theta=np.full(1293, .01, dtype=np.float32), mean=np.zeros(210), inv=np.ones(210),
-                         m=np.zeros(1293), v=np.zeros(1293), step=0, leader=0, restart_epoch=1,
+            state = dict(theta=np.full(train.PARAM_COUNT, .01, dtype=np.float32),
+                         mean=np.zeros(train.INPUT_COUNT), inv=np.ones(train.INPUT_COUNT),
+                         m=np.zeros(train.PARAM_COUNT), v=np.zeros(train.PARAM_COUNT), step=0, leader=0, restart_epoch=1,
                          lr=.00075, base_lr=.00075, anchor_bytes=28800, previous=np.full(320, 90),
                          train_paths=np.array(paths), record_weight=.9,
                          rng=json.dumps(np.random.default_rng().bit_generator.state))
             np.savez(out / "state0.npz", **state)
-            state["theta"] = np.full(1293, .02, dtype=np.float32)
+            state["theta"] = np.full(train.PARAM_COUNT, .02, dtype=np.float32)
             np.savez(out / "state1.npz", **state)
             original_checkpoint = (out / "state1.npz").read_bytes()
             args = SimpleNamespace(out=out, validate=False, lr=None, record_weight=.15, epochs=2)
@@ -80,7 +81,7 @@ class EpochTests(unittest.TestCase):
             def encoded(path, model, mode="score", tags=b"", **kwargs):
                 if mode == "replay":
                     replayed.append(path)
-                    return 80, tags, np.zeros((1, 1055), dtype=np.float32)
+                    return 80, tags, np.zeros((1, train.TRACE_WIDTH), dtype=np.float32)
                 is_leader = np.isclose(np.frombuffer(model, dtype="<f4")[420], .01)
                 size = 90 if is_leader else 99 if int(path) < 40 else 95
                 if mode == "score" and events and len(ranks) < 400:
@@ -91,7 +92,7 @@ class EpochTests(unittest.TestCase):
                 if mode == "sample":
                     sampled.append(path)
                     trial_started[path].set()
-                    return 99, b"\2", np.zeros((1, 1055), dtype=np.float32)
+                    return 99, b"\2", np.zeros((1, train.TRACE_WIDTH), dtype=np.float32)
                 self.assertEqual(mode, "score")
                 evaluations.append(path)
                 return size, b"\0", None

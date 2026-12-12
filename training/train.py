@@ -1,22 +1,26 @@
-"""Train the five-output MaxEffort correction policy on complete images."""
+"""Train the five-output MaxEffort correction policy on measured strip costs."""
 
 import argparse
 import base64
 import csv
 import ctypes as ct
+import fcntl
 import functools
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import sys
 import weakref
 import zipfile
 import zlib
 from result_cache import ResultCache
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, as_completed, wait
+from dataclasses import dataclass
 from pathlib import Path
-from threading import Lock
+from tempfile import NamedTemporaryFile
+from threading import Event, Lock
 from time import perf_counter
 
 for name in (
@@ -30,18 +34,36 @@ import numpy as np  # noqa: E402  Set BLAS thread limits before importing NumPy.
 
 HERE = Path(__file__).resolve().parent
 MODEL = HERE.parent / "models/rows.f32le"
-MODEL_COUNT = 2657
-STALE_EPOCH_STEP = 8
+ROW_INPUTS = 50
+LITERAL_INPUTS = 3
+INPUT_COUNT = ROW_INPUTS + 8 * 20 + LITERAL_INPUTS
+TRACE_INPUTS = 5 * INPUT_COUNT
+TRACE_WIDTH = TRACE_INPUTS + 5
+LOCAL_INPUTS = ROW_INPUTS + LITERAL_INPUTS
+PARAM_COUNT = 80 + (LOCAL_INPUTS + 32) * 8 + 480 + 12 + 60 + 5
+MODEL_COUNT = INPUT_COUNT * 10 + 480 + 12 + 60 + 5
+STRIP_HEIGHT = 512
+STRIP_OVERLAP = 64
+SPLIT_ABOVE = 768
+# Bump when the filter costs, trace layout or label storage changes.
+LABEL_VERSION = 3
+BATCH_SIZE = 64
+DEFAULT_LR = .0016384
+STALE_EPOCH_STEP = 24
+STALE_EPOCH_LIMIT = 128
+RESTART_SAVINGS = 512
+ROLLBACK_RATES = (0.5, 2, 0.25, 0.125)
 RESULT_CACHE = None
 CACHE_LOOKUP = ct.CFUNCTYPE(ct.c_size_t, ct.c_void_p, ct.c_size_t)
 
 
 def parameters(theta):
-    if theta.size != 1293:
-        raise ValueError("Expected 1,293 parameters for the production architecture")
-    parts = np.split(theta, [80, 736, 1216, 1228, 1288])
+    if theta.size != PARAM_COUNT:
+        raise ValueError(f"Expected {PARAM_COUNT:,} model parameters")
+    local_end = 80 + (LOCAL_INPUTS + 32) * 8
+    parts = np.split(theta, [80, local_end, local_end + 480, local_end + 492, local_end + 552])
     parts[0] = parts[0].reshape(20, 4)
-    parts[1] = parts[1].reshape(82, 8)
+    parts[1] = parts[1].reshape(LOCAL_INPUTS + 32, 8)
     parts[2] = parts[2].reshape(40, 12)
     parts[-2] = parts[-2].reshape(12, 5)
     return parts
@@ -55,10 +77,10 @@ def limit_gradient(grad, scale):
     return limited, scale
 
 
-def backward(theta, x, ds=None, *, tags=None, prior=None):
+def backward(theta, x, ds=None, *, tags=None, prior=None, targets=None, costs=None, objective="huber"):
     a, w, u, b, o, t = parameters(theta)
-    future = x[:, 50:].reshape(-1, 20)
-    z = np.concatenate([x[:, :50], (future @ a).reshape(-1, 32)], 1)
+    future = x[:, ROW_INPUTS:-LITERAL_INPUTS].reshape(-1, 20)
+    z = np.concatenate([x[:, :ROW_INPUTS], x[:, -LITERAL_INPUTS:], (future @ a).reshape(-1, 32)], 1)
     local = np.maximum(z @ w, 0)
     flat = local.reshape(-1, 40)
     h = np.maximum(flat @ u + b, 0)
@@ -67,22 +89,61 @@ def backward(theta, x, ds=None, *, tags=None, prior=None):
         prob = np.exp(logits - logits.max(1, keepdims=True))
         ds = -prob / prob.sum(1, keepdims=True)
         ds[np.arange(len(tags)), tags] += 1
+    elif objective == "expected-regret":
+        logits = h @ o + t + prior
+        prob = np.exp(logits - logits.max(axis=1, keepdims=True))
+        prob /= prob.sum(axis=1, keepdims=True)
+        expected = (prob * targets).sum(axis=1, keepdims=True)
+        loss = float(expected.mean())
+        # Adam adds this update, so return the negative softmax gradient.
+        ds = prob * (expected - targets) / len(targets)
+    elif objective == "ranking":
+        logits = h @ o + t + prior
+        # Centering cancels in the gap, leaving log1p(extra bytes / 8).
+        gap = targets.max(axis=1, keepdims=True) - targets
+        # Any cheapest filter can win. Only promote the highest-scoring one.
+        best = np.where(gap == 0, logits, -np.inf).argmax(axis=1)
+        rows = np.arange(len(best))
+        margin = 1. + logits - logits[rows, best, None]
+        scale = gap / (len(best) * (logits.shape[1] - 1))
+        loss = float(np.sum(scale * np.maximum(margin, 0.)))
+        ds = -scale * (margin > 0)
+        ds[rows, best] = -ds.sum(axis=1)
+    elif targets is not None:
+        logits = h @ o + t + prior
+        error = logits - logits.mean(1, keepdims=True) - targets
+        # Huber loss limits the influence of rare, very large measured byte gaps.
+        ds = -np.clip(error, -1., 1.)
+        ds = (ds - ds.mean(1, keepdims=True)) / error.size
+        absolute = np.abs(error)
+        penalty = np.where(absolute <= 1., .5 * error**2, absolute - .5)
+        if costs is not None:
+            # Treat the current decision as fixed when differentiating the batch.
+            selected = logits.argmax(axis=1)
+            regret = costs[np.arange(len(costs)), selected] - costs.min(axis=1)
+            weights = 1 + np.minimum(15., (regret / 100.) ** 1.2)
+            weights = (weights / weights.mean()).astype(error.dtype)[:, None]
+            ds *= weights
+            penalty *= weights
+        loss = float(np.mean(penalty))
     dh = (ds @ o.T) * (h > 0)
     dl = (dh @ u.T).reshape(-1, 8) * (local > 0)
-    da = future.T @ (dl @ w[50:].T).reshape(-1, 4)
-    return np.concatenate(
+    da = future.T @ (dl @ w[LOCAL_INPUTS:].T).reshape(-1, 4)
+    grad = np.concatenate(
         [v.ravel() for v in (da, z.T @ dl, flat.T @ dh, dh.sum(0), h.T @ ds, ds.sum(0))]
     )
+    return (grad, loss) if targets is not None else grad
 
 
 def pack(theta, mean, inv):
     # Fold the shared linear projection into the existing inference matrix.
     a, w, u, b, o, t = parameters(theta)
-    matrix = np.zeros((210, 8), dtype=np.float32)
-    matrix[:50] = w[:50]
+    matrix = np.zeros((INPUT_COUNT, 8), dtype=np.float32)
+    matrix[:ROW_INPUTS] = w[:ROW_INPUTS]
+    matrix[-LITERAL_INPUTS:] = w[ROW_INPUTS:LOCAL_INPUTS]
     for k in range(8):
-        matrix[50 + 20 * k : 70 + 20 * k] = (
-            a @ w[50 + 4 * k : 54 + 4 * k]
+        matrix[ROW_INPUTS + 20 * k : ROW_INPUTS + 20 * (k + 1)] = (
+            a @ w[LOCAL_INPUTS + 4 * k : LOCAL_INPUTS + 4 * (k + 1)]
         )
 
     return (
@@ -151,6 +212,8 @@ def library():
     ptr, size = ct.c_void_p, ct.c_size_t
     lib.row_open.argtypes = [ct.c_char_p, size, ct.POINTER(size)]
     lib.row_open.restype = ptr
+    lib.row_slice.argtypes = [ptr, size, size]
+    lib.row_slice.restype = ptr
     lib.row_close.argtypes = [ptr]
     lib.row_close.restype = None
     lib.row_encode_trial.argtypes = [
@@ -182,6 +245,17 @@ class Image:
         self.fixed_size = None
         weakref.finalize(self, library().row_close, self.ptr)
 
+    def strip(self, start, end):
+        ptr = library().row_slice(self.ptr, start, end)
+        if not ptr:
+            raise ValueError(f"Invalid strip {start}:{end} for height {self.height}")
+        image = Image.__new__(Image)
+        image.ptr = ptr
+        image.height = end - start
+        image.fixed_size = None
+        weakref.finalize(image, library().row_close, ptr)
+        return image
+
 
 _image_cache = functools.cache(Image)
 _image_locks = {}
@@ -198,43 +272,45 @@ def image_for(path):
 image_for.cache_clear = _image_cache.cache_clear
 
 
-def encode(path, model, mode="score", seed=0, tags=b"", temperature=0.18, window=(0, 0)):
-    image = image_for(path)
+def encode(path, model, mode="score", seed=0, tags=b"", temperature=0.18, window=(0, 0), *, image=None):
+    cache = RESULT_CACHE if image is None else None
+    image = image_for(path) if image is None else image
     if len(model) != MODEL_COUNT * 4 or (
         mode == "replay" and (len(tags) != image.height or max(tags) > 4)
     ):
         raise ValueError(f"Invalid model or filter sequence for {path}")
     action = {
-        "score": 0, "sample": 1, "replay": 2, "validate": 3, "rank": 4, "force": 5
+        "score": 0, "sample": 1, "replay": 2, "validate": 3, "rank": 4, "force": 5, "proposals": 6
     }[mode]
-    first, end = (0, image.height) if mode in ("replay", "rank") else window
+    first, end = (0, image.height) if mode in ("replay", "rank", "proposals") else window
+    trace_width = {"rank": 5, "proposals": 6}.get(mode, TRACE_WIDTH)
     if mode in ("sample", "force") and not 0 <= first < end <= image.height:
         raise ValueError("Sampling requires a non-empty row window")
     if mode == "force":
         if len(tags) != 1 or tags[0] > 4:
             raise ValueError("Expected one forced filter for the row window")
     if image.fixed_size is not None and mode != "validate":
-        cached = RESULT_CACHE.get(path, image.sha, b"") if RESULT_CACHE is not None else None
+        cached = cache.get(path, image.sha, b"") if cache is not None else None
         size = cached or image.fixed_size
-        if RESULT_CACHE is not None and not cached:
-            RESULT_CACHE.put(path, image.sha, b"", size)
-        return size, b"", np.empty((0, 5 if mode == "rank" else 1055), dtype=np.float32)
+        if cache is not None and not cached:
+            cache.put(path, image.sha, b"", size)
+        return size, b"", np.empty((0, trace_width), dtype=np.float32)
     chosen = ct.create_string_buffer(tags if mode == "replay" else b"", image.height)
     if mode == "force":
         chosen[first:end] = tags * (end - first)
-    trace = np.empty((end - first, 5 if mode == "rank" else 1055), dtype=np.float32)
+    trace = np.empty((end - first, trace_width), dtype=np.float32)
     count = ct.c_size_t()
     failure = []
     cached_size = 0
     def lookup(pointer, length):
         nonlocal cached_size
         try:
-            cached_size = RESULT_CACHE.get(path, image.sha, ct.string_at(pointer, length)) or 0
+            cached_size = cache.get(path, image.sha, ct.string_at(pointer, length)) or 0
             return cached_size
         except BaseException as error:
             failure.append(error)
             return 0
-    callback = CACHE_LOOKUP(lookup) if RESULT_CACHE is not None and mode != "validate" else None
+    callback = CACHE_LOOKUP(lookup) if cache is not None and mode != "validate" else None
     size = library().row_encode_trial(
         image.ptr, model, action, int(seed), temperature, first, end,
         chosen, trace.ctypes.data, ct.byref(count),
@@ -247,8 +323,8 @@ def encode(path, model, mode="score", seed=0, tags=b"", temperature=0.18, window
     selected = chosen[: count.value]
     if not selected:
         image.fixed_size = size
-    if RESULT_CACHE is not None and not cached_size:
-        RESULT_CACHE.put(path, image.sha, selected, size)
+    if cache is not None and not cached_size:
+        cache.put(path, image.sha, selected, size)
     return size, selected, trace[: max(0, count.value - first)]
 
 
@@ -256,10 +332,10 @@ def gradient(rows, theta, mean, inv, tags=None):
     grad = np.zeros_like(theta)
     for start in range(0, len(rows), 256):
         part = rows[start : start + 256]
-        raw = part[:, :1050].reshape(-1, 210)
+        raw = part[:, :TRACE_INPUTS].reshape(-1, INPUT_COUNT)
         x = np.clip((raw - mean) * inv, -5, 5)
         if tags is None:
-            grad += backward(theta, x, part[:, 1050:])
+            grad += backward(theta, x, part[:, TRACE_INPUTS:])
         else:
             prior = np.maximum(-0.55 * raw[:, 0].reshape(-1, 5), -12)
             grad += backward(
@@ -272,11 +348,11 @@ def gradient(rows, theta, mean, inv, tags=None):
 
 
 def prepare_record(rows, mean, inv, tags):
-    x = np.empty((len(rows), 5, 210), dtype=np.float32)
+    x = np.empty((len(rows), 5, INPUT_COUNT), dtype=np.float32)
     prior = np.empty((len(rows), 5), dtype=np.float32)
     for start in range(0, len(rows), 256):
-        raw = rows[start:start + 256, :1050].reshape(-1, 210)
-        x[start:start + 256] = np.clip((raw - mean) * inv, -5, 5).reshape(-1, 5, 210)
+        raw = rows[start:start + 256, :TRACE_INPUTS].reshape(-1, INPUT_COUNT)
+        x[start:start + 256] = np.clip((raw - mean) * inv, -5, 5).reshape(-1, 5, INPUT_COUNT)
         prior[start:start + 256] = np.maximum(-0.55 * raw[:, 0].reshape(-1, 5), -12)
     return x, prior, np.frombuffer(tags, dtype=np.uint8)
 
@@ -285,7 +361,7 @@ def record_gradient(prepared, theta):
     x, prior, tags = prepared
     grad = np.zeros_like(theta)
     for start in range(0, len(tags), 256):
-        grad += backward(theta, x[start:start + 256].reshape(-1, 210),
+        grad += backward(theta, x[start:start + 256].reshape(-1, INPUT_COUNT),
                          tags=tags[start:start + 256], prior=prior[start:start + 256])
     return grad / len(tags)
 
@@ -298,18 +374,23 @@ def scheduled(pool, work, jobs, cost):
 
 
 def normalization(pool, train, records, cost):
-    # Replay forces the recorded filters, so model scores are ignored.
+    # With zero corrections the filter scores reduce to the BandProbe prior.
     unused_weights = bytes(MODEL_COUNT * 4)
 
     def moments(path):
-        _, _, trace = encode(path, unused_weights, "replay", tags=records[path][1])
-        x = trace[:, :1050].reshape(-1, 210).astype(np.float64)
+        if records is None:
+            _, _, trace = encode(path, unused_weights, window=(0, image_for(path).height))
+        else:
+            _, _, trace = encode(path, unused_weights, "replay", tags=records[path][1])
+        x = trace[:, :TRACE_INPUTS].reshape(-1, INPUT_COUNT).astype(np.float64)
         return len(x), x.sum(axis=0), np.einsum("ij,ij->j", x, x)
 
-    paths = [p for p in train if records[p][1]]
+    paths = [p for p in train if records is None or records[p][1]]
     stats = scheduled(pool, moments, paths, cost.get)
     counts, sums, squares = zip(*stats)
     count = sum(counts)
+    if not count:
+        raise ValueError("No training rows require filter selection")
     mean = sum(sums) / count
     std = np.sqrt(np.maximum(sum(squares) / count - mean * mean, 0))
     inv = np.divide(1, std, out=np.zeros_like(std), where=std > 1e-6)
@@ -343,6 +424,23 @@ def latest_epoch(out):
     if epochs:
         raise ValueError(f"No complete checkpoint in {out}")
     return None
+
+
+def rollback_stage_for(stale_epochs):
+    return min(len(ROLLBACK_RATES), max(0, stale_epochs // STALE_EPOCH_STEP))
+
+
+def size_metrics(total, greedy, maximum, records):
+    saved = greedy - total
+    gap = greedy - maximum
+    percent = f"{100 * saved / gap:.2f}" if gap else ""
+    return dict(greedy=-saved, max_pct=percent, records=total-records)
+
+
+def report_sizes(label, total, greedy, maximum, records):
+    values = size_metrics(total, greedy, maximum, records)
+    display = f"{values['max_pct']}%" if values["max_pct"] else "n/a"
+    print(f"{label} | Greedy {values['greedy']:+,} B | Max {display} | Records {values['records']:+,} B")
 
 
 def train(args, pool):
@@ -392,9 +490,9 @@ def train(args, pool):
     record_weight = 0.4
     batch_scale = guide_scale = 0.0
     if latest is None:
-        print("New model, 1293 parameters, computing training normalization")
+        print(f"New model, {PARAM_COUNT} parameters, computing training normalization")
         mean, inv = normalization(pool, train, records, cost)
-        theta = rng.normal(0, 0.08, 1293).astype(np.float32)
+        theta = rng.normal(0, 0.08, PARAM_COUNT).astype(np.float32)
         parts = parameters(theta)
         parts[3].fill(0)
         parts[-1].fill(0)
@@ -488,12 +586,8 @@ def train(args, pool):
             if path in records and size < records[path][0]:
                 records[path] = (size, b"" if fixed else tags)
                 cache.pop(path, None)
-        saved = int(base[ids].sum() - sizes.sum())
-        gap = int((base[ids] - maximum[ids]).sum())
-        left = int(sizes.sum()) - sum(records[paths[i]][0] for i in ids)
-        print(
-            f"{label} | Greedy {-saved:+,} B | Max {100 * saved / gap:.2f}% | Records {left:+,} B"
-        )
+        report_sizes(label, int(sizes.sum()), int(base[ids].sum()), int(maximum[ids].sum()),
+                     sum(records[paths[i]][0] for i in ids))
 
     def baseline_trial(i, model):
         start = perf_counter()
@@ -577,6 +671,7 @@ def train(args, pool):
             batch_scale=batch_scale, guide_scale=guide_scale,
             train_paths=np.array(train),
             record_weight=record_weight,
+            theta=theta, mean=mean, inv=inv,
         )
         latest_sizes = previous.copy() if latest_request is None else finish_evaluation(latest_request)
         loaded_state["latest_sizes"] = latest_sizes
@@ -588,17 +683,16 @@ def train(args, pool):
     while args.epochs is None or epoch <= args.epochs:
         updated = set()
         stale_epochs = epoch - 1 - restart_epoch
-        if stale_epochs >= 60:
+        if stale_epochs >= STALE_EPOCH_LIMIT:
             print(f"Stopped. Best training epoch {leader}")
             break
-        stage = min(4, max(0, stale_epochs // STALE_EPOCH_STEP))
+        stage = rollback_stage_for(stale_epochs)
         if stage > rollback_stage:
-            rates = {1: 0.5, 2: 2, 3: 0.25, 4: 0.125}
             theta = best.copy()
             m.fill(0)
             v.fill(0)
             step = 0
-            lr = base_lr * rates[stage]
+            lr = base_lr * ROLLBACK_RATES[stage-1]
             rollback_stage = stage
             print(f"After {stale_epochs} stale epochs restored epoch {leader}, reset Adam, lr={lr:g}")
         if epoch:
@@ -669,7 +763,7 @@ def train(args, pool):
         if not epoch or delta < 0:
             leader, previous = epoch, full
             best = theta.copy()
-            if not epoch or anchor_bytes - int(full.sum()) >= 512:
+            if not epoch or anchor_bytes - int(full.sum()) >= RESTART_SAVINGS:
                 anchor_bytes = int(full.sum())
                 restart_epoch = epoch
                 rollback_stage = 0
@@ -714,24 +808,650 @@ def train(args, pool):
     db.close()
 
 
+def format_lr(lr):
+    return np.format_float_positional(lr, trim="-")
+
+
+def save_arrays(destination, **arrays):
+    # Independent runs can publish identical labels concurrently.
+    with NamedTemporaryFile(dir=destination.parent, delete=False) as file:
+        temporary = Path(file.name)
+        try:
+            np.savez(file, **arrays)
+            file.close()
+            temporary.replace(destination)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+def strips(height):
+    if height <= SPLIT_ABOVE:
+        return [(0, height)]
+    stride = STRIP_HEIGHT - STRIP_OVERLAP
+    return [(start, start + STRIP_HEIGHT) for start in range(0, height-STRIP_HEIGHT, stride)] + [
+        (height-STRIP_HEIGHT, height)
+    ]
+
+
+def normalized_rows(features, model):
+    mean, inv = np.frombuffer(model, dtype="<f4", count=2*INPUT_COUNT).reshape(2, -1)
+    x = (features.reshape(-1, INPUT_COUNT) - mean) * inv
+    return np.clip(x, -5, 5).reshape(-1, TRACE_INPUTS)
+
+
+def select_rows(tags, features, model, seed, saved, target, reference):
+    # Reserve disagreements before sampling so rare disagreements are not lost.
+    available = np.ones(len(tags), dtype=bool)
+    available[saved] = False
+    order = np.random.default_rng(seed).permutation(np.flatnonzero(available))
+    count = target - len(saved)
+    greedy = features[:, 3::INPUT_COUNT].argmax(axis=1)
+    disagree = greedy != np.frombuffer(tags, dtype=np.uint8)
+    disputed = order[disagree[order]][:count // 4]
+    available[disputed] = False
+    far_count = count // 4
+    random = order[available[order]][:count - len(disputed) - far_count]
+    chosen = [*random, *disputed]
+    if not far_count:
+        return chosen
+
+    states = normalized_rows(features, model)
+    available[random] = False
+    candidates = order[available[order]]
+    x = states[candidates]
+    nearest = np.full(len(x), np.inf, dtype=np.float32)
+    if reference is not None:
+        known, squared = reference
+        # Bound temporary memory per worker while searching all labelled Train rows.
+        for i in range(0, len(known), 2048):
+            dist = x @ known[i:i+2048].T
+            dist *= -2
+            dist += squared[i:i+2048]
+            np.minimum(nearest, dist.min(axis=1), out=nearest)
+        nearest += np.einsum("ij,ij->i", x, x)
+    for row in chosen:
+        delta = x - states[row]
+        np.minimum(nearest, np.einsum("ij,ij->i", delta, delta), out=nearest)
+    for _ in range(far_count):
+        index = nearest.argmax()
+        chosen.append(candidates[index])
+        nearest[index] = -np.inf
+        delta = x - x[index]
+        np.minimum(nearest, np.einsum("ij,ij->i", delta, delta), out=nearest)
+    return chosen
+
+
+@dataclass
+class StripJob:
+    path: str
+    start: int
+    end: int
+    digest: str
+    file: Path
+    target: int
+    done: int = 0
+    labels: tuple | None = None
+    proposal: tuple | None = None
+    label_epochs: np.ndarray | None = None
+
+    def image(self):
+        source = image_for(self.path)
+        if source.sha.hex() != self.digest:
+            raise ValueError(f"Source changed during labelling: {self.path}")
+        if self.start == 0 and self.end == source.height:
+            return source
+        return source.strip(self.start, self.end)
+
+    def load(self, stop):
+        if stop.is_set():
+            return
+        if self.file.exists():
+            with np.load(self.file) as saved:
+                if str(saved["source"]) == self.digest:
+                    self.labels = saved["rows"], saved["features"], saved["sizes"]
+                    if "label_epochs" in saved:
+                        self.label_epochs = saved["label_epochs"]
+                    self.done = len(self.labels[0])
+                    if not self.done:
+                        self.target = 0
+
+    def propose(self, model, reference, image):
+        size, tags, trace = encode(self.path, model, "score", window=(0, image.height), image=image)
+        if not tags:
+            self.target = 0
+            return size, tags, []
+        seed = int(hashlib.sha256(self.path.encode()).hexdigest()[:16], 16) ^ self.start
+        saved = self.labels[0] if self.labels is not None else []
+        chosen = select_rows(tags, trace[:, :TRACE_INPUTS], model, seed, saved, self.target,
+                             reference if self.done else None)
+        return size, tags, chosen
+
+    def label(self, model, reference, stop, label_epoch):
+        if stop.is_set():
+            return
+        rows = np.empty(self.target, dtype=np.int32)
+        features = np.empty((self.target, TRACE_INPUTS), dtype=np.float32)
+        sizes = np.empty((self.target, 5), dtype=np.int64)
+        if self.labels is not None:
+            rows[:self.done], features[:self.done], sizes[:self.done] = self.labels
+        if self.target:
+            image = self.image()
+            size, tags, chosen = self.proposal or self.propose(model, reference, image)
+            for slot, row in enumerate(chosen, self.done):
+                rows[slot] = row
+                sizes[slot, tags[row]] = size
+                for tag in range(5):
+                    if tag == tags[row]:
+                        continue
+                    sizes[slot, tag], selected, trace = encode(
+                        self.path, model, "force", tags=bytes([tag]), window=(row, row+1), image=image,
+                    )
+                    if selected[:row] != tags[:row] or selected[row] != tag:
+                        raise ValueError(f"Incorrect forced filter for {self.path}, source row {self.start+row}")
+                features[slot] = trace[0, :TRACE_INPUTS]
+            if self.done + len(chosen) != self.target:
+                raise ValueError(f"Missing labels for {self.file}")
+        metadata = {}
+        if label_epoch is not None:
+            epochs = np.full(self.target, label_epoch, dtype=np.int32)
+            if self.done:
+                epochs[:self.done] = self.label_epochs
+            metadata["label_epochs"] = epochs
+        save_arrays(self.file, path=self.path, source=self.digest, start=self.start, end=self.end,
+                    rows=rows, features=features, sizes=sizes, **metadata)
+        self.labels = rows, features, sizes
+        self.done = self.target
+        self.proposal = None
+
+
+def teacher_weights(source):
+    with np.load(source) as state:
+        weights = {k: state[k] for k in ("theta", "mean", "inv")}
+    if weights["mean"].size != INPUT_COUNT:
+        raise ValueError("Use a teacher checkpoint trained with the current input features")
+    return weights
+
+
+def prepare_labels(out, teacher_path, rows, limit, *, iterative=False, seed=17, workers=1):
+    out.mkdir(parents=True, exist_ok=True)
+    dataset = out / f"strip-labels_h{STRIP_HEIGHT}_overlap{STRIP_OVERLAP}"
+    manifest = dataset / "manifest.json"
+    snapshot = out / "state0.npz"
+    with (out / ".labels.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        for existing in out.glob("strip-labels_h*/manifest.json"):
+            if existing != manifest:
+                raise ValueError(f"The run already has different label settings: {existing}")
+        saved = json.loads(manifest.read_text()) if manifest.exists() else {}
+        origin = saved.get("teacher_checkpoint")
+        if iterative and saved and not saved.get("iterative"):
+            raise ValueError("Start iterative training in a new run directory")
+        iterative = iterative or saved.get("iterative", False)
+        if iterative and limit not in (None, 16):
+            raise ValueError("Iterative training manages the row target in increments of 16")
+        initial_limit = saved["rows_per_strip"] if saved else limit or (16 if iterative else 32)
+        if saved:
+            teacher = teacher_weights(snapshot)
+            if teacher_path is not None and teacher_path.resolve() != snapshot.resolve():
+                supplied = teacher_weights(teacher_path)
+                if teacher_path.name != Path(origin).name or any(
+                    not np.array_equal(teacher[k], supplied[k]) for k in teacher
+                ):
+                    raise ValueError("The run already has a different teacher checkpoint")
+        elif teacher_path is None:
+            origin = "BandProbe"
+            print("Computing input normalization with BandProbe on Train", flush=True)
+            cost = {r["path"]: int(r["greedy"]) for r in rows}
+            with ThreadPoolExecutor(workers) as pool:
+                mean, inv = normalization(pool, list(cost), None, cost)
+            theta = np.random.default_rng(seed).normal(0, 0.08, PARAM_COUNT).astype(np.float32)
+            _, _, _, bias, output, output_bias = parameters(theta)
+            bias.fill(0)
+            output.fill(0)
+            output_bias.fill(0)
+            teacher = dict(theta=theta, mean=mean, inv=inv)
+        else:
+            if not re.fullmatch(r"state[0-9]+\.npz", teacher_path.name):
+                raise ValueError("Use a stateNN.npz teacher checkpoint")
+            origin = f"{teacher_path.resolve().parent.name}/{teacher_path.name}"
+            teacher = teacher_weights(teacher_path)
+        model = pack(**teacher)
+        encoder = Path(library()._name)
+        metadata = dict(version=LABEL_VERSION, teacher_sha256=hashlib.sha256(model).hexdigest(),
+                        encoder_sha256=hashlib.sha256(encoder.read_bytes()).hexdigest(),
+                        train_paths=[r["path"] for r in rows],
+                        strips=dict(height=STRIP_HEIGHT, overlap=STRIP_OVERLAP, tail="align_end", split_above=SPLIT_ABOVE))
+        identity = hashlib.sha256(json.dumps(metadata, sort_keys=True).encode()).hexdigest()
+        metadata.update(dataset_id=identity, teacher_checkpoint=origin)
+        metadata["rows_per_strip"] = initial_limit
+        if iterative:
+            metadata["iterative"] = True
+        settings = json.dumps(metadata, sort_keys=True).encode()
+        # Epoch zero gains evaluation and optimizer fields after the first full pass.
+        weights = b"".join(teacher[k].tobytes() for k in ("theta", "mean", "inv"))
+        metadata["state0_sha256"] = hashlib.sha256(weights + settings).hexdigest()
+        if saved:
+            if saved != metadata:
+                raise ValueError(f"The run already has different label settings: {manifest}")
+        else:
+            if snapshot.exists():
+                existing = teacher_weights(snapshot)
+                if any(not np.array_equal(teacher[k], existing[k]) for k in teacher):
+                    raise ValueError("Epoch zero differs from the teacher checkpoint")
+            else:
+                save_arrays(snapshot, **teacher)
+            dataset.mkdir(exist_ok=True)
+            pending = dataset / ".manifest.pending"
+            pending.write_text(json.dumps(metadata, indent=2) + "\n")
+            pending.replace(manifest)
+        return dataset, teacher, model, limit or initial_limit
+
+
+def collect(model, dataset, rows, limit, pool, *, label_epoch=None, skip_rows=0, mix_seed=None):
+    stop = Event()
+    try:
+        return collect_labels(model, dataset, rows, limit, pool, stop, label_epoch, skip_rows, mix_seed)
+    finally:
+        stop.set()
+
+
+def collect_labels(model, dataset, rows, limit, pool, stop, label_epoch, skip_rows, mix_seed):
+    order = {r["path"]: int(r["greedy"]) for r in rows}
+    started = perf_counter()
+    if label_epoch is None:
+        print(f"Target: {limit} rows per strip on {len(rows)} Train PNGs in {dataset}, keeping all saved labels", flush=True)
+    jobs = []
+    for path in sorted(order, key=order.get, reverse=True):
+        data = (HERE.parent / "corpus" / path).read_bytes()
+        height = int.from_bytes(data[20:24], "big")
+        digest = hashlib.sha256(data).hexdigest()
+        key = hashlib.sha256(path.encode()).hexdigest()
+        for start, end in strips(height):
+            jobs.append(StripJob(path, start, end, digest, dataset / f"{key}-{start}-{end}.npz",
+                                 min(limit, end-start)))
+
+    for _ in pool.map(lambda job: job.load(stop), jobs):
+        pass
+    reference = None
+    if any(job.done and job.target - job.done >= 4 for job in jobs):
+        # Freeze the reference prefixes across interruptions, including uneven expansions.
+        snapshot = dataset / "selection.json"
+        selection = json.loads(snapshot.read_text()) if snapshot.exists() else {}
+        if selection.get("target") != limit:
+            selection = dict(target=limit, counts={job.file.name: job.done for job in jobs})
+            pending = dataset / ".selection.pending"
+            pending.write_text(json.dumps(selection) + "\n")
+            pending.replace(snapshot)
+        saved = [job.labels[1][:selection["counts"][job.file.name]] for job in jobs if job.done]
+        known = normalized_rows(np.concatenate(saved), model)
+        reference = known, np.einsum("ij,ij->i", known, known)
+
+    def plan(job):
+        if not stop.is_set():
+            # Identify fixed strips and keep only the selected indices from the trace.
+            job.proposal = job.propose(model, reference, job.image())
+
+    for _ in pool.map(plan, (job for job in jobs if job.labels is None)):
+        pass
+    target = sum(job.target for job in jobs)
+
+    def report():
+        incomplete = [job for job in jobs if job.labels is None or job.done < job.target]
+        completed = len(rows) - len({job.path for job in incomplete})
+        row_count = sum(min(job.done, job.target) for job in jobs)
+        print(f"Labels: {completed}/{len(rows)} PNGs, "
+              f"{len(jobs)-len(incomplete):,}/{len(jobs):,} strips processed, "
+              f"{row_count}/{target} rows labelled", flush=True)
+        return incomplete
+
+    pending = set()
+    try:
+        for job in report():
+            pending.add(pool.submit(job.label, model, reference, stop, label_epoch))
+        while pending:
+            done, pending = wait(pending, timeout=5, return_when=FIRST_EXCEPTION)
+            for future in done:
+                future.result()
+            if pending:
+                report()
+    finally:
+        stop.set()
+        for future in pending:
+            future.cancel()
+    raw = np.concatenate([job.labels[1][skip_rows:] for job in jobs])
+    sizes = np.concatenate([job.labels[2][skip_rows:] for job in jobs])
+    if mix_seed is not None and skip_rows:
+        previous = slice(max(0, skip_rows - (limit - skip_rows)), skip_rows)
+        old_sizes = np.concatenate([job.labels[2][previous] for job in jobs])
+        old_features = np.concatenate([job.labels[1][previous] for job in jobs])
+        mix_previous(raw, sizes, old_features, old_sizes, mix_seed)
+    print(f"Ready: {len(rows)} PNGs, {len(jobs):,} strips processed, "
+          f"{target}/{target} rows labelled, {len(sizes):,} rows available in {perf_counter()-started:.1f}s", flush=True)
+    return raw, sizes
+
+
+def mix_previous(features, sizes, old_features, old_sizes, seed):
+    rng = np.random.default_rng(seed)
+    fresh = np.flatnonzero(np.ptp(sizes, axis=1))
+    previous = np.flatnonzero(np.ptp(old_sizes, axis=1))
+    count = min((len(fresh) + 2) // 4, len(previous))
+    slots = rng.choice(fresh, count, replace=False)
+    selected = rng.choice(previous, count, replace=False)
+    features[slots] = old_features[selected]
+    sizes[slots] = old_sizes[selected]
+    print(f"Training mix: {len(fresh) - count} current, {count} previous")
+
+
+def write_model(out, model):
+    pending = out / ".model.pending"
+    pending.write_bytes(model)
+    pending.replace(out / "model.f32le")
+
+
+def strip_targets(costs, objective):
+    if objective == "weighted-huber-8":
+        costs = np.maximum(costs - costs.min(1, keepdims=True) - 8, 0)
+    useful = costs.max(1) != costs.min(1)
+    if not useful.any():
+        raise ValueError("No labelled row distinguishes between filters")
+    costs = costs[useful]
+    targets = (costs - costs.min(1, keepdims=True)).astype(np.float32)
+    if objective != "expected-regret":
+        targets = -np.log1p(targets / 8.)
+        targets -= targets.mean(1, keepdims=True)
+    return useful, costs, targets
+
+
+def fit(args, pool, rows, teacher, model, dataset, raw, costs):
+    out = args.out
+    labels = json.loads((dataset / "manifest.json").read_text())
+    iterative = labels.get("iterative", False)
+    origin = labels["teacher_checkpoint"]
+    teacher_epoch = 0 if origin == "BandProbe" else int(Path(origin).stem.removeprefix("state"))
+    mean, inv = teacher["mean"], teacher["inv"]
+    paths = [r["path"] for r in rows]
+    count = sum(r["split"] == "train" for r in rows)
+    order = {r["path"]: int(r["greedy"]) for r in rows}
+
+    def evaluate(weights):
+        return scheduled(pool, lambda path: encode(path, weights), paths, order.get)
+
+    latest = latest_epoch(out)
+    if latest == 0:
+        with np.load(out / "state0.npz") as state:
+            if "initial_train" not in state:
+                latest = None
+    settings = dict(dataset=labels["dataset_id"], teacher_epoch=teacher_epoch, seed=args.seed,
+                    rows_per_strip=labels["rows_per_strip"])
+    manifest = out / "run.json"
+    if manifest.exists():
+        saved = json.loads(manifest.read_text())
+        initial_lr = saved.pop("lr")
+        start_epoch = saved.pop("start_epoch")
+        objective = saved.pop("loss", "huber")
+        if args.loss is not None and args.loss != objective:
+            raise ValueError("Loss changed; use a new output directory")
+        if saved != settings:
+            raise ValueError("Training settings changed; use a new output directory")
+    else:
+        initial_lr = args.lr if args.lr is not None else (0.0008192 if iterative else DEFAULT_LR)
+        start_epoch = 0
+        objective = args.loss or ("weighted-huber" if iterative else "huber")
+        settings.update(lr=initial_lr, start_epoch=start_epoch, loss=objective)
+        manifest.write_text(json.dumps(settings, indent=2) + "\n")
+    label_state = {}
+    if iterative:
+        if latest is None:
+            label_state = dict(label_round=1, label_epoch=0, label_rows=0)
+        else:
+            with np.load(out / f"state{latest}.npz") as state:
+                label_state = {key: int(state[key]) for key in ("label_round", "label_epoch", "label_rows")}
+
+    def training_data(features, sizes):
+        if iterative:
+            label_epoch = label_state["label_epoch"]
+            target = label_state["label_round"] * labels["rows_per_strip"]
+            print(f"Label round {label_state['label_round']}, leader epoch {label_epoch}, "
+                  f"target {target} rows per strip on {count} Train PNGs", flush=True)
+            labeler = pack(**teacher_weights(out / f"state{label_epoch}.npz"))
+            skip_rows = 0
+            mix_seed = None
+            if args.mix_previous:
+                skip_rows = target - labels["rows_per_strip"]
+                mix_seed = [args.seed, label_state["label_round"]]
+            elif args.last_label_rounds is not None:
+                skip_rows = max(0, target - args.last_label_rounds * labels["rows_per_strip"])
+            features, sizes = collect(labeler, dataset, rows[:count], target, pool,
+                                      label_epoch=label_epoch, skip_rows=skip_rows, mix_seed=mix_seed)
+            label_state["label_rows"] = len(sizes)
+        useful, sizes, targets = strip_targets(sizes, objective)
+        inputs = features[useful].reshape(-1, INPUT_COUNT)
+        x = np.clip((inputs-mean)*inv, -5, 5).reshape(-1, 5, INPUT_COUNT)
+        prior = np.maximum(-.55 * inputs[:, 0].reshape(-1, 5), -12)
+        return x, prior, sizes, targets
+
+    if latest is None or not iterative:
+        x, prior, costs, targets = training_data(raw, costs)
+    else:
+        x = None
+    metrics = out / "metrics.csv"
+    history = []
+    if metrics.exists() and latest is not None:
+        with metrics.open(newline="") as file:
+            history = [row for row in csv.DictReader(file) if int(row["epoch"]) <= latest]
+        for row in history:
+            row.setdefault("lr", initial_lr)
+            row.pop("train_diff", None)
+            row.pop("valid_diff", None)
+
+    def save_checkpoint(epoch, sizes):
+        save_arrays(out / f"state{epoch}.npz", theta=theta, mean=mean, inv=inv, m=m, v=v, step=step,
+                    leader=leader, best=best, initial_train=initial_train, initial_valid=initial_valid,
+                    lr=lr, base_lr=base_lr, anchor_bytes=anchor_bytes, restart_epoch=restart_epoch,
+                    lr_stage=lr_stage, train_paths=np.array(paths[:count]),
+                    latest_sizes=sizes[:count], held_out=sizes[count:], **label_state)
+
+    def update_records(epoch, measured):
+        db = connect(HERE / "work/filter-records.sqlite")
+        try:
+            records = load_records(db, rows)
+            updated = 0
+            for i, (size, tags, _) in enumerate(measured):
+                path = paths[i]
+                if size < records[path][0]:
+                    improved = improve(db, path, tags, size, f"strips/{out.name} epoch {epoch}", not tags)
+                    if i < count:
+                        updated += improved
+            return dict(db.execute("SELECT path, size FROM records")), updated
+        finally:
+            db.close()
+
+    def report_epoch(records, updated, current=None):
+        summary = {}
+        for label, group, total in (("Train", rows[:count], best), ("Valid", rows[count:], best_valid)):
+            greedy = sum(int(r["greedy"]) for r in group)
+            maximum = sum(int(r["max"]) for r in group)
+            record = sum(records[r["path"]] for r in group)
+            report_sizes(f"{label} {leader}", total, greedy, maximum, record)
+            if current is not None:
+                values = size_metrics(current[label], greedy, maximum, record)
+                summary.update({f"{label.lower()}_{key}": value for key, value in values.items()})
+        if updated:
+            train_records = sum(records[path] for path in paths[:count])
+            print(f"Records improved {updated}, total {train_records:,}")
+        return summary
+
+    if latest is None:
+        theta = teacher["theta"].copy()
+        m = np.zeros_like(theta)
+        v = m.copy()
+        step, latest, leader = 0, start_epoch, start_epoch
+        baseline = evaluate(model)
+        initial = np.array([result[0] for result in baseline])
+        initial_train, initial_valid = int(initial[:count].sum()), int(initial[count:].sum())
+        best, best_valid = initial_train, initial_valid
+        lr = base_lr = initial_lr if args.lr is None else args.lr
+        anchor_bytes, restart_epoch, lr_stage = best, start_epoch, 0
+        records, updated = update_records(start_epoch, baseline)
+        save_checkpoint(start_epoch, initial)
+        write_model(out, model)
+    else:
+        print(f"Loaded epoch {latest} from {out}")
+        records, updated = update_records(latest, ())
+        with np.load(out / f"state{latest}.npz") as state:
+            theta, m, v = (state[k] for k in ("theta", "m", "v"))
+            step, leader, best = (int(state[k]) for k in ("step", "leader", "best"))
+            initial_train, initial_valid = (int(state[k]) for k in ("initial_train", "initial_valid"))
+            # Earlier schedules start a fresh window at their saved rate.
+            lr = float(state.get("lr", initial_lr))
+            base_lr = lr
+            anchor_bytes, restart_epoch, lr_stage = best, latest, 0
+            if "lr_stage" in state:
+                base_lr = float(state["base_lr"])
+                anchor_bytes = int(state["anchor_bytes"])
+                restart_epoch = int(state["restart_epoch"])
+                lr_stage = int(state["lr_stage"])
+            if args.lr is not None:
+                lr = base_lr = args.lr
+                anchor_bytes, restart_epoch, lr_stage = best, latest, 0
+                save_checkpoint(latest, np.r_[state["latest_sizes"], state["held_out"]])
+                print(f"Set lr={format_lr(lr)}, restarted plateau window with saved Adam state")
+        with np.load(out / f"state{leader}.npz") as state:
+            best_valid = int(state["held_out"].sum())
+            write_model(out, pack(state["theta"], mean, inv))
+
+    print(f"Supervised strip training, lr={format_lr(lr)}, loss={objective}")
+    report_epoch(records, updated)
+    epoch = latest + 1
+    while args.epochs is None or epoch <= start_epoch + args.epochs:
+        stale_epochs = epoch - 1 - restart_epoch
+        if stale_epochs >= STALE_EPOCH_LIMIT:
+            print(f"Stopped. Best training epoch {leader}")
+            break
+        stage = stale_epochs // STALE_EPOCH_STEP
+        if stage > lr_stage:
+            expand = iterative and label_state["label_round"] * labels["rows_per_strip"] < SPLIT_ABOVE
+            if expand:
+                label_state["label_round"] += 1
+                label_state["label_epoch"] = leader
+                x = None
+            if not expand or stage > 1:
+                lr = lr * .5 if iterative else base_lr * .5**stage
+                print(f"After {stale_epochs} stale epochs reduced lr to {format_lr(lr)}")
+            lr_stage = stage
+        if x is None:
+            x, prior, costs, targets = training_data(None, None)
+        start = perf_counter()
+        # Preserve the shuffle order of runs that numbered epochs from the teacher.
+        rng = np.random.default_rng([args.seed, teacher_epoch + epoch - start_epoch])
+        order_rows = rng.permutation(len(targets))
+        loss = 0.
+        for i in range(0, len(targets), BATCH_SIZE):
+            batch = order_rows[i:i+BATCH_SIZE]
+            g, value = backward(theta, x[batch].reshape(-1, INPUT_COUNT), prior=prior[batch],
+                                targets=targets[batch],
+                                costs=costs[batch] if objective in ("weighted-huber", "weighted-huber-8") else None,
+                                objective=objective)
+            if not np.isfinite(g).all():
+                raise ValueError("Non-finite supervised gradient")
+            loss += len(batch) * value
+            step += 1
+            m = .9*m+.1*g
+            v = .999*v+.001*g**2
+            theta += lr * (m/(1-.9**step)) / (np.sqrt(v/(1-.999**step))+1e-8)
+        fit_seconds = perf_counter()-start
+        model = pack(theta, mean, inv)
+        measured = evaluate(model)
+        sizes = np.array([r[0] for r in measured])
+        train_size, valid_size = int(sizes[:count].sum()), int(sizes[count:].sum())
+        delta = train_size - best
+        improved = delta < 0
+        if improved:
+            leader, best, best_valid = epoch, train_size, valid_size
+            if anchor_bytes - best >= RESTART_SAVINGS:
+                anchor_bytes, restart_epoch, lr_stage = best, epoch, 0
+                base_lr = lr
+        elapsed = perf_counter()-start
+        records, updated = update_records(epoch, measured)
+        print(f"Epoch {epoch} {delta:+,} B")
+        summary = report_epoch(records, updated, {"Train": train_size, "Valid": valid_size})
+        history.append(dict(epoch=epoch, loss=loss/len(targets), train_png=train_size, valid_png=valid_size,
+                            leader=leader, **summary, fit_seconds=round(fit_seconds, 3),
+                            elapsed_s=round(elapsed, 3), lr=format_lr(lr), **label_state))
+        pending = out / ".metrics.pending"
+        with pending.open("w", newline="") as file:
+            writer = csv.DictWriter(file, fieldnames=history[-1])
+            writer.writeheader()
+            writer.writerows(history)
+        pending.replace(metrics)
+        save_checkpoint(epoch, sizes)
+        if improved:
+            write_model(out, model)
+        epoch += 1
+
+
+def main(args):
+    with (HERE / "split.csv").open(newline="") as file:
+        rows = list(csv.DictReader(file))
+    training = [r for r in rows if r["split"] == "train"]
+    validation = [r for r in rows if r["split"] == "valid"]
+    if not training or not validation or len(training)+len(validation) != len({r["path"] for r in rows}):
+        raise ValueError("The split must contain unique Train and Valid images")
+    dataset, teacher, model, args.rows_per_strip = prepare_labels(
+        args.out, args.teacher, training, args.rows_per_strip, iterative=args.iterative,
+        seed=args.seed, workers=args.workers)
+    iterative = json.loads((dataset / "manifest.json").read_text()).get("iterative", False)
+    if not iterative and (args.last_label_rounds is not None or args.mix_previous):
+        raise ValueError("Label round selection requires iterative training")
+    if iterative and args.labels_only:
+        raise ValueError("Use make train to advance an iterative run")
+    with (args.out / ".labels.lock").open("a") as lock, ThreadPoolExecutor(args.workers) as pool:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        x = y = None
+        if not iterative:
+            x, y = collect(model, dataset, training, args.rows_per_strip, pool)
+            fcntl.flock(lock, fcntl.LOCK_UN)
+        if not args.labels_only:
+            args.out.mkdir(exist_ok=True, parents=True)
+            with (args.out / ".train.lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fit(args, pool, training+validation, teacher, model, dataset, x, y)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
+    parser.add_argument("--teacher", type=Path, help="stateNN.npz to freeze on the first run (default: BandProbe)")
     parser.add_argument("--out", type=Path)
     parser.add_argument("--model", type=Path, default=MODEL)
-    parser.add_argument("--workers", type=int, choices=range(1, 9), default=8)
-    parser.add_argument("--epochs", type=int)
-    parser.add_argument("--lr", type=float, help="set the learning rate and reset Adam and stale epochs on every start")
-    parser.add_argument("--record-weight", type=float, help="record gradient weight; 0 disables record lessons; new runs default to 0.4")
+    parser.add_argument("--rows-per-strip", type=int, help="target rows per strip, keeping all saved labels (initial default 32)")
+    parser.add_argument("--workers", type=int, default=8)
+    parser.add_argument("--epochs", type=int, help="target number of training epochs in this run")
+    parser.add_argument("--iterative", action="store_true", help="start with 16 rows per strip and expand on plateaus")
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--mix-previous", action="store_true", help="replace 25% of current labels with previous-round labels")
+    selection.add_argument("--last-label-rounds", type=int, help="train on the latest N iterative label rounds (default: all)")
+    parser.add_argument("--loss", choices=("huber", "weighted-huber", "weighted-huber-8", "ranking", "expected-regret"),
+                        help="training objective, fixed on first use")
+    parser.add_argument("--lr", type=float, help="set the learning rate and restart the plateau window, keeping Adam")
+    parser.add_argument("--seed", type=int, default=17)
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--labels-only", action="store_true")
     mode.add_argument("--validate", action="store_true")
     mode.add_argument("--export", type=int)
     args = parser.parse_args()
+    if args.last_label_rounds is not None and args.last_label_rounds < 1:
+        parser.error("--last-label-rounds must be positive")
+    if args.workers < 1:
+        parser.error("--workers must be positive")
+    if (args.rows_per_strip is not None and args.rows_per_strip < 1) or (args.epochs is not None and args.epochs < 1) or args.seed < 0:
+        parser.error("Rows and epochs must be positive, and the seed nonnegative")
     if args.lr is not None and (not np.isfinite(args.lr) or args.lr <= 0):
         parser.error("--lr must be finite and positive")
-    if args.record_weight is not None and (not np.isfinite(args.record_weight) or args.record_weight < 0):
-        parser.error("--record-weight must be finite and nonnegative")
     if args.export is not None:
         export_epoch(args.out, args.export, args.model)
-        sys.exit(0)
-    with ThreadPoolExecutor(args.workers) as pool:
-        train(args, pool)
+    elif args.validate:
+        with ThreadPoolExecutor(args.workers) as pool:
+            train(args, pool)
+    else:
+        args.out = args.out or HERE / "work/strip-supervised"
+        main(args)

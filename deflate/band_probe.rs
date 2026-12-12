@@ -98,6 +98,16 @@ impl BandProbe {
         }
     }
 
+    /// Smoothed literal prices from the current literal/length histogram.
+    pub fn literal_prices(&self) -> [f32; 256] {
+        static LOG2: std::sync::LazyLock<Vec<f32>> =
+            std::sync::LazyLock::new(|| (1..=BLOCK + 1).map(|n| (n as f32).log2()).collect());
+        let counts = &self.saved.hist.0;
+        let total = counts.iter().sum::<u32>() + counts.len() as u32;
+        let total_bits = (total as f32).log2();
+        std::array::from_fn(|byte| total_bits - LOG2[counts[byte] as usize])
+    }
+
     fn parse<const TRIAL: bool>(
         &mut self,
         raw: &[u8],
