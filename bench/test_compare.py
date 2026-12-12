@@ -39,16 +39,16 @@ class CompareTests(unittest.TestCase):
         with sqlite3.connect(path) as db:
             db.executemany('INSERT INTO measurements VALUES (?,?,?,?,?)', rows)
 
-    def test_table_uses_one_sample_intersection_across_all_levels_and_both_databases(self):
+    def test_table_intersects_successful_measurements_per_level(self):
         rows, missing = compare.load_comparison(self.iteration, self.baseline)
         self.assertEqual(missing, [])
-        self.assertEqual([row.files for row in rows], [1, 1])
+        self.assertEqual([row.files for row in rows], [2, 2])
         cells = [[cell.strip() for cell in line.split('|')[1:-1]]
                  for line in compare.markdown_table(rows).splitlines()]
         self.assertEqual(cells[0], ['Level', 'bytes Δ', 'bytes Δ%', 'Iteration, s', 'time Δ', 'time Δ%'])
         self.assertEqual(cells[2:], [
-            ['Ultrafast', '-100', '-10.000%', '2.000', '+1.000', '+100.00%'],
-            ['Fast', '+100', '+25.000%', '1.000', '-1.000', '-50.00%']])
+            ['Ultrafast', '-400', '-20.000%', '5.000', '+3.000', '+150.00%'],
+            ['Fast', '+200', '+16.667%', '10.000', '0', '0']])
 
     def test_cli_defaults_to_iteration_and_selects_encoder_suffix_without_writing_databases(self):
         with sqlite3.connect(self.baseline) as db:
@@ -58,7 +58,7 @@ class CompareTests(unittest.TestCase):
         out, err = io.StringIO(), io.StringIO()
         with patch.object(compare, 'DEFAULT_ITERATION', self.iteration), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             compare.main([str(self.baseline) + ':lastpng-0.1.0'])
-        self.assertEqual(out.getvalue().splitlines()[:2], ['Shared samples: **1**.', ''])
+        self.assertTrue(out.getvalue().startswith('| Level'))
         cells = [cell.strip() for cell in out.getvalue().splitlines()[-1].split('|')[1:-1]]
         self.assertEqual(cells, ['Ultrafast', '-300', '-25.000%', '2.000', '-2.000', '-50.00%'])
         self.assertIn('Skipped levels without baseline series: L2', err.getvalue())
@@ -85,7 +85,7 @@ class CompareTests(unittest.TestCase):
                     rows, missing = compare.load_comparison(self.iteration, self.baseline)
                 self.assertIn('Warning:', err.getvalue())
                 self.assertEqual([row.level for row in rows], ['1', '2'])
-                self.assertEqual([row.files for row in rows], [1, 1])
+                self.assertEqual([row.files for row in rows], [2, 2])
                 self.assertEqual(missing, [])
                 db.execute(f'UPDATE benchmark_series SET {field}=?', (previous,))
 
@@ -96,7 +96,7 @@ class CompareTests(unittest.TestCase):
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             compare.main([str(self.baseline), '--iteration', str(self.iteration)])
-        self.assertIn('Shared samples: **1**.', out.getvalue())
+        self.assertNotIn('Samples', out.getvalue())
         self.assertIn('Ultrafast', out.getvalue())
         self.assertIn('Fast', out.getvalue())
         self.assertIn('Warning: baseline has no matching', err.getvalue())
@@ -107,7 +107,7 @@ class CompareTests(unittest.TestCase):
         with sqlite3.connect(self.baseline) as db:
             db.execute("INSERT INTO benchmark_series VALUES (3,'1','corpus','linux','amd64','other','pixels-to-png',4,'lastpng')")
         rows, _ = compare.load_comparison(self.iteration, self.baseline)
-        self.assertEqual([row.baseline_ns for row in rows], [1_000_000_000, 2_000_000_000])
+        self.assertEqual([row.baseline_ns for row in rows], [2_000_000_000, 10_000_000_000])
         with sqlite3.connect(self.iteration) as db:
             db.execute("UPDATE benchmark_series SET cpu='third'")
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaisesRegex(ValueError, 'multiple series for the same level'):
@@ -132,12 +132,25 @@ class CompareTests(unittest.TestCase):
             compare.load_comparison(self.iteration, missing)
         self.assertFalse(missing.exists())
 
-    def test_disjoint_per_level_intersections_do_not_produce_a_table(self):
+    def test_disjoint_per_level_intersections_have_independent_counts(self):
         for path in [self.iteration, self.baseline]:
             with sqlite3.connect(path) as db:
                 db.execute("DELETE FROM measurements WHERE series_id=2 AND path='a'")
-        with self.assertRaisesRegex(ValueError, 'no shared successful measurements across all selected levels'):
-            compare.load_comparison(self.iteration, self.baseline)
+        rows, _ = compare.load_comparison(self.iteration, self.baseline)
+        self.assertEqual([(row.files, row.iteration_bytes) for row in rows], [(2, 1600), (1, 900)])
+        cells = [[cell.strip() for cell in line.split('|')[1:-1]]
+                 for line in compare.markdown_table(rows).splitlines()]
+        self.assertEqual(cells[0], ['Level', 'bytes Δ', 'bytes Δ%', 'Iteration, s', 'time Δ', 'time Δ%', 'Samples'])
+        self.assertEqual([row[-1] for row in cells[2:]], ['2', '1'])
+
+    def test_empty_level_does_not_exclude_other_levels(self):
+        with sqlite3.connect(self.baseline) as db:
+            db.execute("UPDATE measurements SET status='error' WHERE series_id=2")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rows, _ = compare.load_comparison(self.iteration, self.baseline)
+        self.assertEqual([(row.level, row.files) for row in rows], [('1', 2)])
+        self.assertIn('L2', err.getvalue())
 
     def test_levels_are_sorted_numerically(self):
         for path in [self.iteration, self.baseline]:

@@ -14,9 +14,7 @@ mod ultrafast;
 mod flags {
     pub(super) const MERGE: u32 = 1 << 0;
     pub(super) const SHIFT: u32 = 1 << 2;
-    pub(super) const DUAL: u32 = 1 << 4;
     pub(super) const INTEGER: u32 = 1 << 6;
-    pub(super) const RUNS: u32 = 1 << 8;
     pub(super) const TREE: u32 = 1 << 10;
     pub(super) const BEST: u32 = 1 << 11;
     pub(super) const SPECIAL: u32 = 1 << 12;
@@ -93,35 +91,31 @@ pub fn compress(raw: &[u8], level: Level, options: Options) -> Vec<u8> {
 }
 
 fn settings(level: Level) -> scanline::Options {
-    let common = MERGE | DUAL | RUNS;
-    let competing_starts = 7 << 17;
-    let search = common | TREE | INTEGER | BEST | SPECIAL | FINAL_SEARCH;
+    let search = MERGE | TREE | INTEGER | BEST | SPECIAL | FINAL_SEARCH;
     let base = scanline::Options {
         header: 1,
         max_bits: 15,
         passes: 0,
-        entropy: true,
         depth: 8,
         nice: 48,
         tail: 8,
         block_size: 131072,
         max_block_bytes: usize::MAX,
-        refine: common,
+        refine: 0,
     };
     match level {
         Level::Ultrafast => unreachable!("separate zero-run encoder"),
         Level::Fast => scanline::Options {
             block_size: 384 * 1024,
-            refine: 0,
             ..base
         },
-        Level::Balance => scanline::Options { refine: 0, ..base },
+        Level::Balance => base,
         Level::High => scanline::Options {
             passes: 1,
             depth: 5,
             nice: 9,
             tail: 1,
-            refine: common | competing_starts,
+            refine: MERGE,
             ..base
         },
         Level::Extra => scanline::Options {
@@ -130,7 +124,7 @@ fn settings(level: Level) -> scanline::Options {
             depth: 16,
             nice: 128,
             tail: 2,
-            refine: search | SHIFT | competing_starts,
+            refine: search | SHIFT,
             ..base
         },
         Level::MaxEffort | Level::Insane => scanline::Options {
@@ -144,7 +138,7 @@ fn settings(level: Level) -> scanline::Options {
             } else {
                 base.tail
             },
-            refine: search | SHIFT | LOCAL | competing_starts,
+            refine: search | SHIFT | LOCAL,
             ..base
         },
     }

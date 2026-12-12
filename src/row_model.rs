@@ -1,7 +1,12 @@
 use crate::{ColorType, RowImage};
 use lastpng_deflate::internals::BandProbe;
 
-pub(crate) const WEIGHT_COUNT: usize = 210 * 10 + 480 + 12 + 60 + 5;
+#[path = "literal_lookahead.rs"]
+mod literal_lookahead;
+use literal_lookahead::LiteralLookahead;
+
+pub(crate) const INPUT_COUNT: usize = 50 + 10 + 7 * 20 + 3;
+pub(crate) const WEIGHT_COUNT: usize = INPUT_COUNT * 10 + 480 + 12 + 60 + 5;
 static WEIGHTS: std::sync::LazyLock<Result<[f32; WEIGHT_COUNT], String>> =
     std::sync::LazyLock::new(|| {
         let file;
@@ -306,8 +311,10 @@ struct Lookahead {
     next: usize,
     packed: Vec<u8>,
     above: Vec<u8>,
+    before_above: Vec<u8>,
     signals: Vec<[[f32; 10]; 5]>,
     moments: Vec<[[f64; 20]; 5]>,
+    literals: LiteralLookahead,
 }
 
 impl Lookahead {
@@ -320,8 +327,10 @@ impl Lookahead {
             next: 0,
             packed: Vec::new(),
             above: vec![0; bytes],
+            before_above: vec![0; bytes],
             signals: vec![[[0.; 10]; 5]; window],
             moments: vec![[[0.; 20]; 5]; window],
+            literals: LiteralLookahead::new(bytes, window),
         }
     }
 
@@ -340,6 +349,11 @@ impl Lookahead {
             } else {
                 &self.above
             };
+            let before_above = if y >= 2 && image.layout == crate::PixelLayout::Packed {
+                image.rows[y - 2]
+            } else {
+                &self.before_above
+            };
             let repeated = raw == above;
             let current = if repeated && self.repeated {
                 self.previous.clone()
@@ -347,6 +361,13 @@ impl Lookahead {
                 self.counts.describe_row::<BPP, ALPHA>(raw, above, bpp)
             };
             let slot = y % window;
+            self.literals.sample_row::<BPP, ALPHA>(
+                slot,
+                raw,
+                above,
+                (y > 0).then_some(before_above),
+                bpp,
+            );
             let [prev, next] = self
                 .moments
                 .get_disjoint_mut([slot, (slot + 1) % window])
@@ -372,6 +393,7 @@ impl Lookahead {
                 }
             }
             if image.layout != crate::PixelLayout::Packed {
+                std::mem::swap(&mut self.above, &mut self.before_above);
                 std::mem::swap(&mut self.packed, &mut self.above);
             }
             self.previous = current;
@@ -394,16 +416,16 @@ fn affine(input: &[f32], weights: &[f32], out: &mut [f32]) {
 // The checkpoint folds the shared lookahead projection into the first layer.
 // All five filter embeddings feed one five-output network.
 pub(crate) fn predict(inputs: &Inputs, weights: &[f32; WEIGHT_COUNT]) -> [f32; 5] {
-    let (mean, w) = weights.split_at(210);
-    let (inv, w) = w.split_at(210);
-    let (projection, w) = w.split_at(1680);
+    let (mean, w) = weights.split_at(INPUT_COUNT);
+    let (inv, w) = w.split_at(INPUT_COUNT);
+    let (projection, w) = w.split_at(8 * INPUT_COUNT);
     let (hidden, w) = w.split_at(480);
     let (b, w) = w.split_at(12);
     let (output, bias) = w.split_at(60);
     let mut local = [0.; 40];
     for (x, out) in inputs.iter().zip(local.chunks_exact_mut(8)) {
-        let mut z = [0.; 210];
-        for i in 0..210 {
+        let mut z = [0.; INPUT_COUNT];
+        for i in 0..INPUT_COUNT {
             z[i] = ((x[i] - mean[i]) * inv[i]).clamp(-5., 5.);
         }
         let mut sums = [0.; 8];
@@ -420,7 +442,7 @@ pub(crate) fn predict(inputs: &Inputs, weights: &[f32; WEIGHT_COUNT]) -> [f32; 5
     scores
 }
 
-pub(crate) type Inputs = [[f32; 210]; 5];
+pub(crate) type Inputs = [[f32; INPUT_COUNT]; 5];
 
 pub(crate) fn winner(greedy: usize, scores: [f32; 5]) -> usize {
     (0..5).fold(greedy, |a, b| if scores[b] > scores[a] { b } else { a })
@@ -488,13 +510,14 @@ fn filter_alpha<const BPP: usize, const ALPHA: usize>(
         let mut drift = [0.; 5];
         let mut run = 0usize;
         let mut prev_cost = 0.;
-        let mut history = [0.; 4];
+        let mut history = [0.; 3];
         let mut use_previous = true;
         image
             .layout
             .try_visit_rows(image.rows, &[], |pos, raw, above| {
                 trials.trim_history(&mut trial);
                 lookahead.advance::<BPP, ALPHA>(image, height.min(pos + 256), bpp);
+                let literals = lookahead.literals.features(pos, height, &trials);
                 let original_above = above;
                 let reconstructed_above = use_previous && pos > 0;
                 let above = if use_previous { &previous } else { above };
@@ -562,7 +585,7 @@ fn filter_alpha<const BPP: usize, const ALPHA: usize>(
                 let signals = &lookahead.signals;
 
                 let (best, _) = trials.select(&mut trial, candidates, stride, &hints, |g, x| {
-                    let mut inputs = [[0f32; 210]; 5];
+                    let mut inputs = [[0f32; INPUT_COUNT]; 5];
                     for f in 0..5 {
                         let z = &mut inputs[f];
                         let gap = x[f].bits - x[g].bits;
@@ -608,8 +631,12 @@ fn filter_alpha<const BPP: usize, const ALPHA: usize>(
                         z[38..48].copy_from_slice(current);
                         z[48] = f32::from(image.transparency.is_some());
                         z[49] = (image.palette.map_or(0, |p| p.len() / 3) as f32) / 256.;
+                        // A single row has no spread. At the bottom, repeat the last row.
+                        z[50..60].copy_from_slice(&signals[(pos + 1).min(height - 1) % window][f]);
+                        z[INPUT_COUNT - literals[f].len()..].copy_from_slice(&literals[f]);
                     }
-                    for k in 0..8 {
+                    for k in 1..8 {
+                        let offset = 60 + (k - 1) * 20;
                         let first = 1usize << k;
                         let end = first * 2;
                         let lo = (pos + first).min(height - 1);
@@ -621,8 +648,8 @@ fn filter_alpha<const BPP: usize, const ALPHA: usize>(
                             for j in 0..10 {
                                 let mean = (high[f][j] - low[f][j]) / count;
                                 let sq = (high[f][10 + j] - low[f][10 + j]) / count;
-                                inputs[f][50 + k * 20 + j] = mean as f32;
-                                inputs[f][60 + k * 20 + j] =
+                                inputs[f][offset + j] = mean as f32;
+                                inputs[f][offset + 10 + j] =
                                     (sq - mean * mean).max(0.).sqrt() as f32;
                             }
                         }

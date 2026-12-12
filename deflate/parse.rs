@@ -8,6 +8,10 @@ use super::bitstream::{
 };
 use super::flags::*;
 
+const SEED_MIN_MATCH: u16 = 5;
+const PRICE_PRIOR: f64 = 0.5;
+const LITERAL_SEED_LENGTH_COST: u32 = 109 * 16;
+
 #[derive(Clone, Copy, Default)]
 struct Match {
     len: u16,
@@ -180,8 +184,7 @@ fn price<const FLAT: bool, const DENSE: bool>(
     alternatives: Option<(&Alternatives, usize)>,
     seed: &[Token],
     pricing: Pricing<'_>,
-    prior: f64,
-    initial: u32,
+    literal_seed: bool,
 ) -> Vec<Token> {
     #[cfg(target_arch = "x86_64")]
     // SAFETY: The shared backend checks the corresponding CPU feature.
@@ -195,8 +198,7 @@ fn price<const FLAT: bool, const DENSE: bool>(
                     alternatives,
                     seed,
                     pricing,
-                    prior,
-                    initial,
+                    literal_seed,
                 );
             }
             super::x86::Backend::Sse41 if !cfg!(target_feature = "sse4.1") => {
@@ -207,8 +209,7 @@ fn price<const FLAT: bool, const DENSE: bool>(
                     alternatives,
                     seed,
                     pricing,
-                    prior,
-                    initial,
+                    literal_seed,
                 );
             }
             _ => {}
@@ -221,8 +222,7 @@ fn price<const FLAT: bool, const DENSE: bool>(
         alternatives,
         seed,
         pricing,
-        prior,
-        initial,
+        literal_seed,
     )
 }
 
@@ -235,8 +235,7 @@ unsafe fn price_avx2<const FLAT: bool, const DENSE: bool>(
     alternatives: Option<(&Alternatives, usize)>,
     seed: &[Token],
     pricing: Pricing<'_>,
-    prior: f64,
-    initial: u32,
+    literal_seed: bool,
 ) -> Vec<Token> {
     price_inner::<FLAT, DENSE, true>(
         raw,
@@ -245,8 +244,7 @@ unsafe fn price_avx2<const FLAT: bool, const DENSE: bool>(
         alternatives,
         seed,
         pricing,
-        prior,
-        initial,
+        literal_seed,
     )
 }
 
@@ -259,8 +257,7 @@ unsafe fn price_sse41<const FLAT: bool, const DENSE: bool>(
     alternatives: Option<(&Alternatives, usize)>,
     seed: &[Token],
     pricing: Pricing<'_>,
-    prior: f64,
-    initial: u32,
+    literal_seed: bool,
 ) -> Vec<Token> {
     price_inner::<FLAT, DENSE, false>(
         raw,
@@ -269,8 +266,7 @@ unsafe fn price_sse41<const FLAT: bool, const DENSE: bool>(
         alternatives,
         seed,
         pricing,
-        prior,
-        initial,
+        literal_seed,
     )
 }
 
@@ -354,10 +350,9 @@ fn price_inner<const FLAT: bool, const DENSE: bool, const AVX2: bool>(
     alternatives: Option<(&Alternatives, usize)>,
     seed: &[Token],
     pricing: Pricing<'_>,
-    prior: f64,
-    initial: u32,
+    literal_seed: bool,
 ) -> Vec<Token> {
-    let (mut lit, mut dist) = if initial == 2 {
+    let (mut lit, mut dist) = if literal_seed {
         let mut histograms = [[0u32; 256]; 4];
         let (groups, tail) = raw.as_chunks::<4>();
         for &[a, b, c, d] in groups {
@@ -400,11 +395,11 @@ fn price_inner<const FLAT: bool, const DENSE: bool, const AVX2: bool>(
     } else {
         code_lengths(&dist, 15)
     };
-    let lt = lit.iter().sum::<u32>() as f64 + 286.0 * prior;
-    let dt = dist.iter().sum::<u32>() as f64 + 30.0 * prior;
+    let lt = lit.iter().sum::<u32>() as f64 + 286.0 * PRICE_PRIOR;
+    let dt = dist.iter().sum::<u32>() as f64 + 30.0 * PRICE_PRIOR;
     // A small fractional component distinguishes symbols with equal code lengths.
     let cost = |n: u32, total: f64, lengths: &[u8], i: usize| {
-        let fractional = || (total / (n as f64 + prior)).log2();
+        let fractional = || (total / (n as f64 + PRICE_PRIOR)).log2();
         if entropy {
             return (fractional() * 256.0) as u32;
         }
@@ -419,8 +414,8 @@ fn price_inner<const FLAT: bool, const DENSE: bool, const AVX2: bool>(
         .iter()
         .enumerate()
         .map(|(i, &n)| {
-            if initial == 2 && i >= 257 {
-                109 * 16
+            if literal_seed && i >= 257 {
+                LITERAL_SEED_LENGTH_COST
             } else {
                 cost(n, lt, &ll, i)
             }
@@ -649,17 +644,16 @@ const SLOTS: [usize; 259] = {
 impl Parser {
     pub fn new(options: Options, level: super::Level) -> Self {
         use super::Level;
-        let carry_prices = matches!(
+        let search = matches!(
             level,
             Level::High | Level::Extra | Level::MaxEffort | Level::Insane
         );
         let refine = options.refine;
         let tree = refine & TREE != 0;
-        let dual = refine & DUAL != 0;
         Self {
             options,
             preset: level,
-            history: carry_prices.then(|| Box::new(([0; 286], [0; 30]))),
+            history: search.then(|| Box::new(([0; 286], [0; 30]))),
             heads: if matches!(level, Level::Fast) {
                 Vec::new()
             } else {
@@ -675,7 +669,7 @@ impl Parser {
             } else {
                 vec![0; 32768]
             },
-            recent: if dual {
+            recent: if search {
                 vec![usize::MAX; 65536]
             } else {
                 Vec::new()
@@ -692,8 +686,7 @@ impl Parser {
             next_token: 0,
             skip_until: 0,
             matches: Vec::new(),
-            near: (dual && !matches!(level, Level::Extra | Level::MaxEffort | Level::Insane))
-                .then(Vec::new),
+            near: matches!(level, Level::High).then(Vec::new),
             alternatives: (refine & ALTERNATIVES != 0).then(|| Alternatives {
                 offsets: Vec::new(),
                 items: Vec::new(),
@@ -1016,19 +1009,17 @@ impl Parser {
         last: bool,
         extra_distances: &[usize],
     ) -> Option<Vec<Block>> {
-        let mode = if LONG_HASH {
-            super::settings(super::Level::High)
-        } else {
-            self.options
-        };
         let Options {
             depth,
             nice,
             tail,
             refine,
-            passes,
             ..
-        } = mode;
+        } = if LONG_HASH {
+            super::settings(super::Level::High)
+        } else {
+            self.options
+        };
         // The caller may have lowered the block limit for any preset.
         let block_size = self.options.block_size;
         let base = self.base;
@@ -1072,12 +1063,7 @@ impl Parser {
         if !last && stop <= self.next {
             return None;
         }
-        let dual = refine & DUAL != 0;
         let tree = refine & TREE != 0;
-        // The nearest triple already covers distance one.
-        let probe_one = (!dual).then_some(1);
-        let initial = (refine >> 17) & 7;
-        let seed_min = if initial == 7 { 5 } else { 3 };
         let Self {
             heads,
             long_heads,
@@ -1098,13 +1084,9 @@ impl Parser {
         };
         let (mut run_end, mut next_token, mut skip_until) =
             (self.run_end, self.next_token, self.skip_until);
-        // Greedy encoding emits the seed directly and needs no per-byte match cache.
-        let cache_matches = passes != 0 || refine & LOCAL != 0;
-        if cache_matches {
-            matches.resize(stop - base, Match::default());
-            if let Some(n) = near.as_mut() {
-                n.resize(stop - base, Match::default());
-            }
+        matches.resize(stop - base, Match::default());
+        if let Some(n) = near.as_mut() {
+            n.resize(stop - base, Match::default());
         }
         let mut cursor = self.next;
         while cursor < stop {
@@ -1126,16 +1108,10 @@ impl Parser {
                 u32::from_le_bytes([input[0], input[1], input[2], 0])
             };
             let word = four & 0x00ff_ffff;
-            let mut hash = (word.wrapping_mul(0x1e35a7bd) >> 16) as usize;
-            let closest = if dual {
-                let short = (word.wrapping_mul(0x1e35a7bd) >> 16) as usize;
-                let prev = std::mem::replace(&mut recent[short], at);
-                hash = (four.wrapping_mul(0x1e35a7bd) >> 16) as usize;
-                prev
-            } else {
-                usize::MAX
-            };
-            if refine & RUNS != 0 && word == u32::from(input[0]) * 0x010101 {
+            let short = (word.wrapping_mul(0x1e35a7bd) >> 16) as usize;
+            let closest = std::mem::replace(&mut recent[short], at);
+            let mut hash = (four.wrapping_mul(0x1e35a7bd) >> 16) as usize;
+            if word == u32::from(input[0]) * 0x010101 {
                 run_end = run_end.max(at + 3);
                 while run_end < available.min(at + 258) && raw[run_end - origin] == raw[at - origin]
                 {
@@ -1196,7 +1172,6 @@ impl Parser {
                 }
             }
             if DENSE
-                && cache_matches
                 && input[0] == 0
                 && at > origin
                 && raw[at - origin - 1] == 0
@@ -1241,19 +1216,14 @@ impl Parser {
                 if LONG_HASH {
                     long_heads[long_hash] = (cursor - 1) as u16;
                 }
-                recent[(word.wrapping_mul(0x1e35a7bd) >> 16) as usize] = cursor - 1;
+                recent[short] = cursor - 1;
                 continue;
             }
-            if at < skip_until || (passes == 0 && at < next_token) {
+            if at < skip_until {
                 // Consecutive full-length runs hash identically. Link skipped
                 // positions in order and publish only the last dictionary head.
-                if run_end == at + 258 && dual {
-                    let skip = if passes == 0 {
-                        next_token.max(skip_until)
-                    } else {
-                        skip_until
-                    };
-                    let room = (stop.min(skip) - cursor).min(available - run_end);
+                if run_end == at + 258 {
+                    let room = (stop.min(skip_until) - cursor).min(available - run_end);
                     let extra = match_len(raw, run_end - origin, 1, room);
                     if let Some(a) = alternatives.as_mut() {
                         a.offsets.resize(a.offsets.len() + extra, a.items.len());
@@ -1274,7 +1244,7 @@ impl Parser {
                     if LONG_HASH {
                         long_heads[long_hash] = (cursor - 1) as u16;
                     }
-                    recent[(word.wrapping_mul(0x1e35a7bd) >> 16) as usize] = cursor - 1;
+                    recent[short] = cursor - 1;
                 }
                 continue;
             }
@@ -1287,19 +1257,17 @@ impl Parser {
                         len: len as u16,
                         distance: (at - closest) as u16,
                     };
-                    if cache_matches {
-                        if let Some(near) = near {
-                            near[at - base] = best;
-                        } else {
-                            // Extra, MaxEffort and Insane record all matches in priority order.
-                            // The longest match used for seeding is already in this list.
-                            alternatives.as_mut().unwrap().items.push(best);
-                        }
+                    if let Some(near) = near {
+                        near[at - base] = best;
+                    } else {
+                        // Extra, MaxEffort and Insane record all matches in priority order.
+                        // The longest match used for seeding is already in this list.
+                        alternatives.as_mut().unwrap().items.push(best);
                     }
                 }
             }
             let closest_len = usize::from(best.len);
-            for distance in probe_one.into_iter().chain(extra_distances.iter().copied()) {
+            for &distance in extra_distances {
                 if refine & SPECIAL == 0 && usize::from(best.len) == limit {
                     break;
                 }
@@ -1401,9 +1369,7 @@ impl Parser {
                     };
                 }
             }
-            if cache_matches {
-                matches[at - base] = best;
-            }
+            matches[at - base] = best;
             if matches!(self.preset, super::Level::MaxEffort | super::Level::Insane) {
                 // Keep the last occurrence, which wins ties in the backward parse.
                 let a = alternatives.as_mut().unwrap();
@@ -1422,7 +1388,7 @@ impl Parser {
                 a.items.truncate(end);
             }
             if at >= next_token {
-                if best.len >= seed_min {
+                if best.len >= SEED_MIN_MATCH {
                     seed.push(Token::Match {
                         len: best.len,
                         distance: best.distance,
@@ -1445,7 +1411,7 @@ impl Parser {
         if stop < end {
             return None;
         }
-        let result = self.price_block(&raw[base - origin..end - origin], seed_min);
+        let result = self.price_block(&raw[base - origin..end - origin]);
         self.base = end;
         self.next_token = end;
         self.skip_until = end;
@@ -1460,13 +1426,8 @@ impl Parser {
         Some(result)
     }
 
-    fn price_block(&mut self, raw: &[u8], seed_min: u16) -> Vec<Block> {
-        let Options {
-            passes,
-            entropy,
-            refine,
-            ..
-        } = self.options;
+    fn price_block(&mut self, raw: &[u8]) -> Vec<Block> {
+        let Options { passes, refine, .. } = self.options;
         let max_effort = matches!(self.preset, super::Level::MaxEffort | super::Level::Insane);
         let price = if matches!(self.preset, super::Level::Insane) {
             price::<true, true>
@@ -1475,7 +1436,6 @@ impl Parser {
         } else {
             price::<false, false>
         };
-        let initial = (refine >> 17) & 7;
         let seed = std::mem::take(&mut self.seed);
         let matches = &mut self.matches;
         let near = &self.near;
@@ -1488,11 +1448,11 @@ impl Parser {
         let mut best_tokens = None;
         let mut converged = None;
         for pass in 0..passes {
-            let entropy = entropy && !(refine & INTEGER != 0 && pass + 1 >= passes);
+            let entropy = !(refine & INTEGER != 0 && pass + 1 >= passes);
             if converged == Some(entropy) {
                 continue;
             }
-            let reprice = |seed: &[Token], model| {
+            let reprice = |seed: &[Token], literal_seed| {
                 price(
                     raw,
                     matches,
@@ -1505,15 +1465,13 @@ impl Parser {
                         (false, Some(_)) => Pricing::Mixed,
                         (false, None) => Pricing::Integer,
                     },
-                    0.5,
-                    model,
+                    literal_seed,
                 )
             };
-            let model = if pass == 0 { initial } else { 0 };
-            let mut next = reprice(&tokens, model);
+            let mut next = reprice(&tokens, false);
             // Once a previous block is available its prices replace the
             // competing starts.
-            if pass == 0 && (self.base == 0 || self.history.is_none()) && initial == 7 {
+            if pass == 0 && self.base == 0 {
                 // Compare with literal prices without building another greedy parse.
                 let thresholds: &[u16] =
                     if matches!(self.preset, super::Level::High | super::Level::Extra) {
@@ -1523,9 +1481,6 @@ impl Parser {
                     };
                 let mut bits = super::bitstream::dynamic_bits(&next, 0, 15);
                 for &threshold in thresholds {
-                    if threshold == seed_min {
-                        continue;
-                    }
                     let mut alternate = Vec::new();
                     let mut i = 0;
                     while threshold != 0 && i < matches.len() {
@@ -1541,7 +1496,7 @@ impl Parser {
                             i += 1;
                         }
                     }
-                    let trial = reprice(&alternate, if threshold == 0 { 2 } else { 0 });
+                    let trial = reprice(&alternate, threshold == 0);
                     let cost = super::bitstream::dynamic_bits(&trial, 0, 15);
                     if cost < bits {
                         bits = cost;
@@ -1625,8 +1580,7 @@ impl Parser {
                     alternatives.as_deref().map(|a| (a, start)),
                     &current,
                     pricing,
-                    0.5,
-                    0,
+                    false,
                 );
                 let bits = super::bitstream::dynamic_bits(&current, 0, 15);
                 if bits < best {
@@ -1748,8 +1702,7 @@ mod tests {
                     alternatives,
                     &expected,
                     Pricing::Integer,
-                    0.5,
-                    0
+                    false
                 ),
                 expected,
             );
@@ -1764,8 +1717,7 @@ mod tests {
                 None,
                 &expected,
                 Pricing::Integer,
-                0.5,
-                0
+                false
             ),
             raw.iter().copied().map(Token::Literal).collect::<Vec<_>>(),
         );
@@ -1828,8 +1780,7 @@ mod tests {
                 } else {
                     Pricing::Integer
                 },
-                0.5,
-                0,
+                false,
             );
             let flattened = price::<true, false>(
                 raw,
@@ -1842,8 +1793,7 @@ mod tests {
                 } else {
                     Pricing::Integer
                 },
-                0.5,
-                0,
+                false,
             );
             assert!(legacy.contains(&Token::Match {
                 len: 6,

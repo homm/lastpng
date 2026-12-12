@@ -67,43 +67,41 @@ def load_comparison(iteration, baseline, encoder='lastpng'):
             pairs.append((series, base))
         if not pairs:
             raise ValueError('no matching levels')
-        placeholders = ','.join('?' for _ in pairs)
-        shared_sql = f'''WITH shared AS (
-                SELECT path FROM (
-                    SELECT path FROM measurements WHERE series_id IN ({placeholders})
-                        AND status='ok' AND encode_ns>0 AND png_bytes>0
-                    UNION ALL
-                    SELECT path FROM baseline.measurements WHERE series_id IN ({placeholders})
-                        AND status='ok' AND encode_ns>0 AND png_bytes>0
-                ) GROUP BY path HAVING count(*)=?
-            ) '''
-        parameters = (*[series[0] for series, _ in pairs], *[base[0] for _, base in pairs], len(pairs) * 2)
-        files = db.execute(shared_sql + 'SELECT count(*) FROM shared', parameters).fetchone()[0]
-        if not files:
-            raise ValueError('no shared successful measurements across all selected levels')
         rows = []
         for series, base in pairs:
-            totals = db.execute(shared_sql + '''SELECT sum(i.png_bytes),sum(b.png_bytes),
+            files, *totals = db.execute('''SELECT count(*),sum(i.png_bytes),sum(b.png_bytes),
                     sum(i.encode_ns),sum(b.encode_ns)
                 FROM measurements i JOIN baseline.measurements b ON b.path=i.path
-                JOIN shared ON shared.path=i.path
-                WHERE i.series_id=? AND b.series_id=?''',
-                (*parameters, series[0], base[0])).fetchone()
+                WHERE i.series_id=? AND b.series_id=?
+                    AND i.status='ok' AND i.encode_ns>0 AND i.png_bytes>0
+                    AND b.status='ok' AND b.encode_ns>0 AND b.png_bytes>0''',
+                (series[0], base[0])).fetchone()
+            if not files:
+                print(f'Skipped L{series[1]}: no shared successful measurements', file=sys.stderr)
+                continue
             rows.append(Comparison(series[1], files, *totals))
+        if not rows:
+            raise ValueError('no shared successful measurements for any matching level')
     return rows, sorted({row[1] for row in current} - set(previous))
 
 
 def markdown_table(rows):
+    show_samples = len({row.files for row in rows}) > 1
     table = [['Level', 'bytes Δ', 'bytes Δ%', 'Iteration, s', 'time Δ', 'time Δ%']]
+    if show_samples:
+        table[0].append('Samples')
     for row in rows:
         size_delta = row.iteration_bytes - row.baseline_bytes
         time_delta = row.iteration_ns - row.baseline_ns
-        values = [LEVEL_NAMES.get(row.level, row.level), f'{size_delta:+,}', f'{size_delta / row.baseline_bytes * 100:+.3f}%',
+        values = [LEVEL_NAMES.get(row.level, row.level),
+                  f'{size_delta:+,}', f'{size_delta / row.baseline_bytes * 100:+.3f}%',
                   f'{row.iteration_ns / 1e9:.3f}', f'{time_delta / 1e9:+.3f}',
                   f'{time_delta / row.baseline_ns * 100:+.2f}%']
         for column in [1, 2, 4, 5]:
             if float(values[column].replace(',', '').rstrip('%')) == 0:
                 values[column] = '0'
+        if show_samples:
+            values.append(f'{row.files:,}')
         table.append(values)
     widths = [max(map(len, column)) for column in zip(*table)]
     lines = ['| ' + ' | '.join(value.ljust(width) if i == 0 else value.rjust(width)
@@ -114,7 +112,7 @@ def markdown_table(rows):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__, epilog='Deltas are iteration minus baseline; time deltas are seconds. All rows use one shared successful sample set.')
+    parser = argparse.ArgumentParser(description=__doc__, epilog='Deltas are iteration minus baseline; time deltas are seconds. Each level uses its own shared successful files.')
     parser.add_argument('baseline', type=baseline_spec, metavar='DATABASE[:ENCODER]',
                         help='baseline database and encoder (default: lastpng)')
     parser.add_argument('--iteration', type=Path, default=DEFAULT_ITERATION,
@@ -127,7 +125,6 @@ def main(argv=None):
         parser.error(str(error))
     if missing:
         print('Skipped levels without baseline series: ' + ', '.join(f'L{level}' for level in missing), file=sys.stderr)
-    print(f'Shared samples: **{rows[0].files:,}**.\n')
     print(markdown_table(rows))
 
 
