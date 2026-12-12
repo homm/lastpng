@@ -146,9 +146,9 @@ python3 bench/compare.py bench/full-arm64.sqlite:lastpng-0.1.0
 Use `--iteration PATH` to select another iteration database. Output is a GitHub
 Markdown table with Rust API level names (`Ultrafast` through `MaxEffort`).
 Deltas are iteration minus baseline; `time Δ` is in seconds.
-All table rows use one intersection of successful files across every selected
-level in both databases; its sample count is printed before the table. Missing
-baseline levels are reported on stderr. Corpus,
+Each level includes only files measured successfully in both databases at that
+level. The `Files` column shows the count for each level. Levels without a
+baseline or shared successful measurements are skipped and reported on stderr. Corpus,
 platform, CPU, timing boundary and per-level worker counts must match. Databases
 are opened read-only.
 

@@ -1,4 +1,5 @@
 import csv
+import hashlib
 import io
 import json
 import struct
@@ -107,7 +108,7 @@ class StripTrainingTests(unittest.TestCase):
             samples.append(features)
         np.testing.assert_array_equal(*samples)
 
-    def test_iterative_run_resumes_partial_expansion_with_leader_and_keeps_adam(self):
+    def test_iterative_run_resumes_partial_expansion_and_restores_leader_adam(self):
         library = train.library()
         with tempfile.TemporaryDirectory() as directory, patch.object(train, "library", return_value=library), \
                 redirect_stdout(io.StringIO()):
@@ -151,10 +152,17 @@ class StripTrainingTests(unittest.TestCase):
                 shards = sorted(dataset.glob("*.npz"))
                 self.assertEqual(len(shards), 2)
                 with np.load(shards[0]) as first, np.load(shards[1]) as second:
-                    self.assertEqual([len(first["rows"]), len(second["rows"])], [32, 16])
+                    self.assertEqual([len(first["rows"]), len(second["rows"])], [24, 16])
                     original = first["rows"].copy()
                 args.teacher, args.iterative, args.rows_per_strip = None, False, None
                 source.unlink()
+                args.labels_only = True
+                with redirect_stdout(io.StringIO()) as progress:
+                    train.main(args)
+                self.assertIn("32/48 rows labelled", progress.getvalue())
+                self.assertIn("48/48 rows labelled", progress.getvalue())
+                self.assertEqual(train.latest_epoch(out), 25)
+                args.labels_only = False
                 train.main(args)
                 self.assertEqual(backward.call_args.kwargs["objective"], "weighted-huber")
                 args.epochs, args.last_label_rounds = 51, 1
@@ -167,22 +175,67 @@ class StripTrainingTests(unittest.TestCase):
             self.assertNotEqual(proposals[0], leader)
             self.assertEqual(proposals[2:], [leader] * 5)
             with np.load(shards[0]) as first:
-                np.testing.assert_array_equal(first["rows"][:32], original)
-                np.testing.assert_array_equal(first["label_epochs"], [0] * 16 + [1] * 32)
-                self.assertEqual(len(set(first["rows"])), 48)
-            with np.load(out / "state50.npz") as state:
-                self.assertEqual(int(state["step"]), 51)
-                np.testing.assert_allclose(state["m"], 1 - .9**51)
-                np.testing.assert_allclose(state["theta"], 50 * .0008192, atol=1e-8)
+                np.testing.assert_array_equal(first["rows"][:24], original)
+                self.assertEqual(np.bincount(first["label_epochs"]).tolist(), [0, 32])
+                self.assertEqual(np.bincount(first["rounds"]).tolist(), [0, 0, 16, 16])
+                self.assertEqual(len(set(first["rows"])), 32)
+            for epoch, rate in [(14, .0004096), (26, .0008192), (38, .0004096), (50, .0008192)]:
+                with np.load(out / f"state{epoch}.npz") as state:
+                    self.assertEqual(int(state["step"]), 2)
+                    np.testing.assert_allclose(state["m"], 1 - .9**2)
+                    np.testing.assert_allclose(state["v"], 1 - .999**2)
+                    np.testing.assert_allclose(state["theta"], .0008192 + rate, atol=1e-8)
             with (out / "metrics.csv").open() as file:
                 history = list(csv.DictReader(file))
             self.assertEqual(len(history), 51)
-            for epoch, count, rate in [(25, 1, .0008192), (26, 2, .0008192), (50, 3, .0004096)]:
+            self.assertEqual([history[-1][k] for k in ("regret_bytes", "expensive_errors", "at_risk")],
+                             ["0", "0", "0"])
+            for epoch, count, rate in [(13, 1, .0008192), (14, 1, .0004096), (25, 1, .0004096),
+                                       (26, 2, .0008192), (38, 2, .0004096), (50, 3, .0008192)]:
                 row = history[epoch-1]
                 self.assertEqual(int(row["label_round"]), count)
                 self.assertEqual(int(row["label_epoch"]), int(count > 1))
-                self.assertEqual(int(row["label_rows"]), count * 32)
+                self.assertEqual(int(row["label_rows"]), 16 + count * 16)
                 self.assertEqual(float(row["lr"]), rate)
+
+    def test_iterative_improvement_keeps_lower_rate_until_another_24_stale_epochs(self):
+        with tempfile.TemporaryDirectory() as directory, redirect_stdout(io.StringIO()):
+            root = Path(directory)
+            out = root / "work/run"
+            dataset = out / "labels"
+            dataset.mkdir(parents=True)
+            (dataset / "manifest.json").write_text(json.dumps(dict(
+                iterative=True, dataset_id="test", teacher_checkpoint="BandProbe", rows_per_strip=16)))
+            args = SimpleNamespace(out=out, seed=17, epochs=39, lr=None, loss=None,
+                                   labels_only=False, last_label_rounds=None, mix_previous=False)
+            teacher = dict(theta=np.zeros(train.PARAM_COUNT), mean=np.zeros(train.INPUT_COUNT),
+                           inv=np.ones(train.INPUT_COUNT))
+            train.save_arrays(out / "state0.npz", **teacher)
+            rows = [dict(path="a", split="train", greedy=2100, max=1600, record=1850, filters=""),
+                    dict(path="b", split="valid", greedy=1000, max=800, record=750, filters="")]
+            evaluations = [[(size, b"tags", None), (900, b"tags", None)]
+                           for size in [2000] * 14 + [1400] * 129]
+            labels = np.zeros((1, train.TRACE_INPUTS)), np.array([[1, 2, 3, 4, 5]])
+            with patch.object(train, "HERE", root), patch.object(train, "collect", return_value=labels), \
+                    patch.object(train, "scheduled", side_effect=evaluations):
+                train.fit(args, None, rows, teacher, train.pack(**teacher), dataset, None, None)
+                args.epochs = 150
+                with redirect_stdout(io.StringIO()) as log:
+                    train.fit(args, None, rows, teacher, train.pack(**teacher), dataset, None, None)
+                self.assertIn("Stale epochs: 12 in this cycle, 36 since significant Train improvement", log.getvalue())
+                self.assertEqual(train.latest_epoch(out), 142)
+            with (out / "metrics.csv").open() as file:
+                history = list(csv.DictReader(file))
+            for epoch, rate in [(13, .0004096), (14, .0004096), (26, .0004096),
+                                (27, .0002048), (38, .0002048), (39, .0008192),
+                                (50, .0008192), (51, .0004096), (63, .0008192)]:
+                self.assertEqual(float(history[epoch-1]["lr"]), rate)
+            self.assertEqual(int(history[-1]["label_epoch"]), 14)
+            for epoch in (27, 39):
+                with np.load(out / f"state{epoch}.npz") as state:
+                    self.assertEqual(int(state["step"]), 3)
+                    self.assertEqual(int(state["restart_epoch"]), 14)
+                    self.assertEqual(int(state["plateau_epoch"]), 14 if epoch == 27 else 38)
 
     def test_band_probe_start_matches_greedy_and_resumes_without_calibration(self):
         def chunk(kind, data):
@@ -265,6 +318,106 @@ class StripTrainingTests(unittest.TestCase):
             existing = np.vstack([known, x[added[:index]]])
             distance = ((x[:, None] - existing) ** 2).sum(2).min(1)
             self.assertAlmostEqual(distance[added[index]], distance.max(), places=5)
+
+    def test_refresh_selects_two_largest_probe_gaps_and_two_random_disagreements(self):
+        model = train.pack(np.zeros(train.PARAM_COUNT), np.zeros(train.INPUT_COUNT), np.ones(train.INPUT_COUNT))
+        x = np.zeros((20, train.TRACE_INPUTS), np.float32)
+        x[:, 3] = 1
+        tags = bytes([1, 2, 4] + [1] * 9 + [0] * 8)
+        x[0, train.INPUT_COUNT] = 10
+        x[1, 2 * train.INPUT_COUNT] = 9
+        x[2, 4 * train.INPUT_COUNT] = 8
+        x[3, 3 * train.INPUT_COUNT] = 11
+
+        def select(seed, tags=tags):
+            return train.select_rows(tags, x, model, seed, [0], 9, None, refresh=True)
+
+        chosen = select(17)
+        self.assertEqual(chosen, select(17))
+        self.assertEqual(len(set(chosen)), 8)
+        self.assertNotIn(0, chosen)
+        self.assertEqual(set(chosen[:2]), {1, 2})
+        self.assertTrue(set(chosen[2:4]) <= set(range(3, 12)))
+        self.assertNotEqual(set(chosen[2:4]), set(select(18)[2:4]))
+        scarce = select(17, tags[:3] + bytes(17))
+        self.assertEqual(set(scarce[:2]), {1, 2})
+        self.assertEqual(len(set(scarce)), 8)
+
+    def test_refresh_prioritizes_repeat_overrides_in_disjoint_pairs(self):
+        model = train.pack(np.zeros(train.PARAM_COUNT), np.zeros(train.INPUT_COUNT), np.ones(train.INPUT_COUNT))
+        x = np.zeros((16, train.TRACE_INPUTS), dtype=np.float32)
+        x[:, 3] = 1
+        tags = bytes([1, 2, 1, 1, 4, 4, 3, 0, 0, 0, 0, 0, 2, 0, 0, 0])
+        for row, gap in [(0, 100), (1, 40), (2, 50), (3, 45), (4, 16), (5, 15), (6, 200), (12, 40)]:
+            x[row, tags[row] * train.INPUT_COUNT] = np.log1p(gap)
+
+        # Saved row 0 anchors 0->2. The overlapping 2->3 and distant 1->12 lose to 4->5.
+        chosen = train.select_rows(tags, x, model, 17, [0], 9, None, refresh=True)
+        self.assertEqual(chosen[:2], [2, 5])
+        self.assertEqual(len(set(chosen)), 8)
+        self.assertNotIn(0, chosen)
+        # With one eligible pair, the other priority slot goes to the largest single gap.
+        chosen = train.select_rows(tags, x, model, 17, [0, 3, 5, 12], 12, None, refresh=True)
+        self.assertEqual(chosen[:2], [2, 6])
+
+    def test_refresh_prioritizes_cost_then_drift_and_excludes_current_teacher(self):
+        model = train.pack(np.zeros(train.PARAM_COUNT), np.zeros(train.INPUT_COUNT), np.ones(train.INPUT_COUNT))
+        old = np.zeros((12, train.TRACE_INPUTS), np.float32)
+        current = old.copy()
+        current[:, 1] = np.arange(12) / 3
+        sizes = np.zeros((12, 5), np.int64)
+        sizes[:5, 0] = [99, 9, 8, 7, 6]
+        epochs = np.zeros(12, dtype=int)
+        epochs[0] = 79
+        slots = train.refresh_slots(model, old, current, sizes, epochs, 79, 8)
+        np.testing.assert_array_equal(slots, [1, 2, 3, 4, 11, 10, 9, 8])
+        tags = bytes([0] * 4 + [1] * 4 + [0] * 4)
+        chosen = train.select_rows(tags, current, model, 17, [0, 1], 10, None, refresh=True)
+        self.assertEqual(set(chosen[:4]), {4, 5, 6, 7})
+        self.assertEqual(chosen[4], 11)
+        self.assertEqual(len(set(chosen)), 8)
+
+    def test_refresh_shares_sixteen_slots_between_new_and_older_rows(self):
+        model = train.pack(np.zeros(train.PARAM_COUNT), np.zeros(train.INPUT_COUNT), np.ones(train.INPUT_COUNT))
+        with tempfile.TemporaryDirectory() as directory, ThreadPoolExecutor(1) as pool:
+            root = Path(directory)
+            # Height, saved rows, already measured this round, new rows, remeasurements.
+            for height, saved, measured, new, refreshed in [
+                (16, 16, 0, 0, 0), (19, 19, 0, 0, 3), (21, 21, 0, 0, 5), (32, 32, 0, 0, 16),
+                (35, 32, 0, 3, 13), (48, 32, 0, 8, 8), (48, 20, 0, 12, 4), (48, 16, 0, 16, 0),
+                (27, 20, 0, 7, 4), (48, 24, 8, 8, 0), (27, 24, 8, 3, 0),
+            ]:
+                expected = new + refreshed
+                target = saved + new
+                source = root / f"{height}.png"
+                source.write_bytes(bytes(20) + height.to_bytes(4, "big"))
+                path = str(source)
+                key = hashlib.sha256(path.encode()).hexdigest()
+                file = root / f"{key}-0-{height}.npz"
+                train.save_arrays(file, source=hashlib.sha256(source.read_bytes()).hexdigest(),
+                                  rows=np.arange(saved), features=np.zeros((saved, train.TRACE_INPUTS), np.float32),
+                                  sizes=np.zeros((saved, 5), np.int64),
+                                  rounds=np.r_[np.ones(saved-measured, int), np.full(measured, 2)],
+                                  label_epochs=np.r_[np.full(16+measured, 79), np.zeros(saved-16-measured, int)],
+                                  completed_round=2 if measured else 1)
+                def encode(path, model, mode, *, image, tags=None, window=None):
+                    if mode == "score":
+                        return 100, bytes(height), np.zeros((height, train.TRACE_WIDTH), np.float32)
+                    return 101, bytes(window[0]) + tags, np.zeros((1, train.TRACE_WIDTH), np.float32)
+                with patch.object(train.StripJob, "image", return_value=SimpleNamespace(height=height)), \
+                        patch.object(train, "encode", side_effect=encode) as calls, redirect_stdout(io.StringIO()) as log:
+                    for _ in range(2):
+                        train.collect(model, root, [dict(path=path, greedy=1)], 16, pool,
+                                      label_epoch=79, label_round=2)
+                    self.assertEqual(calls.call_count, 1 + 4 * expected if expected else 0)
+                    self.assertIn(f"{target-expected}/{target} rows labelled", log.getvalue())
+                with np.load(file) as result:
+                    self.assertEqual(len(set(result["rows"])), target)
+                    self.assertEqual(np.count_nonzero(result["rounds"][:saved] == 2), measured + refreshed)
+                    self.assertEqual(np.count_nonzero(result["rounds"] == 2), measured + expected)
+                    if measured:
+                        self.assertTrue(np.all(result["sizes"][:saved] == 0))
+                    self.assertTrue(np.all(result["rounds"][:16] == 1))
 
     def test_selection_fills_missing_disagreements_without_repeating_rows(self):
         model = train.pack(np.zeros(train.PARAM_COUNT), np.zeros(train.INPUT_COUNT), np.ones(train.INPUT_COUNT))
@@ -419,6 +572,44 @@ class StripTrainingTests(unittest.TestCase):
         weights = [1, 2, 16]
         np.testing.assert_allclose(grad, np.average(gradients, axis=0, weights=weights), atol=1e-12)
         self.assertAlmostEqual(loss, np.average(losses, weights=weights))
+
+    def test_weighted_huber_discounts_only_confident_correct_choices(self):
+        theta = np.zeros(train.PARAM_COUNT)
+        x = np.zeros((25, train.INPUT_COUNT))
+        prior = np.zeros((5, 5))
+        prior[:, 0] = [0, .5, 1, 3, 0]
+        prior[4, 1] = 3
+        costs = np.tile([50, 150, 70, 80, 90], (5, 1))
+        _, _, targets = train.strip_targets(costs, "weighted-huber")
+        parts = [train.backward(theta, x[:5], prior=p[None], targets=y[None])
+                 for p, y in zip(prior, targets)]
+        grad, loss = train.backward(theta, x, prior=prior, targets=targets, costs=costs,
+                                    objective="weighted-huber")
+        gradients, losses = zip(*parts)
+        weights = [1, .625, .25, .25, 2]
+        expected = np.average(gradients, axis=0, weights=weights)
+        # Only the first two rows have a dangerous rival, at deficits 1 and .5.
+        expected[-5:] += np.array([1, -1, 0, 0, 0]) * 2 * .125 * 1.5 / 4
+        np.testing.assert_allclose(grad, expected, atol=1e-12)
+        self.assertAlmostEqual(loss, np.average(losses, weights=weights) + .125 * 1.25 / 4)
+
+    def test_protection_uses_most_dangerous_rival_and_only_correct_rows(self):
+        logits = np.array([[1., .98, .5, .3, -2.], [1., 0., 0., 0., 0.], [0., 1., 0., 0., 0.]])
+        costs = np.tile([0, 1, 400, 100, 5000], (3, 1))
+        loss, update = train.protection_loss(logits, costs)
+        self.assertAlmostEqual(loss, .125 * 2 * .5**2 / 4)
+        expected = np.zeros_like(logits)
+        expected[0, [0, 2]] = [.0625, -.0625]
+        np.testing.assert_allclose(update, expected)
+        loss, _ = train.protection_loss(np.repeat(logits[:1], 5, axis=0), np.repeat(costs[:1], 5, axis=0))
+        self.assertAlmostEqual(loss, .125 * 2 * .5**2)
+
+    def test_label_metrics_use_byte_costs_and_all_rivals(self):
+        logits = np.array([[1., .98, .5, .3, -2.], [1., 0., 0., 0., 0.],
+                           [0., 1., 0., 0., 0.], [0., 0., 0., 1., 0.]])
+        costs = np.tile([50, 51, 450, 150, 5050], (4, 1))
+        metrics = train.label_metrics(np.zeros(train.PARAM_COUNT), np.zeros((20, train.INPUT_COUNT)), logits, costs)
+        self.assertEqual(metrics, dict(regret_bytes=101, expensive_errors=1, at_risk=1))
 
     def test_expected_regret_averages_bytes_and_matches_negative_gradient(self):
         theta = np.zeros(train.PARAM_COUNT)
