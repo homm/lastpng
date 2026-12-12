@@ -11,7 +11,15 @@ LastPNG automatically chooses the palette, bit depth, and color type to save spa
 | 5 | `Extra` | Files 3% smaller than `High`, taking 3.3 times longer to encode. |
 | 6 | `MaxEffort` | Output size on par with OxiPNG using Zopfli at level 4, but 20 times faster. |
 
-MaxEffort uses the embedded model by default. Set `LASTPNG_MAX_EFFORT_MODEL` to an exported `.f32le` file to override it without rebuilding.
+## Why LastPNG is so fast
+
+Much of LastPNG’s speed comes from careful tuning of all six compression levels. Autonomous coding agents tested a wide range of compression techniques in different combinations to find the best balance between speed and file size for each level.
+
+LastPNG uses its own encoder for DEFLATE, the compression method used in PNG. This made it possible to tune the search for repeated data at each level. For example, at levels 2–6, the encoder checks for a match at the same position in the previous row. At levels 5 and 6, it also checks one pixel back.
+
+To minimize file size, an encoder can apply a different filter to each PNG row before DEFLATE compression. Many PNG optimizers compress the same data several times with different combinations of filters. Level 6 (`MaxEffort`) solves the same problem with a small neural network built into the library. The network chooses a filter for the current row based on the encoder’s state and statistics from upcoming rows.
+
+To use custom weights for the network without rebuilding the library, set the `LASTPNG_MAX_EFFORT_MODEL` environment variable to the path of an exported `.f32le` file.
 
 ## Encoding benchmarks
 
@@ -21,7 +29,7 @@ The **Practical frontier** consists of Pareto-optimal presets that reduce file s
 
 The benchmark measures in-memory PNG encoding on an Apple M4 Pro using a [1 GB test corpus](corpus/) of 4,079 images. Each encoded image is decoded and verified against the original.
 
-- LastPNG 0.4.2. This library.
+- LastPNG 0.4.3. This library.
 - Rust's `png` crate 0.18.1.
 - `libpng` 1.6.59 built with `zlib` 1.4. Preset 6 selects zlib compression level 6.
 - `libpng` 1.6.59 built with `zlib-ng` 2.3.3 for DEFLATE compression.
@@ -40,12 +48,12 @@ Practical frontier:
 
 | Encoder | Preset | time, s | size, MB |
 | ------- | ------ | ------: | -------: |
-| LastPNG | 1      |    1.75 |     1271 |
-| LastPNG | 2      |    6.50 |    878.6 |
+| LastPNG | 1      |    1.80 |     1269 |
+| LastPNG | 2      |    6.54 |    878.6 |
 | LastPNG | 3      |    20.7 |    826.6 |
-| LastPNG | 4      |    76.6 |    793.8 |
-| LastPNG | 5      |     255 |    769.8 |
-| LastPNG | 6      |    1012 |    750.7 |
+| LastPNG | 4      |    74.2 |    793.8 |
+| LastPNG | 5      |     248 |    769.8 |
+| LastPNG | 6      |    1015 |    749.9 |
 
 For offline encoding, where minimizing file size matters more than encoding speed, the following chart compares LastPNG levels 4–6 with dedicated PNG optimizers.
 
@@ -55,15 +63,19 @@ LastPNG level 6 produces smaller files than the best PNG optimizers in this comp
 
 The table compares LastPNG levels 4–6 with the highest compression preset shown for each optimizer.
 
+<!--
+uv run ./benchmark.py m4pro-default.sqlite --table --encoder lastpng:4,5,6 oxipng:6 oxipng-zopfli:4 optipng:2 zopflipng:default
+-->
+
 | Encoder       | Preset  | time, s | size, MB |
 | ------------- | ------- | ------: | -------: |
 | OptiPNG       | 2       |    2644 |    803.0 |
-| LastPNG       | 4       |    76.6 |    793.8 |
-| LastPNG       | 5       |     255 |    769.8 |
+| LastPNG       | 4       |    74.2 |    793.8 |
+| LastPNG       | 5       |     248 |    769.8 |
 | ZopfliPNG     | default |   14297 |    759.0 |
 | OxiPNG        | 6       |   10408 |    755.8 |
 | OxiPNG+Zopfli | 4       |   20873 |    751.1 |
-| LastPNG       | 6       |    1012 |    750.7 |
+| LastPNG       | 6       |    1015 |    749.9 |
 
 ### QOI image corpus
 
@@ -80,13 +92,13 @@ Practical frontier:
 
 | Encoder  | Preset | time, s | size, MB |
 | -------- | ------ | ------: | -------: |
-| LastPNG  | 1      |    1.20 |     1354 |
+| LastPNG  | 1      |    1.24 |     1345 |
 | rust-png | fast   |    4.56 |     1276 |
 | LastPNG  | 2      |    6.15 |     1107 |
-| LastPNG  | 3      |    23.7 |     1058 |
-| LastPNG  | 4      |    82.8 |     1015 |
-| LastPNG  | 5      |     280 |    993.9 |
-| LastPNG  | 6      |     802 |    976.6 |
+| LastPNG  | 3      |    23.4 |     1058 |
+| LastPNG  | 4      |    79.5 |     1015 |
+| LastPNG  | 5      |     271 |    993.9 |
+| LastPNG  | 6      |     805 |    976.0 |
 
 </details>
 
@@ -105,13 +117,13 @@ Practical frontier:
 
 | Encoder  | Preset | time, s | size, MB |
 | -------- | ------ | ------: | -------: |
-| LastPNG  | 1      |    2.97 |     1271 |
+| LastPNG  | 1      |    2.76 |     1269 |
 | rust-png | fast   |    6.70 |     1167 |
-| LastPNG  | 2      |    8.67 |    878.6 |
-| LastPNG  | 3      |    28.0 |    826.6 |
-| LastPNG  | 4      |     102 |    793.8 |
-| LastPNG  | 5      |     322 |    769.8 |
-| LastPNG  | 6      |    1134 |    750.7 |
+| LastPNG  | 2      |    8.37 |    878.6 |
+| LastPNG  | 3      |    27.8 |    826.6 |
+| LastPNG  | 4      |    96.8 |    793.8 |
+| LastPNG  | 5      |     316 |    769.8 |
+| LastPNG  | 6      |    1136 |    749.9 |
 
 The second comparison covers 2,233 images from the [Imazen codec corpus](https://github.com/imazen/codec-corpus). It includes many photographs and other images more commonly stored in lossy formats, so it represents a less typical workload for PNG.
 
@@ -121,12 +133,12 @@ Practical frontier:
 
 | Encoder  | Preset | time, s | size, MB |
 | -------- | ------ | ------: | -------: |
-| LastPNG  | 1      |    22.8 |    19988 |
+| LastPNG  | 1      |    22.5 |    19959 |
 | rust-png | fast   |    62.6 |    18160 |
-| LastPNG  | 2      |     103 |    15284 |
-| LastPNG  | 3      |     411 |    14731 |
+| LastPNG  | 2      |     101 |    15284 |
+| LastPNG  | 3      |     408 |    14731 |
 | OxiPNG   | 0      |     847 |    14538 |
-| LastPNG  | 4      |    1365 |    14249 |
+| LastPNG  | 4      |    1333 |    14249 |
 
 </details>
 
@@ -139,7 +151,7 @@ This comparison shows where PNG remains competitive when the output format is un
 
 The benchmark measures in-memory encoding on an Apple M4 Pro using the 4,035 images from the [main corpus](corpus/) supported by all five formats.
 
-- LastPNG 0.4.2. This library.
+- LastPNG 0.4.3. This library.
 - `libwebp` 1.6.0 in lossless mode, using presets equivalent to `cwebp -z N`.
 - QOI, the reference Quite OK Image encoder (commit `ffb2d2c`).
 - `libjxl` 0.13.0 in lossless JPEG XL mode, preserving the original color space and sample depth.
@@ -155,11 +167,11 @@ Practical frontier:
 
 | Encoder | Preset      | time, s | size, MB |
 | ------- | ----------- | ------: | -------: |
-| LastPNG | 1           |    1.66 |     1120 |
-| LastPNG | 2           |    6.00 |    755.2 |
+| LastPNG | 1           |    1.70 |     1119 |
+| LastPNG | 2           |    6.04 |    755.2 |
 | jxl     | 1           |    15.5 |    709.8 |
 | LastPNG | 3           |    18.2 |    705.6 |
-| LastPNG | 4           |    68.9 |    676.1 |
+| LastPNG | 4           |    66.6 |    676.1 |
 | webp    | 1           |     127 |    548.7 |
 | webp    | 2           |     176 |    530.5 |
 | webp    | 3           |     221 |    514.3 |
@@ -178,7 +190,7 @@ Practical frontier:
 
 Add the crate with `cargo add lastpng`. `Encoder` accepts decoded pixels from a contiguous buffer or separate rows and writes to any `std::io::Write`, including files and memory buffers. Construction selects the PNG representation. L6 uses sampled cost estimates to select palettes. Final compression happens when writing.
 
-For x86-64 builds, we recommend `x86-64-v2`. Add this to your application's `.cargo/config.toml`:
+The recommended target for x86-64 builds is `x86-64-v2`. Add this to the application's `.cargo/config.toml`:
 
 ```toml
 [target.'cfg(target_arch = "x86_64")']
@@ -225,7 +237,7 @@ For custom metadata handling, inspect `output_info()` and use `write_image_chunk
 
 Build with `cargo build --release --features c-api` and link against `lastpng` in `target/release`. Pass a contiguous pixel buffer or an array of row pointers. Keep pixel, palette, and transparency data alive and unchanged until writing finishes.
 
-Use `lastpng_encoder_write_png` for a complete file. To write your own metadata, query `lastpng_encoder_output_info` for the header and use `lastpng_encoder_write_image_chunks` for the palette, transparency, and image data. Both write functions consume the encoder. See the [C API and callback contract](include/lastpng.h).
+Use `lastpng_encoder_write_png` for a complete file. To write custom metadata, query `lastpng_encoder_output_info` for the header and use `lastpng_encoder_write_image_chunks` for the palette, transparency, and image data. Both write functions consume the encoder. See the [C API and callback contract](include/lastpng.h).
 
 ## Pillow plugin
 
