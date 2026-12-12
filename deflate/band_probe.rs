@@ -9,7 +9,7 @@ struct Cursor {
     hist: Histogram,
     bits: f64,
     stats: [f64; 7],
-    paid: [f64; 4],
+    paid: [f64; 3],
 }
 
 impl Cursor {
@@ -17,7 +17,7 @@ impl Cursor {
         self.parts().0
     }
 
-    fn parts(&self) -> (f64, [f64; 4]) {
+    fn parts(&self) -> (f64, [f64; 3]) {
         fn entropy(counts: &[u32]) -> (f64, f64) {
             static TERMS: std::sync::LazyLock<Vec<f64>> = std::sync::LazyLock::new(|| {
                 (0..=BLOCK)
@@ -52,7 +52,7 @@ impl Cursor {
         {
             let (ll, lit) = entropy(&self.hist.0);
             let dist = entropy(&self.hist.1).0;
-            let parts = [lit, ll - lit, dist, f64::from(extra)];
+            let parts = [lit, ll - lit, dist];
             (
                 self.bits + ll + dist + f64::from(extra),
                 std::array::from_fn(|j| self.paid[j] + parts[j]),
@@ -65,8 +65,8 @@ impl Cursor {
 #[derive(Clone, Copy)]
 pub struct Trial {
     pub bits: f64,
-    /// Literal, length, distance and extra bits accumulated across blocks.
-    pub costs: [f64; 4],
+    /// Literal, length and distance bits accumulated across blocks.
+    pub costs: [f64; 3],
     pub pending_fraction: f64,
     /// Per byte: literals, matches, short, long, distant, first-hint matches and extra bits.
     pub rates: [f64; 7],
@@ -93,7 +93,7 @@ impl BandProbe {
                 hist: ([0; 286], [0; 30]),
                 bits: 0.0,
                 stats: [0.; 7],
-                paid: [0.; 4],
+                paid: [0.; 3],
             },
         }
     }
@@ -176,7 +176,7 @@ impl BandProbe {
             hist: ([0; 286], [0; 30]),
             bits: 0.0,
             stats: [0.; 7],
-            paid: [0.; 4],
+            paid: [0.; 3],
         };
     }
 
@@ -188,19 +188,6 @@ impl BandProbe {
             .cost()
             / 8.0)
             .ceil() as usize
-    }
-
-    /// Append the cheapest candidate and return its index and estimated total band bytes.
-    /// Start with an empty band, then keep it unchanged between calls. Supply one
-    /// or more consecutive rows of `stride` bytes and the same distance hints throughout.
-    pub fn append_best(
-        &mut self,
-        band: &mut Vec<u8>,
-        planes: &[u8],
-        stride: usize,
-        hints: &[usize],
-    ) -> (usize, usize) {
-        self.select(band, planes, stride, hints, |g, _| g)
     }
 
     /// Keep the match window and pending bytes. Drop whole blocks so that
@@ -302,8 +289,8 @@ mod tests {
                 .collect();
             short.trim_history(&mut b);
             assert_eq!(
-                full.append_best(&mut a, &planes, stride, &[stride]),
-                short.append_best(&mut b, &planes, stride, &[stride])
+                full.select(&mut a, &planes, stride, &[stride], |g, _| g),
+                short.select(&mut b, &planes, stride, &[stride], |g, _| g)
             );
             assert!(a.ends_with(&b));
         }
@@ -338,7 +325,7 @@ mod tests {
                     .map(|i| ((i % 73 + y + i / stride) % (3 + i / stride)) as u8)
                     .collect();
                 let mark = band.len();
-                let (winner, bytes) = probe.append_best(&mut band, &planes, stride, &hints);
+                let (winner, bytes) = probe.select(&mut band, &planes, stride, &hints, |g, _| g);
                 assert_eq!(
                     &band[mark..],
                     &planes[winner * stride..(winner + 1) * stride]

@@ -45,10 +45,10 @@ class CompareTests(unittest.TestCase):
         self.assertEqual([row.files for row in rows], [2, 2])
         cells = [[cell.strip() for cell in line.split('|')[1:-1]]
                  for line in compare.markdown_table(rows).splitlines()]
-        self.assertEqual(cells[0], ['Level', 'Files', 'bytes Δ', 'bytes Δ%', 'Iteration, s', 'time Δ', 'time Δ%'])
+        self.assertEqual(cells[0], ['Level', 'bytes Δ', 'bytes Δ%', 'Iteration, s', 'time Δ', 'time Δ%'])
         self.assertEqual(cells[2:], [
-            ['Ultrafast', '2', '-400', '-20.000%', '5.000', '+3.000', '+150.00%'],
-            ['Fast', '2', '+200', '+16.667%', '10.000', '0', '0']])
+            ['Ultrafast', '-400', '-20.000%', '5.000', '+3.000', '+150.00%'],
+            ['Fast', '+200', '+16.667%', '10.000', '0', '0']])
 
     def test_cli_defaults_to_iteration_and_selects_encoder_suffix_without_writing_databases(self):
         with sqlite3.connect(self.baseline) as db:
@@ -60,7 +60,7 @@ class CompareTests(unittest.TestCase):
             compare.main([str(self.baseline) + ':lastpng-0.1.0'])
         self.assertTrue(out.getvalue().startswith('| Level'))
         cells = [cell.strip() for cell in out.getvalue().splitlines()[-1].split('|')[1:-1]]
-        self.assertEqual(cells, ['Ultrafast', '1', '-300', '-25.000%', '2.000', '-2.000', '-50.00%'])
+        self.assertEqual(cells, ['Ultrafast', '-300', '-25.000%', '2.000', '-2.000', '-50.00%'])
         self.assertIn('Skipped levels without baseline series: L2', err.getvalue())
         self.assertEqual([path.read_bytes() for path in [self.iteration, self.baseline]], original)
 
@@ -70,7 +70,7 @@ class CompareTests(unittest.TestCase):
                 row = compare.Comparison('1', 1, 1_000_000 + difference, 1_000_000,
                                          1_000_000_000 + difference, 1_000_000_000)
                 cells = [cell.strip() for cell in compare.markdown_table([row]).splitlines()[-1].split('|')[1:-1]]
-                self.assertEqual(cells, ['Ultrafast', '1', f'{difference:+}' if difference else '0',
+                self.assertEqual(cells, ['Ultrafast', f'{difference:+}' if difference else '0',
                                          '0', '1.000', '0', '0'])
 
     def test_warns_and_compares_incompatible_measurement_conditions(self):
@@ -96,7 +96,7 @@ class CompareTests(unittest.TestCase):
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             compare.main([str(self.baseline), '--iteration', str(self.iteration)])
-        self.assertIn('Files', out.getvalue())
+        self.assertNotIn('Samples', out.getvalue())
         self.assertIn('Ultrafast', out.getvalue())
         self.assertIn('Fast', out.getvalue())
         self.assertIn('Warning: baseline has no matching', err.getvalue())
@@ -138,6 +138,10 @@ class CompareTests(unittest.TestCase):
                 db.execute("DELETE FROM measurements WHERE series_id=2 AND path='a'")
         rows, _ = compare.load_comparison(self.iteration, self.baseline)
         self.assertEqual([(row.files, row.iteration_bytes) for row in rows], [(2, 1600), (1, 900)])
+        cells = [[cell.strip() for cell in line.split('|')[1:-1]]
+                 for line in compare.markdown_table(rows).splitlines()]
+        self.assertEqual(cells[0], ['Level', 'bytes Δ', 'bytes Δ%', 'Iteration, s', 'time Δ', 'time Δ%', 'Samples'])
+        self.assertEqual([row[-1] for row in cells[2:]], ['2', '1'])
 
     def test_empty_level_does_not_exclude_other_levels(self):
         with sqlite3.connect(self.baseline) as db:

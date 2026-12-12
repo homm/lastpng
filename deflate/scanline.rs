@@ -7,7 +7,6 @@ pub struct Options {
     pub header: u8,
     pub max_bits: u8,
     pub passes: usize,
-    pub entropy: bool,
     pub depth: usize,
     pub nice: usize,
     pub tail: usize,

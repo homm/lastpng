@@ -93,21 +93,6 @@ class StripTrainingTests(unittest.TestCase):
                 self.assertEqual(int(saved["restart_epoch"]), 153)
                 self.assertEqual(float(saved["base_lr"]), .0003)
 
-    def test_mix_previous_preserves_pairs_and_sample_count(self):
-        old = np.arange(20, 29)[:, None]
-        costs = old + np.arange(5)
-        costs[0] = 0
-        samples = []
-        for _ in range(2):
-            features = np.arange(10)[:, None]
-            sizes = features + np.arange(5)
-            train.mix_previous(features, sizes, old, costs, [17, 4])
-            self.assertEqual(np.count_nonzero(features >= 21), 3)
-            self.assertEqual(len(np.unique(features)), 10)
-            np.testing.assert_array_equal(sizes, features + np.arange(5))
-            samples.append(features)
-        np.testing.assert_array_equal(*samples)
-
     def test_iterative_run_resumes_partial_expansion_and_restores_leader_adam(self):
         library = train.library()
         with tempfile.TemporaryDirectory() as directory, patch.object(train, "library", return_value=library), \
@@ -124,8 +109,7 @@ class StripTrainingTests(unittest.TestCase):
             train.save_arrays(source, theta=np.zeros(train.PARAM_COUNT), mean=np.zeros(train.INPUT_COUNT),
                               inv=np.ones(train.INPUT_COUNT))
             args = SimpleNamespace(out=out, teacher=source, seed=17, epochs=50, lr=None, loss=None,
-                                   workers=1, labels_only=False, iterative=True, rows_per_strip=None, last_label_rounds=None,
-                                   mix_previous=False)
+                                   workers=1, labels_only=False, iterative=True, rows_per_strip=None, last_label_rounds=None)
             sizes = [2000, 1400] + [1600] * 49
             evaluations = [[(size, b"tags", None), (900, b"tags", None)] for size in sizes]
             proposals = []
@@ -136,10 +120,10 @@ class StripTrainingTests(unittest.TestCase):
                     proposals.append(weights)
                     if len(proposals) == 4:
                         raise KeyboardInterrupt
-                    return 100, bytes(512), np.zeros((512, train.TRACE_WIDTH), np.float32)
+                    return 100, bytes(512), np.zeros((512, train.TRACE_INPUTS), np.float32)
                 self.assertEqual(mode, "force")
                 self.assertEqual(weights, proposals[-1])
-                return 100 + tags[0], bytes(window[0]) + tags, np.zeros((1, train.TRACE_WIDTH), np.float32)
+                return 100 + tags[0], bytes(window[0]) + tags, np.zeros((1, train.TRACE_INPUTS), np.float32)
 
             with patch.object(train, "HERE", here), patch.object(train.StripJob, "image",
                     return_value=SimpleNamespace(height=512)), patch.object(train, "encode", side_effect=encode), \
@@ -164,7 +148,7 @@ class StripTrainingTests(unittest.TestCase):
                 self.assertEqual(train.latest_epoch(out), 25)
                 args.labels_only = False
                 train.main(args)
-                self.assertEqual(backward.call_args.kwargs["objective"], "weighted-huber")
+                self.assertIsNotNone(backward.call_args.kwargs["costs"])
                 args.epochs, args.last_label_rounds = 51, 1
                 with patch.object(train, "scheduled", return_value=evaluations[-1]):
                     train.main(args)
@@ -207,7 +191,7 @@ class StripTrainingTests(unittest.TestCase):
             (dataset / "manifest.json").write_text(json.dumps(dict(
                 iterative=True, dataset_id="test", teacher_checkpoint="BandProbe", rows_per_strip=16)))
             args = SimpleNamespace(out=out, seed=17, epochs=39, lr=None, loss=None,
-                                   labels_only=False, last_label_rounds=None, mix_previous=False)
+                                   labels_only=False, last_label_rounds=None)
             teacher = dict(theta=np.zeros(train.PARAM_COUNT), mean=np.zeros(train.INPUT_COUNT),
                            inv=np.ones(train.INPUT_COUNT))
             train.save_arrays(out / "state0.npz", **teacher)
@@ -235,7 +219,7 @@ class StripTrainingTests(unittest.TestCase):
                 with np.load(out / f"state{epoch}.npz") as state:
                     self.assertEqual(int(state["step"]), 3)
                     self.assertEqual(int(state["restart_epoch"]), 14)
-                    self.assertEqual(int(state["plateau_epoch"]), 14 if epoch == 27 else 38)
+                    self.assertEqual(int(state["cycle_start_epoch"]), 14 if epoch == 27 else 38)
 
     def test_band_probe_start_matches_greedy_and_resumes_without_calibration(self):
         def chunk(kind, data):
@@ -254,13 +238,13 @@ class StripTrainingTests(unittest.TestCase):
             self.assertEqual(limit, 16)
             self.assertEqual(json.loads((dataset / "manifest.json").read_text())["teacher_checkpoint"], "BandProbe")
             _, tags, trace = train.encode(str(source), model, window=(0, 32))
-            raw = trace[:, :train.TRACE_INPUTS].reshape(-1, train.INPUT_COUNT)
+            raw = trace.reshape(-1, train.INPUT_COUNT)
             np.testing.assert_array_equal(np.frombuffer(tags, np.uint8), raw[:, 3].reshape(32, 5).argmax(1))
             np.testing.assert_allclose(teacher["mean"], raw.astype(np.float64).mean(0), rtol=1e-6)
             x = np.clip((raw - teacher["mean"]) * teacher["inv"], -5, 5)
             prior = np.maximum(-.55 * raw[:, 0].reshape(-1, 5), -12)
             costs = np.tile(np.arange(5) * 100, (32, 1))
-            _, costs, targets = train.strip_targets(costs, "weighted-huber")
+            _, costs, targets = train.strip_targets(costs)
             grad, _ = train.backward(teacher["theta"], x, prior=prior, targets=targets, costs=costs)
             self.assertTrue(np.any(train.parameters(grad)[4]))
             with patch.object(train, "normalization", side_effect=AssertionError):
@@ -402,8 +386,8 @@ class StripTrainingTests(unittest.TestCase):
                                   completed_round=2 if measured else 1)
                 def encode(path, model, mode, *, image, tags=None, window=None):
                     if mode == "score":
-                        return 100, bytes(height), np.zeros((height, train.TRACE_WIDTH), np.float32)
-                    return 101, bytes(window[0]) + tags, np.zeros((1, train.TRACE_WIDTH), np.float32)
+                        return 100, bytes(height), np.zeros((height, train.TRACE_INPUTS), np.float32)
+                    return 101, bytes(window[0]) + tags, np.zeros((1, train.TRACE_INPUTS), np.float32)
                 with patch.object(train.StripJob, "image", return_value=SimpleNamespace(height=height)), \
                         patch.object(train, "encode", side_effect=encode) as calls, redirect_stdout(io.StringIO()) as log:
                     for _ in range(2):
@@ -547,22 +531,14 @@ class StripTrainingTests(unittest.TestCase):
             np.testing.assert_array_equal(actual_x, expected_x)
             np.testing.assert_array_equal(actual_y, expected_y)
 
-    def test_weighted_huber_tolerance_applies_to_targets_and_dynamic_weights(self):
-        sizes = np.array([[103, 100, 108, 109, 208], [24, 27, 30, 32, 29]])
-        useful, costs, targets = train.strip_targets(sizes, "weighted-huber-8")
-        np.testing.assert_array_equal(useful, [True, False])
-        np.testing.assert_array_equal(costs, [[0, 0, 0, 1, 100]])
-        expected = -np.log1p(np.array([[0, 0, 0, 1, 100]]) / 8.)
-        np.testing.assert_allclose(targets, expected - expected.mean(), atol=1e-6)
-        original, costs, _ = train.strip_targets(sizes, "weighted-huber")
-        np.testing.assert_array_equal(original, [True, True])
-        np.testing.assert_array_equal(costs, [[103, 100, 108, 109, 208], [24, 27, 30, 32, 29]])
-
     def test_weighted_huber_uses_current_regret_and_normalizes_within_batch(self):
         theta = np.zeros(train.PARAM_COUNT)
         x = np.zeros((15, train.INPUT_COUNT))
         prior = np.array([[.5, 0, 0, 0, 0], [0, .5, 0, 0, 0], [0, 0, .5, 0, 0]])
         costs = np.tile([50, 150, 50050, 100, 200], (3, 1))
+        # Tie the two cheapest filters and keep the others outside the protection margin.
+        prior[0] = [0, 0, -1, -1, -1]
+        costs[0, 1] = 50
         targets = -np.log1p((costs - 50) / 8.)
         targets -= targets.mean(1, keepdims=True)
         parts = [train.backward(theta, x[:5], prior=p[None], targets=y[None])
@@ -580,11 +556,10 @@ class StripTrainingTests(unittest.TestCase):
         prior[:, 0] = [0, .5, 1, 3, 0]
         prior[4, 1] = 3
         costs = np.tile([50, 150, 70, 80, 90], (5, 1))
-        _, _, targets = train.strip_targets(costs, "weighted-huber")
+        _, _, targets = train.strip_targets(costs)
         parts = [train.backward(theta, x[:5], prior=p[None], targets=y[None])
                  for p, y in zip(prior, targets)]
-        grad, loss = train.backward(theta, x, prior=prior, targets=targets, costs=costs,
-                                    objective="weighted-huber")
+        grad, loss = train.backward(theta, x, prior=prior, targets=targets, costs=costs)
         gradients, losses = zip(*parts)
         weights = [1, .625, .25, .25, 2]
         expected = np.average(gradients, axis=0, weights=weights)
@@ -611,43 +586,21 @@ class StripTrainingTests(unittest.TestCase):
         metrics = train.label_metrics(np.zeros(train.PARAM_COUNT), np.zeros((20, train.INPUT_COUNT)), logits, costs)
         self.assertEqual(metrics, dict(regret_bytes=101, expensive_errors=1, at_risk=1))
 
-    def test_expected_regret_averages_bytes_and_matches_negative_gradient(self):
-        theta = np.zeros(train.PARAM_COUNT)
-        x = np.zeros((10, train.INPUT_COUNT))
-        prior = np.log([[1., 2., 3., 2., 2.], [4., 1., 1., 2., 2.]]) + 1000
-        targets = np.array([[0., 0., 20., 30., 50.], [100., 0., 0., 50., 0.]])
-
-        def evaluate(weights):
-            return train.backward(weights, x, prior=prior, targets=targets, objective="expected-regret")
-
-        grad, loss = evaluate(theta)
-        self.assertAlmostEqual(loss, (22. + 50.) / 2)
-        for i in range(-5, 0):
-            change = np.zeros_like(theta)
-            change[i] = 1e-5
-            difference = evaluate(theta - change)[1] - evaluate(theta + change)[1]
-            self.assertAlmostEqual(grad[i], difference / 2e-5)
-        self.assertLess(evaluate(theta + .01 * grad)[1], loss)
-
-    def test_ranking_accepts_any_cheapest_filter_with_a_full_margin(self):
-        theta = np.zeros(train.PARAM_COUNT)
-        x = np.zeros((5, train.INPUT_COUNT))
-        targets = np.array([[1., 0., 1., -2., -3.]])
-        prior = np.array([[-5., 0., 1., -1., -2.]])
-        grad, loss = train.backward(theta, x, targets=targets, prior=prior, objective="ranking")
-        self.assertEqual(loss, 0.)
-        np.testing.assert_array_equal(grad, np.zeros_like(theta))
-
-    def test_ranking_weights_violations_and_ignores_distant_losers(self):
-        theta = np.zeros(train.PARAM_COUNT)
-        x = np.zeros((5, train.INPUT_COUNT))
-        targets = np.array([[1., 0., 1., -2., -3.]])
-        prior = np.array([[-5., .5, 1., 1.5, -2.]])
-        grad, loss = train.backward(theta, x, targets=targets, prior=prior, objective="ranking")
-        self.assertAlmostEqual(loss, (.5 + 3 * 1.5) / 4)
-        np.testing.assert_allclose(grad[-5:], [0., -.25, 1., -.75, 0.])
-        _, improved = train.backward(theta + .1 * grad, x, targets=targets, prior=prior, objective="ranking")
-        self.assertLess(improved, loss)
+    def test_shared_projection_gradient_includes_the_next_row_and_later_intervals(self):
+        rng = np.random.default_rng(17)
+        theta = rng.normal(0, .1, train.PARAM_COUNT)
+        x = rng.normal(size=(15, train.INPUT_COUNT))
+        prior = np.zeros((3, 5))
+        targets = rng.normal(size=(3, 5))
+        targets -= targets.mean(1, keepdims=True)
+        grad, _ = train.backward(theta, x, targets=targets, prior=prior)
+        for i in (0, 39, 40, 79):
+            with self.subTest(index=i):
+                step = np.zeros_like(theta)
+                step[i] = 1e-6
+                _, plus = train.backward(theta + step, x, targets=targets, prior=prior)
+                _, minus = train.backward(theta - step, x, targets=targets, prior=prior)
+                self.assertAlmostEqual(grad[i], (minus - plus) / 2e-6, places=7)
 
     def test_cost_gradient_increases_preference_for_cheapest_filter(self):
         theta = np.zeros(train.PARAM_COUNT, dtype=np.float64)

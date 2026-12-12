@@ -5,7 +5,7 @@ use lastpng_deflate::internals::BandProbe;
 mod literal_lookahead;
 use literal_lookahead::LiteralLookahead;
 
-pub(crate) const INPUT_COUNT: usize = 50 + 8 * 20 + 3;
+pub(crate) const INPUT_COUNT: usize = 50 + 10 + 7 * 20 + 3;
 pub(crate) const WEIGHT_COUNT: usize = INPUT_COUNT * 10 + 480 + 12 + 60 + 5;
 static WEIGHTS: std::sync::LazyLock<Result<[f32; WEIGHT_COUNT], String>> =
     std::sync::LazyLock::new(|| {
@@ -510,7 +510,7 @@ fn filter_alpha<const BPP: usize, const ALPHA: usize>(
         let mut drift = [0.; 5];
         let mut run = 0usize;
         let mut prev_cost = 0.;
-        let mut history = [0.; 4];
+        let mut history = [0.; 3];
         let mut use_previous = true;
         image
             .layout
@@ -631,9 +631,12 @@ fn filter_alpha<const BPP: usize, const ALPHA: usize>(
                         z[38..48].copy_from_slice(current);
                         z[48] = f32::from(image.transparency.is_some());
                         z[49] = (image.palette.map_or(0, |p| p.len() / 3) as f32) / 256.;
+                        // A single row has no spread. At the bottom, repeat the last row.
+                        z[50..60].copy_from_slice(&signals[(pos + 1).min(height - 1) % window][f]);
                         z[INPUT_COUNT - literals[f].len()..].copy_from_slice(&literals[f]);
                     }
-                    for k in 0..8 {
+                    for k in 1..8 {
+                        let offset = 60 + (k - 1) * 20;
                         let first = 1usize << k;
                         let end = first * 2;
                         let lo = (pos + first).min(height - 1);
@@ -645,8 +648,8 @@ fn filter_alpha<const BPP: usize, const ALPHA: usize>(
                             for j in 0..10 {
                                 let mean = (high[f][j] - low[f][j]) / count;
                                 let sq = (high[f][10 + j] - low[f][10 + j]) / count;
-                                inputs[f][50 + k * 20 + j] = mean as f32;
-                                inputs[f][60 + k * 20 + j] =
+                                inputs[f][offset + j] = mean as f32;
+                                inputs[f][offset + 10 + j] =
                                     (sq - mean * mean).max(0.).sqrt() as f32;
                             }
                         }
