@@ -304,7 +304,10 @@ impl<W: Write> Standard<W> {
             self.checksum.write_slice(&raw[start..end]);
             start = end;
             for block in blocks {
-                if let Some(ready) = self.pending.push(block, planning) {
+                if let Some(ready) = self
+                    .pending
+                    .push(block, planning, self.parser.block_history())
+                {
                     self.emit(ready, false, raw, origin)?;
                 }
             }

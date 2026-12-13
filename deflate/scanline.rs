@@ -72,9 +72,19 @@ pub(super) fn partition(tokens: &[bitstream::Token], spacing: usize) -> Vec<bits
 
 pub(super) type Histogram = ([u32; 286], [u32; 30]);
 
+fn block_frequencies(block: &bitstream::Block, history: Option<&Histogram>) -> Histogram {
+    if let Some(&(mut lit, dist)) = history {
+        lit[256] = 1; // Parser history excludes the end symbol. Restore it for block scoring.
+        debug_assert_eq!((lit, dist), bitstream::frequencies(&block.tokens));
+        (lit, dist)
+    } else {
+        bitstream::frequencies(&block.tokens)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Pending {
-    boundary: Option<bitstream::Block>,
+    boundary: Option<(bitstream::Block, Histogram)>,
     merged: Option<(bitstream::Block, Histogram, Option<usize>)>,
 }
 
@@ -83,36 +93,64 @@ impl Pending {
     // A merged block itself can grow across arbitrarily many input blocks.
     pub fn push(
         &mut self,
-        mut block: bitstream::Block,
+        block: bitstream::Block,
         options: Options,
+        history: Option<&Histogram>,
     ) -> Option<bitstream::Block> {
-        if options.refine & SHIFT != 0 {
-            let left = self.boundary.take();
-            let (ready, pending) = match left {
-                None => (None, block),
-                Some(left) if left.raw_len + block.raw_len > options.max_block_bytes => {
-                    (Some(left), block)
-                }
-                Some(left) => relocate(left, block, options.header, options.max_bits),
-            };
-            self.boundary = Some(pending);
-            block = ready?;
+        if options.refine & SHIFT == 0 {
+            let freqs = block_frequencies(&block, history);
+            return self.merge(block, options, &freqs);
         }
-        self.merge(block, options)
+        self.shift(block, options, history)
     }
-    fn merge(&mut self, block: bitstream::Block, options: Options) -> Option<bitstream::Block> {
-        use bitstream::{dynamic_bits_from_freqs, frequencies};
+
+    #[inline(never)]
+    fn shift(
+        &mut self,
+        block: bitstream::Block,
+        options: Options,
+        history: Option<&Histogram>,
+    ) -> Option<bitstream::Block> {
+        let mut freqs = block_frequencies(&block, history);
+        let Some((left, mut prior)) = self.boundary.take() else {
+            self.boundary = Some((block, freqs));
+            return None;
+        };
+        let (ready, pending) = if left.raw_len + block.raw_len > options.max_block_bytes {
+            (Some(left), block)
+        } else {
+            relocate(
+                left,
+                block,
+                options.header,
+                options.max_bits,
+                &mut prior,
+                &mut freqs,
+            )
+        };
+        self.boundary = Some((pending, freqs));
+        self.merge(ready?, options, &prior)
+    }
+
+    fn merge(
+        &mut self,
+        block: bitstream::Block,
+        options: Options,
+        freqs: &Histogram,
+    ) -> Option<bitstream::Block> {
+        use bitstream::dynamic_bits_from_freqs;
         if options.refine & MERGE == 0 {
             return Some(block);
         }
-        let (lit, dist) = frequencies(&block.tokens);
+        let (lit, dist) = freqs;
+        debug_assert_eq!(*freqs, bitstream::frequencies(&block.tokens));
         let bits = |l: &[u32; 286], d: &[u32; 30]| {
             dynamic_bits_from_freqs(l, d, options.header, options.max_bits)
         };
         let mut block_bits = None;
         if let Some((previous, (left_lit, left_dist), left_bits)) = &mut self.merged {
             if previous.raw_len + block.raw_len > options.max_block_bytes {
-                return self.merged.replace((block, (lit, dist), None)).map(|p| p.0);
+                return self.merged.replace((block, *freqs, None)).map(|p| p.0);
             }
             let mut ml = *left_lit;
             let mut md = *left_dist;
@@ -124,7 +162,7 @@ impl Pending {
             }
             ml[256] -= 1;
             let combined = bits(&ml, &md);
-            let right = bits(&lit, &dist);
+            let right = bits(lit, dist);
             if combined < left_bits.unwrap_or_else(|| bits(left_lit, left_dist)) + right {
                 previous.raw_len += block.raw_len;
                 previous.tokens.extend(block.tokens);
@@ -136,18 +174,21 @@ impl Pending {
             block_bits = Some(right);
         }
         self.merged
-            .replace((block, (lit, dist), block_bits))
+            .replace((block, *freqs, block_bits))
             .map(|p| p.0)
     }
     pub fn finish(&mut self, options: Options) -> impl Iterator<Item = bitstream::Block> + use<> {
-        let first = self.boundary.take().and_then(|b| self.merge(b, options));
+        let first = self
+            .boundary
+            .take()
+            .and_then(|(b, h)| self.merge(b, options, &h));
         first.into_iter().chain(self.merged.take().map(|p| p.0))
     }
 }
 
-fn entropy_cut(left: &bitstream::Block) -> Option<(usize, usize)> {
-    use bitstream::{Token, distance_slot, frequencies, length_slot};
-    let (mut rl, mut rd) = frequencies(&left.tokens);
+fn entropy_cut(left: &bitstream::Block, (mut rl, mut rd): Histogram) -> Option<(usize, usize)> {
+    use bitstream::{Token, distance_slot, length_slot};
+    debug_assert_eq!((rl, rd), bitstream::frequencies(&left.tokens));
     let mut ll = [0u32; 286];
     let mut ld = [0u32; 30];
     ll[256] = 1;
@@ -197,36 +238,38 @@ pub(super) fn relocate(
     right: bitstream::Block,
     header: u8,
     max_bits: u8,
+    l: &mut Histogram,
+    r: &mut Histogram,
 ) -> (Option<bitstream::Block>, bitstream::Block) {
-    use bitstream::{Block, dynamic_bits};
+    use bitstream::{Block, dynamic_bits_from_freqs, frequencies};
     if left.raw_len + right.raw_len > 2_000_000 {
         return (Some(left), right);
     }
+    let bits = |h: &Histogram| dynamic_bits_from_freqs(&h.0, &h.1, header, max_bits);
     let original_cut = left.tokens.len();
     let original_bytes = left.raw_len;
-    let original_cost = dynamic_bits(&left.tokens, header, max_bits)
-        + dynamic_bits(&right.tokens, header, max_bits);
+    let original_cost = bits(l) + bits(r);
+    let mut sum = *l;
+    for (n, v) in sum.0.iter_mut().zip(&r.0) {
+        *n += v;
+    }
+    for (n, v) in sum.1.iter_mut().zip(&r.1) {
+        *n += v;
+    }
+    sum.0[256] -= 1;
     left.raw_len += right.raw_len;
     left.tokens.extend(right.tokens);
-    let mut best_cut = entropy_cut(&left);
-    let mut exact = if let Some((index, _)) = best_cut {
-        dynamic_bits(&left.tokens[..index], header, max_bits)
-            + dynamic_bits(&left.tokens[index..], header, max_bits)
-    } else {
-        dynamic_bits(&left.tokens, header, max_bits)
-    };
-    if best_cut.is_some() {
-        let merged = dynamic_bits(&left.tokens, header, max_bits);
-        if merged <= exact {
-            best_cut = None;
-            exact = merged;
+    let merged = bits(&sum);
+    let mut cut = (original_cost <= merged).then_some((original_cut, original_bytes));
+    if let Some((index, bytes)) = entropy_cut(&left, sum) {
+        let first = frequencies(&left.tokens[..index]);
+        let second = frequencies(&left.tokens[index..]);
+        if bits(&first) + bits(&second) < merged.min(original_cost) {
+            *l = first;
+            *r = second;
+            cut = Some((index, bytes));
         }
     }
-    let cut = if exact < original_cost {
-        best_cut
-    } else {
-        Some((original_cut, original_bytes))
-    };
     if let Some((index, bytes)) = cut {
         let right = left.tokens.split_off(index);
         let right_len = left.raw_len - bytes;
@@ -239,6 +282,7 @@ pub(super) fn relocate(
             },
         );
     }
+    *r = sum;
     (None, left)
 }
 

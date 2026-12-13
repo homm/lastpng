@@ -634,6 +634,7 @@ pub(super) struct Parser {
     options: Options,
     preset: super::Level,
     history: Option<Box<Histogram>>,
+    use_history: bool,
     heads: Vec<usize>,
     long_heads: Vec<u16>,
     previous: Vec<u16>,
@@ -674,6 +675,7 @@ impl Parser {
         Self {
             options,
             preset: level,
+            use_history: false,
             history: search.then(|| Box::new(([0; 286], [0; 30]))),
             heads: if matches!(level, Level::Fast) {
                 Vec::new()
@@ -719,6 +721,15 @@ impl Parser {
 
     pub fn uses_sequences(&self) -> bool {
         matches!(self.preset, super::Level::Fast | super::Level::Balance)
+    }
+
+    pub fn block_history(&self) -> Option<&Histogram> {
+        // Only the original global parse matches the parser history.
+        if self.options.refine & LOCAL == 0 || self.use_history {
+            self.history.as_deref()
+        } else {
+            None
+        }
     }
 
     fn balance(
@@ -1560,9 +1571,13 @@ impl Parser {
             // Each local parse can then learn prices on its actual interval.
             let mut coarse = parts.into_iter();
             let mut pending = coarse.next().unwrap();
+            let mut prior = frequencies(&pending.tokens);
             parts = Vec::new();
             for next in coarse {
-                let (ready, rest) = super::scanline::relocate(pending, next, 0, 15);
+                let mut incoming = frequencies(&next.tokens);
+                let (ready, rest) =
+                    super::scanline::relocate(pending, next, 0, 15, &mut prior, &mut incoming);
+                prior = incoming;
                 parts.extend(ready);
                 pending = rest;
             }
@@ -1612,6 +1627,7 @@ impl Parser {
             total += best;
             start = stop;
         }
+        self.use_history = total >= original_bits;
         if total < original_bits {
             parts
         } else {
