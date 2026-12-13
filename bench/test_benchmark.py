@@ -299,7 +299,7 @@ class EncoderSelectionTests(unittest.TestCase):
         self.assertEqual(benchmark.select_encoders(['avif-aom', 'jxl']),
                          {'avif-aom': ('7', '8', '9'), 'jxl': tuple(map(str, range(1, 8)))})
         self.assertEqual(benchmark.select_encoders(['oxipng', 'oxipng-zopfli', 'webp']),
-                         {'oxipng': ('0', '1', '2'), 'webp': tuple(map(str, range(9)))})
+                         {'oxipng': ('0', '1', '2', '3'), 'webp': tuple(map(str, range(9)))})
         self.assertEqual(benchmark.select_encoders(['avif-aom:9', 'jxl:11']),
                          {'avif-aom': ('9',), 'jxl': ('11',)})
         self.assertEqual(benchmark.select_encoders(['fnbli']), {'fnbli': ('default',)})

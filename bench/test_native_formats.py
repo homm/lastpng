@@ -1,7 +1,10 @@
+import json
 import os
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import struct
+import subprocess
+import sys
 import tempfile
 import unittest
 import zlib
@@ -45,6 +48,23 @@ class NativeFormatTests(unittest.TestCase):
             struct.pack('>I4s', len(payload), tag) + payload +
             struct.pack('>I', zlib.crc32(tag + payload)) for tag, payload in chunks))
         return os.fsencode(path)
+
+    def test_manifest_resolves_images_relative_to_its_directory_unless_overridden(self):
+        image = Path(os.fsdecode(self.png(2, 8, bytes([1, 2, 3]))))
+        manifest = self.directory / 'subset.jsonl'
+        manifest.write_text(json.dumps(dict(path=image.name, group='test', size=image.stat().st_size,
+                                            width=1, height=1, color_type=2, depth=8, adam7=0)))
+        external = self.directory / 'external'
+        external.mkdir()
+        for options in ([], ['--corpus', str(external), '--corpus-id', 'external']):
+            if options:
+                image.rename(external / image.name)
+            with self.subTest(options=options):
+                result = subprocess.run([sys.executable, benchmark.__file__, str(self.directory / 'test.sqlite'),
+                                         '--manifest', str(manifest), '--encoder', 'lastpng:1', '--workers', '6',
+                                         *options], capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn('1 measurements written, 0 errors', result.stdout)
 
     def test_ect_input_removes_only_the_palette_histogram(self):
         source = self.png(3, 8, b'\0\1', width=2, palette=b'\0\0\0\xff\xff\xff')

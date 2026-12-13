@@ -87,17 +87,17 @@ def load_comparison(iteration, baseline, encoder='lastpng'):
 
 def markdown_table(rows):
     show_samples = len({row.files for row in rows}) > 1
-    table = [['Level', 'bytes Δ', 'bytes Δ%', 'Iteration, s', 'time Δ', 'time Δ%']]
+    table = [['Level', 'bytes', 'bytes Δ', 'bytes Δ%', 'Iteration, s', 'time Δ', 'time Δ%']]
     if show_samples:
         table[0].append('Samples')
     for row in rows:
         size_delta = row.iteration_bytes - row.baseline_bytes
         time_delta = row.iteration_ns - row.baseline_ns
-        values = [LEVEL_NAMES.get(row.level, row.level),
+        values = [LEVEL_NAMES.get(row.level, row.level), f'{row.iteration_bytes:,}',
                   f'{size_delta:+,}', f'{size_delta / row.baseline_bytes * 100:+.3f}%',
                   f'{row.iteration_ns / 1e9:.3f}', f'{time_delta / 1e9:+.3f}',
                   f'{time_delta / row.baseline_ns * 100:+.2f}%']
-        for column in [1, 2, 4, 5]:
+        for column in [2, 3, 5, 6]:
             if float(values[column].replace(',', '').rstrip('%')) == 0:
                 values[column] = '0'
         if show_samples:

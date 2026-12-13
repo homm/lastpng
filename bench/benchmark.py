@@ -567,9 +567,9 @@ def repack_idat(data):
     return b"".join(output)
 
 
-def run_one(job, verify_output, encode_image):
+def run_one(job, verify_output, encode_image, corpus=CORPUS):
     path, encoder, preset = job
-    source = os.fsencode(CORPUS / path)
+    source = os.fsencode(corpus / path)
     try:
         encode_ns, cpu_ns, data = encode_image(encoder, preset, source)
         decode_ns = verify_output(encoder, source, data)
@@ -630,7 +630,7 @@ def record_linkage(db, ffi, encoders):
     db.commit()
 
 
-def rust_measurements(ffi, rust, batches, workers, stopped, control):
+def rust_measurements(ffi, rust, batches, workers, stopped, control, corpus=CORPUS):
     ffi.cdef("""
         typedef struct { const char *source, *encoder, *preset; _Bool first; } Job;
         typedef struct {
@@ -653,7 +653,7 @@ def rust_measurements(ffi, rust, batches, workers, stopped, control):
         if value not in strings:
             strings[value] = ffi.new("char[]", os.fsencode(value))
         return strings[value]
-    inputs = ffi.new("Job[]", [(cstring(CORPUS / path), cstring(encoder), cstring(preset), i == 0)
+    inputs = ffi.new("Job[]", [(cstring(corpus / path), cstring(encoder), cstring(preset), i == 0)
                                for batch in batches for i, (path, encoder, preset) in enumerate(batch)])
     message = ffi.new("Message *")
     samples = {2: [], 3: []}
@@ -714,7 +714,6 @@ def adapter_measurements(rust, batches, workers, stopped, control, run_batch):
 
 
 def main():
-    global CORPUS
     parser = argparse.ArgumentParser(formatter_class=EncoderHelpFormatter)
     arch = platform.machine()
     arch = {"x86_64": "amd64", "aarch64": "arm64"}.get(arch, arch)
@@ -722,7 +721,7 @@ def main():
     parser.add_argument("database", type=Path, nargs="?", default=default_database,
                         help=f"result database (default: {default_database.name})")
     parser.add_argument("--corpus", type=Path, help="external corpus directory (requires --corpus-id)")
-    parser.add_argument("--manifest", type=Path, help="image manifest path (default: main.jsonl in the corpus directory)")
+    parser.add_argument("--manifest", type=Path, help="image manifest (default: corpus/main.jsonl). Image paths are relative to its directory unless --corpus is set")
     parser.add_argument("--corpus-id", help="immutable external corpus identifier (requires --corpus)")
     reports = parser.add_mutually_exclusive_group()
     reports.add_argument("--list", action="store_true", help="list saved series and commands to resume incomplete measurements without modifying the database")
@@ -743,8 +742,6 @@ def main():
         parser.error("pixel limits must be nonnegative")
     if (args.corpus is None) != (args.corpus_id is None):
         parser.error("use --corpus and --corpus-id together")
-    if args.corpus is not None:
-        CORPUS = args.corpus.resolve()
     if args.table:
         try:
             print_table(args.database, args.encoder)
@@ -784,7 +781,8 @@ def main():
                     raise ValueError("cannot decode reference PNG")
             return rust.verify_reference(worker.reference, ffi.from_buffer(data), len(data))
         return rust.verify_png_bytes(source, ffi.from_buffer(data), len(data))
-    manifest = args.manifest if args.manifest is not None else CORPUS / "main.jsonl"
+    manifest = args.manifest or (args.corpus or CORPUS) / "main.jsonl"
+    corpus = (args.corpus or manifest.parent).resolve()
     rows = [json.loads(line) for line in manifest.read_text().splitlines()]
     native = {e: ffi.dlopen(str(BIN / f"{'jxl' if e == 'jixel' else e}.{LIB_EXT}"))
               for e in encoders if e in ("png-zlib", "png-ng", "spng-miniz", "spng-ng", "zopflipng", "fpng", "fpnge", *NON_PNG)}
@@ -934,7 +932,7 @@ def main():
             for job in batch:
                 if stopped:
                     break
-                result = run_one(job, verify_output, encode_image)
+                result = run_one(job, verify_output, encode_image, corpus)
                 if result[4] == "ok":
                     try:
                         if result[1] in NON_PNG:
@@ -967,7 +965,7 @@ def main():
     if not jobs:
         results = nullcontext(())
     elif all(encoder in rust_encoders for encoder in encoders):
-        results = closing(rust_measurements(ffi, rust, batches, args.workers, lambda: stopped, control))
+        results = closing(rust_measurements(ffi, rust, batches, args.workers, lambda: stopped, control, corpus))
     else:
         results = closing(adapter_measurements(rust, batches, args.workers, lambda: stopped, control, run_batch))
     with ((TemporaryDirectory(prefix="lastpng-") if "ect" in encoders or "optipng" in encoders else nullcontext()) as tmp,

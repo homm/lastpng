@@ -35,7 +35,7 @@ DEFAULT_PRESETS = {
     "ect": PRESETS["ect"][:3],
     "spng-miniz": PRESETS["spng-miniz"][1:],
     "spng-ng": PRESETS["spng-ng"][1:],
-    "oxipng": PRESETS["oxipng"][:3],
+    "oxipng": PRESETS["oxipng"][:4],
     "optipng": PRESETS["optipng"][:2],
     "oxipng-zopfli": (),
     "webp": PRESETS["webp"][:9],

@@ -309,7 +309,7 @@ class PlotTests(unittest.TestCase):
                     'spng-ng': tuple(map(str, range(1, 10))),
                     'avif-aom': ('7', '8', '9'),
                     'jxl': tuple(map(str, range(1, 8))),
-                    'oxipng': ('0', '1', '2'),
+                    'oxipng': ('0', '1', '2', '3'),
                     'optipng': ('1', '2'),
                     'ect': ('1', '2', '3'),
                     'oxipng-zopfli': (),

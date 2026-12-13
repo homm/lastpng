@@ -42,7 +42,7 @@ uv run --project bench bench/benchmark.py bench/full-arm64.sqlite
 
 Rebuild after moving the checkout. Run `bash bench/build/build-png.sh` before the first standalone `make -C bench build`. This builds both libpng and libspng variants and two shared libraries from source. The Rust benchmark, png-ng and spng-ng share zlib-ng 2.3.3. The png-zlib and OptiPNG adapters share zlib 1.4. For Docker, rebuild the image to pick up native changes.
 
-Benchmarks use `corpus/main.jsonl` by default. Select a manifest explicitly with `--manifest corpus/main.jsonl` or `--manifest corpus/subset.jsonl` (paths are relative to the current directory). Image paths inside either manifest remain relative to the corpus directory. `--corpus` and `--corpus-id` still select an external corpus and its immutable identifier.
+Benchmarks use `corpus/main.jsonl` by default. Pass an absolute path to `--manifest` or a path relative to the current directory, such as `--manifest corpus/subset.jsonl`. Image paths are relative to the manifest's directory. To override that directory, use `--corpus` together with `--corpus-id`. Without `--manifest`, the benchmark reads `main.jsonl` from the specified corpus directory.
 
 fNBLI is built on Linux amd64 and requires AVX2. Inside the container, run:
 
@@ -62,7 +62,7 @@ python benchmark.py fnbli-amd64.sqlite --encoder fnbli
 | rust-png | fastest, fast, 1–5, balanced, 7–8, high | balanced = 6; high = 9 |
 | fpnge | 1–5 | x86_64 with SSE4.1. Grayscale, grayscale-alpha, RGB and RGBA at 8 or 16 bits. |
 | fpng | default, slower | fpng 1.0.6; RGB/RGBA8 after lossless input expansion; dimensions ≤2²⁴, pixels ≤2³²−1 |
-| oxipng | 0–2; explicit 3–6 | libdeflate; hidden-color optimization enabled |
+| oxipng | 0–3; explicit 4–6 | libdeflate; hidden-color optimization enabled |
 | oxipng-zopfli | explicit 0–6 | OxiPNG with Zopfli (15 iterations); hidden-color optimization enabled |
 | optipng | 1–2; explicit 3–7 | OptiPNG 7.9.1; at most eight workers with isolated native instances; file-to-file timing |
 | ect | 1–3; explicit 4–9 | ECT 0.9.6 (`70cd6502`); `-strip`, hidden-color optimization enabled; file-to-file timing |
