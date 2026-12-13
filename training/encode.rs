@@ -13,34 +13,12 @@ fn trial_filtered(
     model: impl FnMut(usize, usize, &row_model::Inputs) -> usize,
 ) -> Result<Vec<u8>, Box<dyn Error>> {
     let info = &prepared.info;
-    let converted = prepared.pixels.is_some();
-    let pixels = prepared
-        .pixels
-        .as_deref()
-        .unwrap_or(&image.pixels[..image.frame.buffer_size()]);
-    let rows = encoder::packed_rows(pixels, info.height as usize);
-    let image = RowImage {
-        width: info.width,
-        height: info.height,
-        rows: &rows,
-        layout: PixelLayout::Packed,
-        color: if converted {
-            info.color
-        } else {
-            ColorType::from_u8(image.frame.color_type as u8).unwrap()
-        },
-        depth: if converted {
-            info.depth
-        } else {
-            BitDepth::from_u8(image.frame.bit_depth as u8).unwrap()
-        },
-        palette: if converted {
-            info.palette.as_deref()
-        } else {
-            chunk(&image.input, b"PLTE")
-        },
-        transparency: info.transparency.as_deref(),
+    let (layout, pixels) = match &prepared.raster {
+        Raster::Rows(layout) => (*layout, &image.pixels[..image.frame.buffer_size()]),
+        Raster::Pixels(pixels) => (RowLayout::Input(PixelLayout::Packed), pixels.as_slice()),
     };
+    let rows = encoder::packed_rows(pixels, info.height as usize);
+    let image = info.view(layout, &rows);
 
     let bytes = encoder::row_bytes(
         image.width,
@@ -160,7 +138,7 @@ struct Image {
 
 struct Prepared {
     info: OutputInfo,
-    pixels: Option<Vec<u8>>,
+    raster: Raster,
 }
 
 impl Image {
@@ -188,7 +166,7 @@ impl Image {
                 self.encoder()
                     .map(|encoder| Prepared {
                         info: encoder.info,
-                        pixels: encoder.pixels,
+                        raster: encoder.raster,
                     })
                     .map_err(|error| error.to_string())
             })
@@ -252,10 +230,13 @@ extern "C" fn row_slice(image: &Image, first: usize, end: usize) -> *mut Image {
             palette: info.palette.clone(),
             transparency: info.transparency.clone(),
         },
-        pixels: prepared.pixels.as_ref().map(|pixels| {
-            let stride = pixels.len() / info.height as usize;
-            pixels[first * stride..end * stride].to_vec()
-        }),
+        raster: match &prepared.raster {
+            Raster::Rows(layout) => Raster::Rows(*layout),
+            Raster::Pixels(pixels) => {
+                let stride = pixels.len() / info.height as usize;
+                Raster::Pixels(pixels[first * stride..end * stride].to_vec())
+            }
+        },
     };
     Box::into_raw(Box::new(Image {
         input: Arc::clone(&image.input),

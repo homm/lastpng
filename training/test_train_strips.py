@@ -437,6 +437,15 @@ class StripTrainingTests(unittest.TestCase):
             self.assertEqual(len(prepared[1]), 512)
             self.assertEqual(train.encode(source, model, image=full)[:2],
                              train.encode(source, model, image=full.strip(0, 810))[:2])
+            # RGB reduced to grayscale must still use the original RGB stride when cropped.
+            gray = raw[:, ::3].repeat(3, axis=1)
+            write_png(source, gray)
+            write_png(crop, gray[123:635])
+            prepared = train.encode(source, model, "proposals", image=train.Image(source).strip(123, 635))
+            direct = train.encode(crop, model, "proposals", image=train.Image(crop))
+            self.assertEqual(prepared[:2], direct[:2])
+            np.testing.assert_array_equal(prepared[2], direct[2])
+
             write_png(source, raw)
             write_png(crop, raw[123:635])
             image = train.Image(source).strip(123, 635)

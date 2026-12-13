@@ -1,4 +1,11 @@
-use super::{BitDepth, ColorType, OutputInfo, PixelLayout, RowImage, palette};
+use super::{
+    BitDepth, ColorType, OutputInfo, PixelLayout, RowImage, RowLayout, RowWriter, palette,
+};
+
+pub(crate) enum Raster {
+    Rows(RowLayout),
+    Pixels(Vec<u8>),
+}
 
 #[cfg(target_arch = "x86_64")]
 #[path = "color_x86.rs"]
@@ -704,7 +711,7 @@ fn key_ids<const STEP: usize, const BYTES: usize, const GRAY: bool, const WIDE: 
     }
 }
 
-fn transparent_key(image: &RowImage<'_>, info: &mut OutputInfo) -> Option<Vec<u8>> {
+fn transparent_key(image: &RowImage<'_>, info: &mut OutputInfo) -> Option<RowLayout> {
     let gray = match info.color {
         ColorType::GrayscaleAlpha => true,
         ColorType::Rgba => false,
@@ -800,75 +807,52 @@ fn transparent_key(image: &RowImage<'_>, info: &mut OutputInfo) -> Option<Vec<u8
         let b = (id >> 16) as u8 ^ r;
         [r, g, b].map(|v| u16::from(v) * if wide { 257 } else { 1 })
     };
-    let bytes = if wide { 2 } else { 1 };
-    let channels = if gray { 1 } else { 3 };
-    let mut pixels = vec![0; count * channels * bytes];
     fn write<const STEP: usize, const SOURCE_BYTES: usize, const BYTES: usize, const OUT: usize>(
-        image: &RowImage<'_>,
-        output: &mut [u8],
+        row: &[u8],
+        output: &mut Vec<u8>,
         key: [u16; 3],
     ) {
-        for (row, output) in image
-            .rows
+        output.resize(row.len() / STEP * OUT, 0);
+        for (p, dst) in row
+            .as_chunks::<STEP>()
+            .0
             .iter()
-            .zip(output.chunks_exact_mut(image.width as usize * OUT))
+            .zip(output.as_chunks_mut::<OUT>().0)
         {
-            for (p, dst) in row
-                .as_chunks::<STEP>()
-                .0
-                .iter()
-                .zip(output.as_chunks_mut::<OUT>().0)
-            {
-                let hidden = p[STEP - SOURCE_BYTES..].iter().all(|&v| v == 0);
-                for c in 0..OUT / BYTES {
-                    if BYTES == 2 {
-                        let value = if hidden {
-                            key[c].to_be_bytes()
-                        } else {
-                            [p[c * SOURCE_BYTES], p[c * SOURCE_BYTES + 1]]
-                        };
-                        dst[c * 2..c * 2 + 2].copy_from_slice(&value);
+            let hidden = p[STEP - SOURCE_BYTES..].iter().all(|&v| v == 0);
+            for c in 0..OUT / BYTES {
+                if BYTES == 2 {
+                    let value = if hidden {
+                        key[c].to_be_bytes()
                     } else {
-                        dst[c] = if hidden {
-                            key[c] as u8
-                        } else {
-                            p[c * SOURCE_BYTES]
-                        };
-                    }
+                        [p[c * SOURCE_BYTES], p[c * SOURCE_BYTES + 1]]
+                    };
+                    dst[c * 2..c * 2 + 2].copy_from_slice(&value);
+                } else {
+                    dst[c] = if hidden {
+                        key[c] as u8
+                    } else {
+                        p[c * SOURCE_BYTES]
+                    };
                 }
             }
         }
     }
-    match (image.color, image.depth, image.layout, gray, wide) {
+    let write = match (image.color, image.depth, image.layout, gray, wide) {
         (ColorType::GrayscaleAlpha, BitDepth::Eight, PixelLayout::Lxxa, _, _) => {
-            write::<4, 1, 1, 1>(image, &mut pixels, key)
+            write::<4, 1, 1, 1>
         }
-        (ColorType::GrayscaleAlpha, BitDepth::Eight, _, _, _) => {
-            write::<2, 1, 1, 1>(image, &mut pixels, key)
-        }
-        (ColorType::Rgba, BitDepth::Eight, _, true, _) => {
-            write::<4, 1, 1, 1>(image, &mut pixels, key)
-        }
-        (ColorType::Rgba, BitDepth::Eight, _, false, _) => {
-            write::<4, 1, 1, 3>(image, &mut pixels, key)
-        }
-        (ColorType::GrayscaleAlpha, BitDepth::Sixteen, _, _, true) => {
-            write::<4, 2, 2, 2>(image, &mut pixels, key)
-        }
-        (ColorType::GrayscaleAlpha, BitDepth::Sixteen, _, _, false) => {
-            write::<4, 2, 1, 1>(image, &mut pixels, key)
-        }
-        (ColorType::Rgba, BitDepth::Sixteen, _, true, false) => {
-            write::<8, 2, 1, 1>(image, &mut pixels, key)
-        }
-        (ColorType::Rgba, BitDepth::Sixteen, _, false, true) => {
-            write::<8, 2, 2, 6>(image, &mut pixels, key)
-        }
-        (ColorType::Rgba, BitDepth::Sixteen, _, false, false) => {
-            write::<8, 2, 1, 3>(image, &mut pixels, key)
-        }
+        (ColorType::GrayscaleAlpha, BitDepth::Eight, _, _, _) => write::<2, 1, 1, 1>,
+        (ColorType::Rgba, BitDepth::Eight, _, true, _) => write::<4, 1, 1, 1>,
+        (ColorType::Rgba, BitDepth::Eight, _, false, _) => write::<4, 1, 1, 3>,
+        (ColorType::GrayscaleAlpha, BitDepth::Sixteen, _, _, true) => write::<4, 2, 2, 2>,
+        (ColorType::GrayscaleAlpha, BitDepth::Sixteen, _, _, false) => write::<4, 2, 1, 1>,
+        (ColorType::Rgba, BitDepth::Sixteen, _, true, false) => write::<8, 2, 1, 1>,
+        (ColorType::Rgba, BitDepth::Sixteen, _, false, true) => write::<8, 2, 2, 6>,
+        (ColorType::Rgba, BitDepth::Sixteen, _, false, false) => write::<8, 2, 1, 3>,
         _ => unreachable!(),
-    }
+    };
+    let channels = if gray { 1 } else { 3 };
     info.color = if gray {
         ColorType::Grayscale
     } else {
@@ -880,9 +864,10 @@ fn transparent_key(image: &RowImage<'_>, info: &mut OutputInfo) -> Option<Vec<u8
             .flat_map(|v| v.to_be_bytes())
             .collect(),
     );
-    Some(pixels)
+    Some(RowLayout::Transparent(write, key))
 }
 
+#[inline(never)]
 fn analyze_direct<const CACHE_PREVIOUS: bool>(
     image: &RowImage<'_>,
     flags: &Transforms,
@@ -948,7 +933,8 @@ fn analyze_direct<const CACHE_PREVIOUS: bool>(
     }
 }
 
-pub(super) fn prepare(image: &RowImage<'_>, flags: &Transforms) -> (OutputInfo, Option<Vec<u8>>) {
+pub(super) fn prepare(image: &RowImage<'_>, flags: &Transforms) -> (OutputInfo, Raster) {
+    let input = RowLayout::Input(image.layout);
     let mut info = OutputInfo {
         width: image.width,
         height: image.height,
@@ -958,7 +944,7 @@ pub(super) fn prepare(image: &RowImage<'_>, flags: &Transforms) -> (OutputInfo, 
         transparency: image.transparency.map(<[u8]>::to_vec),
     };
     if image.color == ColorType::Indexed {
-        let mut pixels = None;
+        let mut raster = Raster::Rows(input);
         if flags.sort_index && image.depth == BitDepth::Eight {
             if let Some(sorted) = palette::sort_by_luma(
                 image.rows,
@@ -967,19 +953,19 @@ pub(super) fn prepare(image: &RowImage<'_>, flags: &Transforms) -> (OutputInfo, 
             ) {
                 info.palette = Some(sorted.colors);
                 info.transparency = (!sorted.alpha.is_empty()).then_some(sorted.alpha);
-                pixels = Some(sorted.pixels);
+                raster = Raster::Pixels(sorted.pixels);
             }
         }
-        return (info, pixels);
+        return (info, raster);
     }
     if !matches!(image.depth, BitDepth::Eight | BitDepth::Sixteen) {
-        return (info, None);
+        return (info, Raster::Rows(input));
     }
     let key_exact = image.transparency.is_none_or(|key| {
         image.depth == BitDepth::Sixteen && key.as_chunks::<2>().0.iter().all(|s| s[0] == s[1])
     });
     if !key_exact {
-        return (info, None);
+        return (info, Raster::Rows(input));
     }
     let count = image.width as usize * image.height as usize;
     let gray_source = matches!(
@@ -1044,10 +1030,10 @@ pub(super) fn prepare(image: &RowImage<'_>, flags: &Transforms) -> (OutputInfo, 
                 ColorType::Rgba => binary_transparency::<8>(image),
                 _ => false,
             };
-        let pixels = candidate
+        let layout = candidate
             .then(|| transparent_key(image, &mut info))
             .flatten();
-        return (info, pixels);
+        return (info, Raster::Rows(layout.unwrap_or(input)));
     }
     info.depth = BitDepth::Eight;
     if let Some(key) = &mut info.transparency {
@@ -1102,14 +1088,14 @@ pub(super) fn prepare(image: &RowImage<'_>, flags: &Transforms) -> (OutputInfo, 
         info.depth = p.depth;
         info.palette = Some(p.colors);
         info.transparency = (!p.alpha.is_empty()).then_some(p.alpha);
-        return (info, Some(p.pixels));
+        return (info, Raster::Pixels(p.pixels));
     }
     if flags.transparency_key
         && alpha
         && analysis.binary_alpha
-        && let Some(pixels) = transparent_key(image, &mut info)
+        && let Some(layout) = transparent_key(image, &mut info)
     {
-        return (info, Some(pixels));
+        return (info, Raster::Rows(layout));
     }
     if bilevel {
         info.depth = BitDepth::One;
@@ -1119,184 +1105,168 @@ pub(super) fn prepare(image: &RowImage<'_>, flags: &Transforms) -> (OutputInfo, 
         }
     }
     if info.color == image.color && info.depth == image.depth {
-        return (info, None);
+        return (info, Raster::Rows(input));
     }
-    let stride = (image.width as usize * info.color.samples() * info.depth as usize).div_ceil(8);
-    let mut pixels = vec![0; stride * image.height as usize];
     if !bilevel {
-        fn write<const OUT: usize>(image: &RowImage<'_>, pixels: &mut [u8]) {
-            fn rows<
+        fn row_writer<const OUT: usize>(image: &RowImage<'_>) -> RowWriter {
+            fn convert<
                 const IN: usize,
                 const BYTES: usize,
                 const PADDED: bool,
                 const STEP: usize,
                 const OUT: usize,
             >(
-                image: &RowImage<'_>,
-                pixels: &mut [u8],
+                row: &[u8],
+                output: &mut Vec<u8>,
             ) {
-                for (row, output) in image
-                    .rows
-                    .iter()
-                    .zip(pixels.chunks_exact_mut(image.width as usize * OUT))
-                {
-                    #[cfg(target_arch = "x86_64")]
-                    let consumed = if OUT <= IN && (OUT != 2 || IN != 3) {
-                        x86::write::<STEP, BYTES, OUT>(row, output)
-                    } else {
-                        0
-                    };
-                    #[cfg(not(any(
-                        target_arch = "x86_64",
-                        all(target_arch = "aarch64", target_feature = "neon")
-                    )))]
-                    let consumed = 0;
-                    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-                    let consumed = {
-                        let mut consumed = 0;
-                        if BYTES == 1 {
-                            use std::arch::aarch64::*;
-                            unsafe {
-                                while consumed + 16 <= image.width as usize {
-                                    let ptr = row.as_ptr().add(consumed * STEP);
-                                    let (mut r, g, b, a) = match STEP {
-                                        1 => {
-                                            let r = vld1q_u8(ptr);
-                                            (r, r, r, vdupq_n_u8(255))
-                                        }
-                                        2 => {
-                                            let v = vld2q_u8(ptr);
-                                            (v.0, v.0, v.0, v.1)
-                                        }
-                                        3 => {
-                                            let v = vld3q_u8(ptr);
-                                            (v.0, v.1, v.2, vdupq_n_u8(255))
-                                        }
-                                        4 => {
-                                            let v = vld4q_u8(ptr);
-                                            (
-                                                v.0,
-                                                if IN == 2 { v.0 } else { v.1 },
-                                                if IN == 2 { v.0 } else { v.2 },
-                                                if IN == 3 { vdupq_n_u8(255) } else { v.3 },
-                                            )
-                                        }
-                                        _ => unreachable!(),
-                                    };
-                                    if OUT == 2 {
-                                        r = vbicq_u8(r, vceqq_u8(a, vdupq_n_u8(0)));
+                let width = row.len() / STEP;
+                output.resize(width * OUT, 0);
+                #[cfg(target_arch = "x86_64")]
+                let consumed = if OUT <= IN && (OUT != 2 || IN != 3) {
+                    x86::write::<STEP, BYTES, OUT>(row, output)
+                } else {
+                    0
+                };
+                #[cfg(not(any(
+                    target_arch = "x86_64",
+                    all(target_arch = "aarch64", target_feature = "neon")
+                )))]
+                let consumed = 0;
+                #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+                let consumed = {
+                    let mut consumed = 0;
+                    if BYTES == 1 {
+                        use std::arch::aarch64::*;
+                        unsafe {
+                            while consumed + 16 <= width {
+                                let ptr = row.as_ptr().add(consumed * STEP);
+                                let (mut r, g, b, a) = match STEP {
+                                    1 => {
+                                        let r = vld1q_u8(ptr);
+                                        (r, r, r, vdupq_n_u8(255))
                                     }
-                                    let ptr = output.as_mut_ptr().add(consumed * OUT);
-                                    match OUT {
-                                        1 => vst1q_u8(ptr, r),
-                                        2 => vst2q_u8(ptr, uint8x16x2_t(r, a)),
-                                        3 => vst3q_u8(ptr, uint8x16x3_t(r, g, b)),
-                                        4 => vst4q_u8(ptr, uint8x16x4_t(r, g, b, a)),
-                                        _ => unreachable!(),
+                                    2 => {
+                                        let v = vld2q_u8(ptr);
+                                        (v.0, v.0, v.0, v.1)
                                     }
-                                    consumed += 16;
+                                    3 => {
+                                        let v = vld3q_u8(ptr);
+                                        (v.0, v.1, v.2, vdupq_n_u8(255))
+                                    }
+                                    4 => {
+                                        let v = vld4q_u8(ptr);
+                                        (
+                                            v.0,
+                                            if IN == 2 { v.0 } else { v.1 },
+                                            if IN == 2 { v.0 } else { v.2 },
+                                            if IN == 3 { vdupq_n_u8(255) } else { v.3 },
+                                        )
+                                    }
+                                    _ => unreachable!(),
+                                };
+                                if OUT == 2 {
+                                    r = vbicq_u8(r, vceqq_u8(a, vdupq_n_u8(0)));
                                 }
+                                let ptr = output.as_mut_ptr().add(consumed * OUT);
+                                match OUT {
+                                    1 => vst1q_u8(ptr, r),
+                                    2 => vst2q_u8(ptr, uint8x16x2_t(r, a)),
+                                    3 => vst3q_u8(ptr, uint8x16x3_t(r, g, b)),
+                                    4 => vst4q_u8(ptr, uint8x16x4_t(r, g, b, a)),
+                                    _ => unreachable!(),
+                                }
+                                consumed += 16;
                             }
                         }
-                        consumed
-                    };
-                    for (source, dst) in row[consumed * STEP..]
-                        .as_chunks::<STEP>()
-                        .0
-                        .iter()
-                        .zip(output[consumed * OUT..].as_chunks_mut::<OUT>().0)
-                    {
-                        let mut p = rgba8::<IN, BYTES, PADDED>(source);
-                        if p[3] == 0 && OUT == 2 {
-                            p[0] = 0;
+                    }
+                    consumed
+                };
+                for (source, dst) in row[consumed * STEP..]
+                    .as_chunks::<STEP>()
+                    .0
+                    .iter()
+                    .zip(output[consumed * OUT..].as_chunks_mut::<OUT>().0)
+                {
+                    let mut p = rgba8::<IN, BYTES, PADDED>(source);
+                    if p[3] == 0 && OUT == 2 {
+                        p[0] = 0;
+                    }
+                    if OUT <= 2 {
+                        dst[0] = p[0];
+                        if OUT == 2 {
+                            dst[1] = p[3];
                         }
-                        if OUT <= 2 {
-                            dst[0] = p[0];
-                            if OUT == 2 {
-                                dst[1] = p[3];
-                            }
-                        } else {
-                            dst.copy_from_slice(&p[..OUT]);
-                        }
+                    } else {
+                        dst.copy_from_slice(&p[..OUT]);
                     }
                 }
             }
             match (image.color, image.depth, image.layout) {
-                (ColorType::Grayscale, BitDepth::Eight, _) => {
-                    rows::<1, 1, false, 1, OUT>(image, pixels)
-                }
+                (ColorType::Grayscale, BitDepth::Eight, _) => convert::<1, 1, false, 1, OUT>,
                 (ColorType::GrayscaleAlpha, BitDepth::Eight, PixelLayout::Lxxa) => {
-                    rows::<2, 1, true, 4, OUT>(image, pixels)
+                    convert::<2, 1, true, 4, OUT>
                 }
-                (ColorType::GrayscaleAlpha, BitDepth::Eight, _) => {
-                    rows::<2, 1, false, 2, OUT>(image, pixels)
-                }
+                (ColorType::GrayscaleAlpha, BitDepth::Eight, _) => convert::<2, 1, false, 2, OUT>,
                 (ColorType::Rgb, BitDepth::Eight, PixelLayout::Rgbx) => {
-                    rows::<3, 1, true, 4, OUT>(image, pixels)
+                    convert::<3, 1, true, 4, OUT>
                 }
-                (ColorType::Rgb, BitDepth::Eight, _) => rows::<3, 1, false, 3, OUT>(image, pixels),
-                (ColorType::Rgba, BitDepth::Eight, _) => rows::<4, 1, false, 4, OUT>(image, pixels),
+                (ColorType::Rgb, BitDepth::Eight, _) => convert::<3, 1, false, 3, OUT>,
+                (ColorType::Rgba, BitDepth::Eight, _) => convert::<4, 1, false, 4, OUT>,
                 // Exact narrowing makes the two bytes equal, including Gray16Le.
-                (ColorType::Grayscale, BitDepth::Sixteen, _) => {
-                    rows::<1, 2, false, 2, OUT>(image, pixels)
-                }
-                (ColorType::GrayscaleAlpha, BitDepth::Sixteen, _) => {
-                    rows::<2, 2, false, 4, OUT>(image, pixels)
-                }
-                (ColorType::Rgb, BitDepth::Sixteen, _) => {
-                    rows::<3, 2, false, 6, OUT>(image, pixels)
-                }
-                (ColorType::Rgba, BitDepth::Sixteen, _) => {
-                    rows::<4, 2, false, 8, OUT>(image, pixels)
-                }
+                (ColorType::Grayscale, BitDepth::Sixteen, _) => convert::<1, 2, false, 2, OUT>,
+                (ColorType::GrayscaleAlpha, BitDepth::Sixteen, _) => convert::<2, 2, false, 4, OUT>,
+                (ColorType::Rgb, BitDepth::Sixteen, _) => convert::<3, 2, false, 6, OUT>,
+                (ColorType::Rgba, BitDepth::Sixteen, _) => convert::<4, 2, false, 8, OUT>,
                 _ => unreachable!(),
             }
         }
-        match info.color {
-            ColorType::Grayscale => write::<1>(image, &mut pixels),
-            ColorType::GrayscaleAlpha => write::<2>(image, &mut pixels),
-            ColorType::Rgb => write::<3>(image, &mut pixels),
-            ColorType::Rgba => write::<4>(image, &mut pixels),
+        let write = match info.color {
+            ColorType::Grayscale => row_writer::<1>(image),
+            ColorType::GrayscaleAlpha => row_writer::<2>(image),
+            ColorType::Rgb => row_writer::<3>(image),
+            ColorType::Rgba => row_writer::<4>(image),
             ColorType::Indexed => unreachable!(),
-        }
-        return (info, Some(pixels));
+        };
+        return (info, Raster::Rows(RowLayout::Convert(write)));
     }
-    fn pack<const STEP: usize>(image: &RowImage<'_>, pixels: &mut [u8], invert: bool) {
-        let width = image.width as usize;
-        for (row, output) in image
-            .rows
-            .iter()
-            .zip(pixels.chunks_exact_mut(width.div_ceil(8)))
-        {
-            for (source, dst) in row.chunks_exact(8 * STEP).zip(output.iter_mut()) {
-                let samples = std::array::from_fn(|i| source[i * STEP]);
-                let bits = u64::from_le_bytes(samples) & 0x0101_0101_0101_0101;
-                *dst = (bits.wrapping_mul(0x8040_2010_0804_0201) >> 56) as u8
-                    ^ if invert { 255 } else { 0 };
+    fn pack<const STEP: usize, const INVERT: bool>(row: &[u8], output: &mut Vec<u8>) {
+        let width = row.len() / STEP;
+        output.resize(width.div_ceil(8), 0);
+        for (source, dst) in row.chunks_exact(8 * STEP).zip(output.iter_mut()) {
+            let samples = std::array::from_fn(|i| source[i * STEP]);
+            let bits = u64::from_le_bytes(samples) & 0x0101_0101_0101_0101;
+            *dst = (bits.wrapping_mul(0x8040_2010_0804_0201) >> 56) as u8
+                ^ if INVERT { 255 } else { 0 };
+        }
+        if width % 8 != 0 {
+            let mut byte = 0;
+            for (i, source) in row[width / 8 * 8 * STEP..].chunks_exact(STEP).enumerate() {
+                byte |= u8::from((source[0] != 0) ^ INVERT) << (7 - i);
             }
-            if width % 8 != 0 {
-                let mut byte = 0;
-                for (i, source) in row[width / 8 * 8 * STEP..].chunks_exact(STEP).enumerate() {
-                    byte |= u8::from((source[0] != 0) ^ invert) << (7 - i);
-                }
-                *output.last_mut().unwrap() = byte;
-            }
+            *output.last_mut().unwrap() = byte;
+        }
+    }
+    fn bilevel_writer<const INVERT: bool>(step: usize) -> RowWriter {
+        match step {
+            1 => pack::<1, INVERT>,
+            2 => pack::<2, INVERT>,
+            3 => pack::<3, INVERT>,
+            4 => pack::<4, INVERT>,
+            6 => pack::<6, INVERT>,
+            8 => pack::<8, INVERT>,
+            _ => unreachable!(),
         }
     }
     let step = match image.layout {
         PixelLayout::Rgbx | PixelLayout::Lxxa => 4,
         _ => image.color.samples() * (image.depth as usize / 8),
     };
-    match step {
-        1 => pack::<1>(image, &mut pixels, white_zero),
-        2 => pack::<2>(image, &mut pixels, white_zero),
-        3 => pack::<3>(image, &mut pixels, white_zero),
-        4 => pack::<4>(image, &mut pixels, white_zero),
-        6 => pack::<6>(image, &mut pixels, white_zero),
-        8 => pack::<8>(image, &mut pixels, white_zero),
-        _ => unreachable!(),
-    }
-    (info, Some(pixels))
+    let write = if white_zero {
+        bilevel_writer::<true>(step)
+    } else {
+        bilevel_writer::<false>(step)
+    };
+    (info, Raster::Rows(RowLayout::Convert(write)))
 }
 
 fn gray_background(image: &RowImage<'_>, present: &[bool; 256]) -> Option<palette::Indexed> {
@@ -1353,8 +1323,18 @@ fn gray_background(image: &RowImage<'_>, present: &[bool; 256]) -> Option<palett
 
 #[cfg(test)]
 mod tests {
+    use super::super::{Level, encode};
     use super::*;
-    use crate::{Level, encode};
+
+    fn prepared_row(image: &RowImage<'_>, flags: &Transforms) -> (OutputInfo, Vec<u8>) {
+        let (info, raster) = prepare(image, flags);
+        let Raster::Rows(layout) = raster else {
+            panic!("expected a row conversion")
+        };
+        let mut pixels = Vec::new();
+        layout.visit_rows(image.rows, &[], |_, row, _| pixels.extend_from_slice(row));
+        (info, pixels)
+    }
 
     #[test]
     fn transparent_key_avoids_opaque_colors_and_preserves_partial_alpha() {
@@ -1369,8 +1349,8 @@ mod tests {
             transparency: None,
         };
         let flags = encode::color_transforms(Level::Fast.into());
-        let (info, pixels) = prepare(&image, &flags);
-        assert_eq!(pixels.unwrap(), [0, 0, 0, 1, 1, 1, 2, 3, 2]);
+        let (info, pixels) = prepared_row(&image, &flags);
+        assert_eq!(pixels, [0, 0, 0, 1, 1, 1, 2, 3, 2]);
         assert_eq!(info.transparency.unwrap(), [0, 1, 0, 1, 0, 1]);
         assert_eq!(
             prepare(
@@ -1388,7 +1368,7 @@ mod tests {
         let mut occupied: Vec<_> = (0..=255).flat_map(|v| [v, v, v, 255]).collect();
         occupied.extend([1, 2, 3, 255]);
         occupied.extend([42, 42, 42, 0]);
-        let (info, pixels) = prepare(
+        let (info, pixels) = prepared_row(
             &RowImage {
                 width: 258,
                 rows: &[&occupied],
@@ -1398,7 +1378,7 @@ mod tests {
         );
         assert_eq!(info.color, ColorType::Rgb);
         assert_eq!(info.transparency.as_deref(), Some(&[0, 0, 0, 1, 0, 0][..]));
-        assert_eq!(&pixels.unwrap()[257 * 3..], &[0, 1, 0]);
+        assert_eq!(&pixels[257 * 3..], &[0, 1, 0]);
     }
 
     #[test]
@@ -1434,7 +1414,7 @@ mod tests {
                     palette: None,
                     transparency: None,
                 };
-                let (info, output) = prepare(&image, &flags);
+                let (info, output) = prepared_row(&image, &flags);
                 let id = count - 1;
                 let r = id as u8;
                 let samples = [r, (id >> 8) as u8 ^ r, (id >> 16) as u8 ^ r]
@@ -1450,7 +1430,6 @@ mod tests {
                 } else {
                     samples.map(|v| v as u8).to_vec()
                 };
-                let output = output.unwrap();
                 assert_eq!(&output[output.len() - expected.len()..], expected);
             }
         }
@@ -1482,14 +1461,13 @@ mod tests {
                 palette: None,
                 transparency: None,
             };
-            let (info, output) = prepare(&image, &flags);
+            let (info, output) = prepared_row(&image, &flags);
             let expected = if different_channel.is_some() {
                 [0, 0, 1, 1, 0, 0]
             } else {
                 [1, 1, 0, 0, 1, 1]
             };
             assert_eq!(info.transparency.as_deref(), Some(expected.as_slice()));
-            let output = output.unwrap();
             for (actual, original) in output.chunks_exact(6).take(258).zip(pixels.chunks_exact(8)) {
                 assert_eq!(actual, &original[..6]);
             }
@@ -1530,14 +1508,14 @@ mod tests {
                     palette: None,
                     transparency: None,
                 };
-                let (info, output) = prepare(&image, &flags);
+                let (info, output) = prepared_row(&image, &flags);
                 assert_eq!(info.depth, BitDepth::Sixteen);
                 assert_eq!(
                     info.transparency.as_deref(),
                     Some(vec![missing; (color.samples() - 1) * 2].as_slice())
                 );
                 assert_eq!(
-                    &output.unwrap()[256 * (color.samples() - 1) * 2..],
+                    &output[256 * (color.samples() - 1) * 2..],
                     vec![missing; (color.samples() - 1) * 2]
                 );
             }

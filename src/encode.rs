@@ -1,6 +1,6 @@
 use super::{
-    BitDepth, ColorType, Level, PixelFormat, PixelLayout, RowImage, color, compress, packed_rows,
-    palette, palette_score, prepare, row_bytes, row_model,
+    BitDepth, ColorType, FilterImage, Level, PixelFormat, PixelLayout, Raster, RowImage, RowLayout,
+    color, compress, packed_rows, palette, palette_score, prepare, row_bytes, row_model,
 };
 use std::borrow::Cow;
 use std::error::Error;
@@ -123,10 +123,37 @@ pub struct OutputInfo {
     pub transparency: Option<Vec<u8>>,
 }
 
+impl Raster {
+    fn rows<'a>(&'a self, source: &'a [&'a [u8]]) -> (RowLayout, Cow<'a, [&'a [u8]]>) {
+        match self {
+            Self::Rows(layout) => (*layout, Cow::Borrowed(source)),
+            Self::Pixels(pixels) => (
+                RowLayout::Input(PixelLayout::Packed),
+                Cow::Owned(packed_rows(pixels, source.len())),
+            ),
+        }
+    }
+}
+
+impl OutputInfo {
+    pub(crate) fn view<'a>(&'a self, layout: RowLayout, rows: &'a [&'a [u8]]) -> FilterImage<'a> {
+        RowImage {
+            width: self.width,
+            height: self.height,
+            color: self.color,
+            depth: self.depth,
+            layout,
+            rows,
+            palette: self.palette.as_deref(),
+            transparency: self.transparency.as_deref(),
+        }
+    }
+}
+
 /// A prepared single-image encoder. Each output method consumes the encoder.
 pub struct Encoder<'a> {
     source: Input<'a>,
-    pub(crate) pixels: Option<Vec<u8>>,
+    pub(crate) raster: Raster,
     pub(crate) info: OutputInfo,
     level: Level,
 }
@@ -210,7 +237,7 @@ impl<'a> Encoder<'a> {
 
     fn prepare(source: Input<'a>, options: EncoderOptions) -> Result<Self, Box<dyn Error>> {
         let transforms = color_transforms(options);
-        let (mut info, mut pixels) = prepare(&source.view(), &transforms)?;
+        let (mut info, mut raster) = prepare(&source.view(), &transforms)?;
         if transforms.pack_index
             && info.color == ColorType::Indexed
             && info.depth == BitDepth::Eight
@@ -221,13 +248,8 @@ impl<'a> Encoder<'a> {
                 3..=4 => BitDepth::Two,
                 _ => BitDepth::Four,
             };
-            let rows = pixels
-                .as_ref()
-                .map(|p| packed_rows(p, info.height as usize));
-            pixels = Some(palette::pack_indices(
-                rows.as_deref().unwrap_or(source.rows.as_ref()),
-                depth,
-            ));
+            let (_, rows) = raster.rows(&source.rows);
+            raster = Raster::Pixels(palette::pack_indices(&rows, depth));
             info.depth = depth;
         }
         if transforms.palette_trials
@@ -235,28 +257,13 @@ impl<'a> Encoder<'a> {
             && (info.color == ColorType::Indexed
                 || (info.color == ColorType::Grayscale && info.transparency.is_none()))
         {
-            let source_image = source.view();
             let mut accepted_score = None;
             for direct in [false, true] {
                 if direct && info.color != ColorType::Indexed {
                     break;
                 }
-                let rows = pixels
-                    .as_ref()
-                    .map(|p| packed_rows(p, info.height as usize));
-                let image = RowImage {
-                    rows: rows.as_deref().unwrap_or(source_image.rows),
-                    layout: if pixels.is_some() {
-                        PixelLayout::Packed
-                    } else {
-                        source_image.layout
-                    },
-                    color: info.color,
-                    depth: info.depth,
-                    palette: info.palette.as_deref(),
-                    transparency: info.transparency.as_deref(),
-                    ..source_image
-                };
+                let (layout, rows) = raster.rows(&source.rows);
+                let image = info.view(layout, &rows);
                 let mut baseline = accepted_score;
                 let mut best_score = baseline.unwrap_or(f64::INFINITY);
                 let mut best = None;
@@ -271,7 +278,7 @@ impl<'a> Encoder<'a> {
                             let rows = packed_rows(&candidate.pixels, info.height as usize);
                             let view = RowImage {
                                 rows: &rows,
-                                layout: PixelLayout::Packed,
+                                layout: RowLayout::Input(PixelLayout::Packed),
                                 color: candidate.color,
                                 palette: (!candidate.colors.is_empty())
                                     .then_some(candidate.colors.as_slice()),
@@ -302,13 +309,13 @@ impl<'a> Encoder<'a> {
                     info.color = candidate.color;
                     info.palette = (!candidate.colors.is_empty()).then_some(candidate.colors);
                     info.transparency = (!candidate.alpha.is_empty()).then_some(candidate.alpha);
-                    pixels = Some(candidate.pixels);
+                    raster = Raster::Pixels(candidate.pixels);
                 }
             }
         }
         Ok(Self {
             source,
-            pixels,
+            raster,
             info,
             level: options.level,
         })
@@ -362,22 +369,8 @@ impl<'a> Encoder<'a> {
         if let Some(transparency) = &self.info.transparency {
             write_chunk(out, b"tRNS", transparency)?;
         }
-        let source = self.source.view();
-        let rows;
-        let mut image = if let Some(pixels) = &self.pixels {
-            rows = packed_rows(pixels, self.info.height as usize);
-            RowImage {
-                rows: &rows,
-                layout: PixelLayout::Packed,
-                color: self.info.color,
-                depth: self.info.depth,
-                palette: self.info.palette.as_deref(),
-                ..source
-            }
-        } else {
-            source
-        };
-        image.transparency = self.info.transparency.as_deref();
+        let (layout, rows) = self.raster.rows(&self.source.rows);
+        let image = self.info.view(layout, &rows);
         let mut idat = IdatWriter {
             out,
             pending: Vec::new(),
@@ -591,7 +584,7 @@ fn lower_levels_keep_the_existing_palette_preparation() {
         let mut expected = Vec::new();
         Encoder {
             source,
-            pixels: reduced,
+            raster: reduced,
             info,
             level,
         }

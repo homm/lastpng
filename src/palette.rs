@@ -1,4 +1,6 @@
-use super::{BitDepth, ColorType, RowImage};
+#[cfg(test)]
+use super::RowImage;
+use super::{BitDepth, ColorType, FilterImage};
 
 pub(super) struct Candidate {
     pub pixels: Vec<u8>,
@@ -8,14 +10,17 @@ pub(super) struct Candidate {
 }
 
 pub(super) fn candidates(
-    image: &RowImage<'_>,
+    image: &FilterImage<'_>,
     mut visit: impl FnMut(Candidate) -> Result<(), Box<dyn std::error::Error>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let width = image.width as usize;
     if image.color == ColorType::Grayscale {
         let mut used = [false; 256];
-        for &value in image.rows.iter().copied().flatten() {
-            used[value as usize] = true;
+        let mut scratch = Vec::new();
+        for row in image.rows {
+            for &value in image.layout.pack(row, &mut scratch) {
+                used[value as usize] = true;
+            }
         }
         let mut lut = [0u8; 256];
         let mut colors = Vec::new();
@@ -26,8 +31,13 @@ pub(super) fn candidates(
             }
         }
         if colors.len() != 768 {
+            let mut pixels = Vec::with_capacity(width * image.rows.len());
+            for row in image.rows {
+                let gray = image.layout.pack(row, &mut scratch);
+                pixels.extend(gray.iter().map(|&v| lut[v as usize]));
+            }
             visit(Candidate {
-                pixels: remap_rows(image.rows, &lut),
+                pixels,
                 color: ColorType::Indexed,
                 colors,
                 alpha: Vec::new(),
@@ -129,7 +139,7 @@ pub(super) fn candidates(
     Ok(())
 }
 
-pub(super) fn expanded(image: &RowImage<'_>) -> Option<Candidate> {
+pub(super) fn expanded(image: &FilterImage<'_>) -> Option<Candidate> {
     let palette = image.palette.unwrap();
     let alpha = image.transparency.unwrap_or_default();
     let gray = palette
@@ -537,7 +547,10 @@ mod tests {
         let colors = info.palette.unwrap();
         assert_eq!(colors.len(), 768);
         assert_eq!(&colors[..3], &[200; 3]);
-        for (&index, &gray) in indexed.unwrap().iter().zip(&pixels) {
+        let crate::Raster::Pixels(indexed) = indexed else {
+            panic!("expected indexed pixels")
+        };
+        for (&index, &gray) in indexed.iter().zip(&pixels) {
             let offset = usize::from(index) * 3;
             assert_eq!(colors[offset..offset + 3], [gray; 3]);
         }

@@ -1,4 +1,4 @@
-use crate::{ColorType, RowImage};
+use crate::{ColorType, FilterImage};
 use lastpng_deflate::internals::BandProbe;
 
 #[path = "literal_lookahead.rs"]
@@ -285,7 +285,7 @@ impl Counts {
     }
 }
 
-pub(crate) fn fixed_filter(image: &RowImage<'_>) -> bool {
+pub(crate) fn fixed_filter(image: &FilterImage<'_>) -> bool {
     image.color == ColorType::Indexed
         && matches!(image.depth, crate::BitDepth::Two | crate::BitDepth::Four)
 }
@@ -336,7 +336,7 @@ impl Lookahead {
 
     fn advance<const BPP: usize, const ALPHA: usize>(
         &mut self,
-        image: &RowImage<'_>,
+        image: &FilterImage<'_>,
         end: usize,
         bpp: usize,
     ) {
@@ -344,12 +344,12 @@ impl Lookahead {
         while self.next < end {
             let y = self.next;
             let raw = image.layout.pack(image.rows[y], &mut self.packed);
-            let above = if y > 0 && image.layout == crate::PixelLayout::Packed {
+            let above = if y > 0 && image.layout.is_packed() {
                 image.rows[y - 1]
             } else {
                 &self.above
             };
-            let before_above = if y >= 2 && image.layout == crate::PixelLayout::Packed {
+            let before_above = if y >= 2 && image.layout.is_packed() {
                 image.rows[y - 2]
             } else {
                 &self.before_above
@@ -392,7 +392,7 @@ impl Lookahead {
                     next[f][10 + j] = prev[f][10 + j] + value * value;
                 }
             }
-            if image.layout != crate::PixelLayout::Packed {
+            if !image.layout.is_packed() {
                 std::mem::swap(&mut self.above, &mut self.before_above);
                 std::mem::swap(&mut self.packed, &mut self.above);
             }
@@ -462,7 +462,7 @@ pub(super) fn choose(
 }
 
 pub(crate) fn filter(
-    image: &RowImage<'_>,
+    image: &FilterImage<'_>,
     bytes: usize,
     bpp: usize,
     choose: impl FnMut(usize, usize, &Inputs) -> usize,
@@ -487,7 +487,7 @@ pub(crate) fn filter(
 }
 
 fn filter_alpha<const BPP: usize, const ALPHA: usize>(
-    image: &RowImage<'_>,
+    image: &FilterImage<'_>,
     bytes: usize,
     bpp: usize,
     mut choose: impl FnMut(usize, usize, &Inputs) -> usize,

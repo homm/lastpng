@@ -277,6 +277,7 @@ unsafe fn price_sse41<const FLAT: bool, const DENSE: bool>(
 #[inline(always)]
 fn minimum_match_cost<const AVX2: bool>(
     length: &[u32; 259],
+    first_costs: [u32; 8],
     suffix: &[u32],
     limit: usize,
     overlap: bool,
@@ -329,12 +330,12 @@ fn minimum_match_cost<const AVX2: bool>(
     }
     let mut best = [u32::MAX; 8];
     for j in 0..8 {
-        best[j] = length[3 + j] + suffix[3 + j];
+        best[j] = first_costs[j] + suffix[3 + j];
     }
-    for (a, b) in length[3..]
-        .rchunks_exact(8)
-        .zip(suffix[3..].rchunks_exact(8))
-    {
+    // The first group already covers length 3, even for exact multiples of eight.
+    let (_, a) = length[4..].as_rchunks::<8>();
+    let (_, b) = suffix[4..].as_rchunks::<8>();
+    for (a, b) in a.iter().zip(b).rev() {
         for j in 0..8 {
             best[j] = best[j].min(a[j] + b[j]);
         }
@@ -427,11 +428,23 @@ fn price_inner<const FLAT: bool, const DENSE: bool, const AVX2: bool>(
         .map(|(i, &n)| cost(n, dt, &dd, i) + u32::from(DISTANCE_EXTRA[i]) * 256)
         .collect();
     let overlap = DENSE || !FLAT;
-    let mut length_cost = [u32::MAX; 259];
+    // Keep vector loads from the entire table within one 4 KiB or 16 KiB page.
+    // Align the slice without forcing the whole stack frame to 2048-byte alignment.
+    const ALIGN: usize = 2048;
+    const WORDS: usize = ALIGN / size_of::<u32>();
+    let mut table = [u32::MAX; 259 + WORDS - 1];
+    let mut offset = table.as_ptr().align_offset(ALIGN);
+    if overlap {
+        // Place lengths 3..=10 at byte 32 of the same 2 KiB region.
+        offset = (offset + 8 - 3) % WORDS;
+    }
+    let length_cost = table[offset..].first_chunk_mut::<259>().unwrap();
     for len in 3..=258 {
         let slot = length_slot(len as u16);
         length_cost[len] = literal_cost[257 + slot] + u32::from(LENGTH_EXTRA[slot]) * 256;
     }
+    // Only byte values index this table after the length costs are built.
+    let literal_cost = &literal_cost[..256];
     let mut costs = vec![0u32; raw.len() + 1];
     let mut chosen = vec![Match::default(); raw.len()];
     // Above 256, each group of 128 consecutive distances shares a slot.
@@ -451,6 +464,8 @@ fn price_inner<const FLAT: bool, const DENSE: bool, const AVX2: bool>(
     let extra = extra.map(|m| &m[..raw.len()]);
     let alternatives =
         alternatives.map(|(a, start)| (&a.items, &a.offsets[start..=start + raw.len()]));
+    // Load after workspace allocation so these values can stay in SIMD registers.
+    let first_costs = *length_cost[3..].first_chunk::<8>().unwrap();
     let mut at = raw.len();
     while at != 0 {
         at -= 1;
@@ -514,7 +529,8 @@ fn price_inner<const FLAT: bool, const DENSE: bool, const AVX2: bool>(
             && (near.len == 0 || same(near))
             && (others.is_empty() || others.len() == 1 && same(others[0]))
         {
-            let min = minimum_match_cost::<AVX2>(&length_cost, &costs[at..], limit, overlap);
+            let min =
+                minimum_match_cost::<AVX2>(length_cost, first_costs, &costs[at..], limit, overlap);
             let cost = min + distance_bits_for(m.distance);
             if cost <= best {
                 best = cost;
@@ -548,8 +564,13 @@ fn price_inner<const FLAT: bool, const DENSE: bool, const AVX2: bool>(
                 // A reduction over independent sums can be vectorized. Keep
                 // the longest length on ties during traceback.
                 if limit != long_limit {
-                    long_minimum =
-                        minimum_match_cost::<AVX2>(&length_cost, &costs[at..], limit, overlap);
+                    long_minimum = minimum_match_cost::<AVX2>(
+                        length_cost,
+                        first_costs,
+                        &costs[at..],
+                        limit,
+                        overlap,
+                    );
                     long_limit = limit;
                 }
                 long_minimum
@@ -1613,7 +1634,13 @@ mod tests {
             limit: usize,
             overlap: bool,
         ) -> u32 {
-            minimum_match_cost::<true>(length, suffix, limit, overlap)
+            minimum_match_cost::<true>(
+                length,
+                *length[3..].first_chunk().unwrap(),
+                suffix,
+                limit,
+                overlap,
+            )
         }
         let mut state = 0x123456789abcdefu64;
         let mut random = || {
@@ -1632,15 +1659,28 @@ mod tests {
                 for value in &mut suffix {
                     *value = random() & mask;
                 }
+                let first_costs = *length[3..].first_chunk().unwrap();
                 let mut expected = u32::MAX;
                 for limit in 3..=258 {
                     expected = expected.min(length[limit] + suffix[limit]);
                     assert_eq!(
-                        minimum_match_cost::<false>(&length, &suffix[..=limit], limit, true),
+                        minimum_match_cost::<false>(
+                            &length,
+                            first_costs,
+                            &suffix[..=limit],
+                            limit,
+                            true
+                        ),
                         expected
                     );
                     assert_eq!(
-                        minimum_match_cost::<false>(&length, &suffix[..=limit], limit, false),
+                        minimum_match_cost::<false>(
+                            &length,
+                            first_costs,
+                            &suffix[..=limit],
+                            limit,
+                            false
+                        ),
                         expected
                     );
                     #[cfg(target_arch = "x86_64")]
