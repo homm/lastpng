@@ -1,97 +1,119 @@
 //! Low-latency DEFLATE for filtered scanlines, with distance-one zero runs.
-use super::Adler32;
+use super::{Adler32, bitstream};
+use std::collections::VecDeque;
 use std::io::{self, Write};
 use std::mem::MaybeUninit;
-use std::sync::LazyLock;
 
-// The pretrained tree and its serialized header come from fdeflate 0.3.7.
-// See licenses/fdeflate-LICENSE-MIT.
-// BFINAL is clear. The last byte contains five bits of the dynamic header.
-const BLOCK_HEADER: [u8; 52] = [
-    236, 192, 3, 160, 36, 89, 150, 198, 241, 255, 119, 238, 141, 200, 204, 167, 114, 75, 99, 174,
-    109, 219, 182, 109, 219, 182, 109, 219, 182, 109, 105, 140, 158, 150, 74, 175, 158, 50, 51, 34,
-    238, 249, 118, 183, 106, 122, 166, 135, 59, 107, 213, 15,
-];
-const HUFFMAN_LENGTHS: [u8; 286] = [
-    2, 3, 4, 5, 5, 6, 6, 7, 7, 7, 8, 8, 8, 8, 8, 9, 9, 9, 9, 9, 9, 9, 10, 10, 10, 10, 10, 10, 10,
-    10, 10, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12,
-    12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12,
-    12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12,
-    12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12,
-    12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12,
-    12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12,
-    12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12,
-    12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 11, 11, 11, 11, 11, 11, 11,
-    11, 11, 11, 10, 11, 10, 10, 10, 10, 10, 10, 10, 10, 10, 9, 9, 9, 9, 9, 8, 9, 8, 8, 8, 8, 8, 7,
-    7, 7, 6, 6, 6, 5, 4, 3, 12, 12, 12, 9, 9, 11, 10, 11, 11, 10, 11, 11, 11, 11, 11, 11, 12, 11,
-    12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 9,
-];
+// Sampled histograms with nonzero priors, inspired by fpnge L4.
+// https://github.com/veluca93/fpnge/blob/d7c0810f2d7029c58a054740c46ca131a6281410/fpnge.cc#L599
+struct Tree {
+    short_literals: bool,
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    ))]
+    lut: [[u8; 32]; 2],
+    runs: [u32; 259],
+    lengths: Vec<u8>,
+    codes: Vec<u16>,
+    literals: [u32; 256],
+}
 
-const CODES: [u16; 286] = {
-    let mut counts = [0u16; 13];
-    let mut i = 0;
-    while i < 286 {
-        counts[HUFFMAN_LENGTHS[i] as usize] += 1;
-        i += 1;
-    }
-    let mut next = [0u16; 13];
-    i = 1;
-    while i <= 12 {
-        next[i] = (next[i - 1] + counts[i - 1]) << 1;
-        i += 1;
-    }
-    let mut codes = [0; 286];
-    i = 0;
-    while i < 286 {
-        let n = HUFFMAN_LENGTHS[i] as usize;
-        codes[i] = next[n].reverse_bits() >> (16 - n);
-        next[n] += 1;
-        i += 1;
-    }
-    codes
-};
-
-// Each entry packs two little-endian literal codes and their total bit count.
-static PAIRS: LazyLock<[u32; 65536]> = LazyLock::new(|| {
-    let mut pairs = [0; 65536];
-    let mut i = 0;
-    while i < pairs.len() {
-        let a = i & 255;
-        let b = i >> 8;
-        pairs[i] = CODES[a] as u32
-            | ((CODES[b] as u32) << HUFFMAN_LENGTHS[a])
-            | (((HUFFMAN_LENGTHS[a] + HUFFMAN_LENGTHS[b]) as u32) << 24);
-        i += 1;
-    }
-    pairs
-});
-
-// A zero run starts with a literal. Encode the remaining 0..257 zeros
-// as literals or a single length with distance one (one zero bit).
-const ZERO_TAIL: [(u32, u8); 258] = {
-    let mut table = [(0, 0); 258];
-    let mut n = 0;
-    while n < table.len() {
-        table[n] = if n <= 4 {
-            (0, n as u8 * HUFFMAN_LENGTHS[0])
-        } else {
-            let x = n - 3;
-            let extra = x.ilog2().saturating_sub(2);
-            let symbol = if n <= 10 {
-                257 + x
+impl Tree {
+    fn new(mut sample: &[u8]) -> Self {
+        let mut counts = [1u32; 286];
+        counts[..16].copy_from_slice(&[113, 54, 28, 18, 12, 9, 7, 6, 5, 4, 3, 3, 2, 2, 2, 2]);
+        counts[240..256].copy_from_slice(&[2, 2, 2, 2, 2, 3, 3, 4, 5, 6, 7, 9, 12, 18, 29, 54]);
+        while let Some(word) = sample.first_chunk::<8>() {
+            if *word == [0; 8] {
+                let n = Bits::zero_run(sample);
+                counts[0] += 1;
+                counts[285] += ((n - 1) / 258) as u32;
+                let tail = (n - 1) % 258;
+                if tail <= 4 {
+                    counts[0] += tail as u32;
+                } else {
+                    counts[257 + bitstream::length_slot(tail as u16)] += 1;
+                }
+                sample = &sample[n..];
             } else {
-                257 + ((extra as usize + 1) << 2) + ((x >> extra) & 3)
-            };
-            let bits = HUFFMAN_LENGTHS[symbol];
-            let code = CODES[symbol] as u32 | (((x as u32) & ((1 << extra) - 1)) << bits);
-            (code, bits + extra as u8 + 1)
-        };
-        n += 1;
+                for &x in word {
+                    counts[x as usize] += 1;
+                }
+                sample = &sample[8..];
+            }
+        }
+        for &x in sample {
+            counts[x as usize] += 1;
+        }
+        let lengths = bitstream::code_lengths(&counts, 14);
+        let codes = bitstream::canonical(&lengths);
+        // Precompute length codes including extra bits as in fpnge FullHuffmanTable.
+        // https://github.com/veluca93/fpnge/blob/d7c0810f2d7029c58a054740c46ca131a6281410/fpnge.cc#L1017
+        let runs = std::array::from_fn(|i| {
+            let len = i.max(3) as u16;
+            let slot = bitstream::length_slot(len);
+            let bits = lengths[257 + slot];
+            let extra = len - bitstream::LENGTH_BASE[slot];
+            (u32::from(bits + bitstream::LENGTH_EXTRA[slot] + 1) << 24)
+                | u32::from(codes[257 + slot])
+                | (u32::from(extra) << bits)
+        });
+        let literals = std::array::from_fn(|i| (u32::from(lengths[i]) << 16) | u32::from(codes[i]));
+        Self {
+            short_literals: false,
+            #[cfg(all(
+                target_arch = "aarch64",
+                target_feature = "neon",
+                target_endian = "little"
+            ))]
+            lut: std::array::from_fn(|k| {
+                std::array::from_fn(|i| {
+                    let x = (i + 240) % 256;
+                    if k == 0 {
+                        if lengths[x] <= 7 { lengths[x] } else { 0 }
+                    } else {
+                        codes[x] as u8
+                    }
+                })
+            }),
+            runs,
+            lengths,
+            codes,
+            literals,
+        }
     }
-    table
-};
+
+    #[inline(always)]
+    fn four(&self, bytes: &[u8; 4]) -> (u64, u32) {
+        let [a, b, c, d] = bytes.map(|x| self.literals[x as usize]);
+        let lo = (a & 65535) | ((b & 65535) << (a >> 16));
+        let hi = (c & 65535) | ((d & 65535) << (c >> 16));
+        let n = (a + b) >> 16;
+        (u64::from(lo) | (u64::from(hi) << n), n + ((c + d) >> 16))
+    }
+}
+
+#[cfg(feature = "internals")]
+pub fn adaptive<W: Write>(
+    out: W,
+    short_literals: bool,
+    bands: impl Iterator<Item = (usize, Vec<u8>)>,
+) -> super::Compressor<W> {
+    let mut enc = Encoder::new(out);
+    enc.trees = bands
+        .map(|(end, bytes)| {
+            let mut tree = Tree::new(&bytes);
+            tree.short_literals = short_literals;
+            (end, tree)
+        })
+        .collect();
+    super::Compressor(super::Engine::Ultrafast(enc))
+}
 
 struct Bits<'a> {
+    tree: &'a Tree,
     dst: &'a mut [MaybeUninit<u8>],
     position: usize,
     pending: u64,
@@ -100,56 +122,162 @@ struct Bits<'a> {
 impl Bits<'_> {
     // Keep the hot loop independent of the output writer so the literal
     // and zero-run paths can be compiled together inside this crate.
-    fn encode(&mut self, mut input: &[u8]) {
-        let pairs = LazyLock::force(&PAIRS);
-        // Four zeros already encode as four literals. Only longer runs
-        // need a scan, and the last four bytes can always use symbol().
-        while input.len() >= 5 {
-            let word = u32::from_le_bytes(input[..4].try_into().unwrap());
-            if word | u32::from(input[4]) == 0 {
-                let mut n = 5;
-                while n + 32 <= input.len() && input[n..n + 32] == [0; 32] {
-                    n += 32;
+    #[inline(never)]
+    fn encode<const FAST: bool>(&mut self, mut input: &[u8]) {
+        let tree = self.tree;
+        #[cfg(all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little"
+        ))]
+        use std::arch::aarch64::*;
+        // Short residual lookup inspired by fpnge:
+        // https://github.com/veluca93/fpnge/blob/d7c0810f2d7029c58a054740c46ca131a6281410/fpnge.cc#L2945
+        // SAFETY: Both tables contain exactly 32 bytes.
+        #[cfg(all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little"
+        ))]
+        let [sizes, low] = tree
+            .lut
+            .each_ref()
+            .map(|a| unsafe { vld1q_u8_x2(a.as_ptr()) });
+        while let Some(bytes) = input.first_chunk::<8>() {
+            if *bytes == [0; 8] {
+                let n = Self::zero_run(input);
+                let len = (n - 1).min(258);
+                let first = tree.runs[len];
+                let zero = tree.literals[0];
+                self.put(
+                    u64::from(zero & 65535) | (u64::from(first & 0xffffff) << (zero >> 16)),
+                    (zero >> 16) + (first >> 24),
+                );
+                let mut left = n - 1 - len;
+                let full = tree.runs[258];
+                let value = u64::from(full & 0xffffff);
+                let size = full >> 24;
+                while left >= 516 {
+                    self.put(value | (value << size), size * 2);
+                    left -= 516;
                 }
-                while n + 8 <= input.len() && input[n..n + 8] == [0; 8] {
-                    n += 8;
+                if left >= 258 {
+                    self.put(value, size);
+                    left -= 258;
                 }
-                if let Some(word) = input[n..].first_chunk() {
-                    n += u64::from_le_bytes(*word).trailing_zeros() as usize / 8;
-                } else {
-                    while n < input.len() && input[n] == 0 {
-                        n += 1;
-                    }
+                if left > 4 {
+                    let entry = tree.runs[left];
+                    self.put(u64::from(entry & 0xffffff), entry >> 24);
+                    left = 0;
                 }
-                self.zeros(n);
+                for _ in 0..left {
+                    self.symbol(0);
+                }
                 input = &input[n..];
-                continue;
-            }
-            let (a, n) = Self::literal_codes(pairs, word);
-            input = &input[4..];
-            if let Some(next) = input.first_chunk() {
-                let next = u32::from_le_bytes(*next);
-                if next != 0 {
-                    let (b, m) = Self::literal_codes(pairs, next);
-                    self.put_pair(a, n, b, m);
-                    input = &input[4..];
+            } else {
+                #[cfg(all(
+                    target_arch = "aarch64",
+                    target_feature = "neon",
+                    target_endian = "little"
+                ))]
+                if FAST && input.len() >= 16 && input[8..16] != [0; 8] {
+                    // SAFETY: Both eight-byte groups are present. TBL returns zero
+                    // outside [-16, 15], and long codes have zero length in the table.
+                    // USHL uses the low byte of each lane for the shift count.
+                    unsafe {
+                        let idx = vaddq_u8(vld1q_u8(input.as_ptr()), vdupq_n_u8(16));
+                        let lens = vqtbl2q_u8(sizes, idx);
+                        if vminvq_u8(lens) != 0 {
+                            let x = vreinterpretq_u16_u8(vqtbl2q_u8(low, idx));
+                            let pairs = vorrq_u16(
+                                vandq_u16(x, vdupq_n_u16(255)),
+                                vshlq_u16(vshrq_n_u16::<8>(x), vreinterpretq_s16_u8(lens)),
+                            );
+                            let lengths = vpaddlq_u8(lens);
+                            let y = vreinterpretq_u32_u16(pairs);
+                            let quads = vorrq_u32(
+                                vandq_u32(y, vdupq_n_u32(65535)),
+                                vshlq_u32(vshrq_n_u32::<16>(y), vreinterpretq_s32_u16(lengths)),
+                            );
+                            let sizes4 = vpaddlq_u16(lengths);
+                            let z = vreinterpretq_u64_u32(quads);
+                            let oct = vorrq_u64(
+                                vandq_u64(z, vdupq_n_u64(0xffffffff)),
+                                vshlq_u64(vshrq_n_u64::<32>(z), vreinterpretq_s64_u32(sizes4)),
+                            );
+                            let num = vpaddlq_u32(sizes4);
+                            self.write_pair(
+                                vgetq_lane_u64::<0>(oct),
+                                vgetq_lane_u64::<0>(num) as u32,
+                                vgetq_lane_u64::<1>(oct),
+                                vgetq_lane_u64::<1>(num) as u32,
+                            );
+                            input = &input[16..];
+                            continue;
+                        }
+                    }
+                    for g in input[..16].as_chunks::<8>().0 {
+                        let (a, n) = tree.four(g.first_chunk().unwrap());
+                        let (b, m) = tree.four(g.last_chunk().unwrap());
+                        self.write_pair(a, n, b, m);
+                    }
+                    input = &input[16..];
                     continue;
                 }
+                let (a, n) = tree.four(bytes.first_chunk().unwrap());
+                let (b, m) = tree.four(bytes.last_chunk().unwrap());
+                self.write_pair(a, n, b, m);
+                input = &input[8..];
             }
-            self.put_code(a, n, true);
         }
-        for &b in input {
-            self.symbol(b as usize);
+        for &x in input {
+            self.symbol(x as usize);
         }
+    }
+
+    #[inline(always)]
+    fn write_pair(&mut self, a: u64, n: u32, b: u64, m: u32) {
+        let used = self.position / 8;
+        let shift = self.position % 8;
+        // Each group holds four 14-bit or eight 7-bit codes at most.
+        let split = shift + n as usize;
+        let end = split + m as usize;
+        let lo = (a << shift) | (b << split);
+        let hi = b >> (64 - split);
+        let dst = &mut self.dst[used..used + 16];
+        dst[..8].copy_from_slice(&(self.pending | lo).to_le_bytes().map(MaybeUninit::new));
+        dst[8..].copy_from_slice(&hi.to_le_bytes().map(MaybeUninit::new));
+        self.position += (n + m) as usize;
+        // At least eight literals fill one byte. Only the final partial byte carries over.
+        self.pending = (if end >= 64 { hi } else { lo }) >> (end & 56);
+    }
+
+    #[inline]
+    fn zero_run(input: &[u8]) -> usize {
+        let mut n = 8;
+        const STEP: usize = if cfg!(target_arch = "aarch64") {
+            64
+        } else {
+            32
+        };
+        while n + STEP <= input.len() && input[n..n + STEP] == [0; STEP] {
+            n += STEP;
+        }
+        while n + 8 <= input.len() && input[n..n + 8] == [0; 8] {
+            n += 8;
+        }
+        if let Some(word) = input[n..].first_chunk() {
+            n += u64::from_le_bytes(*word).trailing_zeros() as usize / 8;
+        } else {
+            while n < input.len() && input[n] == 0 {
+                n += 1;
+            }
+        }
+        n
     }
 
     #[inline(always)]
     fn put(&mut self, value: u64, n: u32) {
-        self.put_code(value, n, false);
-    }
-
-    #[inline(always)]
-    fn put_code(&mut self, value: u64, n: u32, whole_byte: bool) {
         let used = self.position / 8;
         let shift = self.position % 8;
         let bits = self.pending | (value << shift);
@@ -157,7 +285,7 @@ impl Bits<'_> {
         self.position += n as usize;
         // Once a whole byte was written, the remaining bits come entirely
         // from this code. Avoid a dependency on the previous pending value.
-        self.pending = if whole_byte || n >= 8 {
+        self.pending = if n >= 8 {
             value >> (n as usize - self.position % 8)
         } else {
             bits >> ((shift + n as usize) & !7)
@@ -172,50 +300,19 @@ impl Bits<'_> {
     }
 
     fn symbol(&mut self, symbol: usize) {
-        self.put(CODES[symbol] as u64, HUFFMAN_LENGTHS[symbol] as u32);
-    }
-
-    fn zeros(&mut self, mut n: usize) {
-        let mut prefix = u32::from(HUFFMAN_LENGTHS[0]);
-        n -= 1;
-        while n >= 258 {
-            self.put(
-                u64::from(CODES[285]) << prefix,
-                prefix + u32::from(HUFFMAN_LENGTHS[285]) + 1,
-            );
-            prefix = 0;
-            n -= 258;
-        }
-        let (code, bits) = ZERO_TAIL[n];
-        self.put(u64::from(code) << prefix, prefix + u32::from(bits));
-    }
-
-    fn literal_codes(pairs: &[u32; 65536], word: u32) -> (u64, u32) {
-        let lo = pairs[word as u16 as usize];
-        let hi = pairs[(word >> 16) as usize];
-        let bits = u64::from(lo & 0xffffff) | (u64::from(hi & 0xffffff) << (lo >> 24));
-        (bits, (lo >> 24) + (hi >> 24))
-    }
-
-    fn put_pair(&mut self, a: u64, n: u32, b: u64, m: u32) {
-        // Each group of four literals uses 8..=48 bits. Both stores can
-        // use the original position, and only b can contribute pending bits.
-        let start = self.position / 8;
-        let shift = self.position % 8;
-        let split = shift + n as usize;
-        let lo = self.pending | (a << shift) | (b << split);
-        let hi = b >> (64 - split);
-        let dst = &mut self.dst[start..start + 16];
-        dst[..8].copy_from_slice(&lo.to_le_bytes().map(MaybeUninit::new));
-        dst[8..].copy_from_slice(&hi.to_le_bytes().map(MaybeUninit::new));
-        self.position += (n + m) as usize;
-        self.pending = b >> (m as usize - self.position % 8);
+        self.put(
+            self.tree.codes[symbol] as u64,
+            self.tree.lengths[symbol] as u32,
+        );
     }
 }
 
-pub const BLOCK_BYTES: usize = 8 * 1024;
+// Also sets the sample size for raw streams without PNG row samples.
+pub const BLOCK_BYTES: usize = 32 * 1024;
 
 pub(super) struct Encoder<W> {
+    trees: VecDeque<(usize, Tree)>,
+    offset: usize,
     writer: W,
     input: Vec<u8>,
     out: Vec<u8>,
@@ -229,6 +326,8 @@ pub(super) struct Encoder<W> {
 impl<W: Write> Encoder<W> {
     pub(super) fn new(writer: W) -> Self {
         Self {
+            trees: VecDeque::new(),
+            offset: 0,
             writer,
             input: Vec::new(),
             out: vec![120, 1],
@@ -244,6 +343,7 @@ impl<W: Write> Encoder<W> {
         self.out.reserve(capacity);
         let start = self.out.len();
         let mut bits = Bits {
+            tree: &self.trees[0].1,
             dst: self.out.spare_capacity_mut(),
             position: self.count as usize,
             pending: self.pending,
@@ -258,20 +358,40 @@ impl<W: Write> Encoder<W> {
 
     fn chunk(&mut self, chunk: &[u8]) -> io::Result<()> {
         self.checksum.write_slice(chunk);
-        let (before, pending, count) = (self.out.len(), self.pending, self.count);
-        if !self.compressed {
-            let (&tail, prefix) = BLOCK_HEADER.split_last().unwrap();
-            self.out.extend_from_slice(prefix);
-            self.pending = u64::from(tail);
-            self.count = 5;
+        if self
+            .trees
+            .front()
+            .is_some_and(|(end, _)| self.offset >= *end)
+        {
+            if self.compressed {
+                self.append_bits(16, |bits| bits.symbol(256));
+                self.compressed = false;
+            }
+            self.trees.pop_front();
         }
-        // Twelve bits per literal and room for a wide store.
-        self.append_bits((chunk.len() * 3).div_ceil(2) + 16, |bits| {
-            bits.encode(chunk)
+        // Raw streams have no row samples. Use the first chunk of each
+        // 2 MiB region, independent of the caller's write boundaries.
+        if self.trees.is_empty() {
+            self.offset = 0;
+            self.trees.push_back((2 << 20, Tree::new(chunk)));
+        }
+        self.offset += chunk.len();
+        let (before, pending, count) = (self.out.len(), self.pending, self.count);
+        let lengths = &self.trees[0].1.lengths;
+        let end_bits = usize::from(lengths[256]);
+        if !self.compressed {
+            bitstream::run_header(&mut self.out, &mut self.pending, &mut self.count, lengths);
+        }
+        // At most 14 bits per literal, plus room for the final wide store.
+        self.append_bits((chunk.len() * 14).div_ceil(8) + 16, |bits| {
+            if bits.tree.short_literals {
+                bits.encode::<true>(chunk)
+            } else {
+                bits.encode::<false>(chunk)
+            }
         });
 
         // Charge both alternatives for closing any compressed block they leave open.
-        let end_bits = usize::from(HUFFMAN_LENGTHS[256]);
         let compressed_bits = 8 * (self.out.len() - before) + self.count as usize + end_bits;
         let close_bits = if self.compressed { end_bits } else { 0 };
         let stored_bits =
@@ -336,15 +456,20 @@ impl<W: Write> Encoder<W> {
             let input = std::mem::take(&mut self.input);
             self.chunk(&input)?;
         }
-        let compressed = self.compressed;
-        self.append_bits(16, |bits| {
-            if compressed {
-                bits.symbol(256);
-            }
-            // A final fixed block with only the seven-bit end-of-block code.
-            bits.put(0b011, 10);
-            bits.align();
-        });
+        if self.trees.is_empty() {
+            // Empty input needs only a final fixed block.
+            self.out.extend_from_slice(&[3, 0]);
+        } else {
+            let compressed = self.compressed;
+            self.append_bits(16, |bits| {
+                if compressed {
+                    bits.symbol(256);
+                }
+                // A final fixed block with only the seven-bit end-of-block code.
+                bits.put(0b011, 10);
+                bits.align();
+            });
+        }
         self.out
             .extend_from_slice(&self.checksum.checksum().to_be_bytes());
         self.writer.write_all(&self.out)?;
@@ -355,6 +480,39 @@ impl<W: Write> Encoder<W> {
 #[cfg(test)]
 mod tests {
     use super::super::{Level, Options, compress};
+
+    #[cfg(feature = "internals")]
+    #[test]
+    fn adaptive_round_trips_unseen_literals_and_runs_across_trees() {
+        let block = super::BLOCK_BYTES;
+        let mut data = vec![0; block];
+        // Force the unseen bytes into a compressed block, even with a zero-only sample.
+        for (i, byte) in data[..256].iter_mut().enumerate() {
+            *byte = i as u8;
+        }
+        for value in 0..=255u8 {
+            data.extend_from_slice(&[value; 32]);
+        }
+        for n in (0..=521).chain(773..=780).chain(1031..=1038) {
+            data.push(7);
+            data.resize(data.len() + n, 0);
+        }
+        let samples = [
+            (block, vec![0; 16384]),
+            (2 * block, vec![0; 16384]),
+            (data.len(), vec![37; 2048]),
+        ];
+        let mut encoder = super::adaptive(Vec::new(), true, samples.into_iter());
+        for part in data.chunks(53) {
+            encoder.write(part).unwrap();
+        }
+        let output = encoder.finish().unwrap();
+        assert_eq!((output[2] >> 1) & 3, 2);
+        assert_eq!(
+            miniz_oxide::inflate::decompress_to_vec_zlib(&output).unwrap(),
+            data
+        );
+    }
 
     #[test]
     fn partial_writes_keep_one_compressed_block_regardless_of_limit() {
@@ -408,16 +566,37 @@ mod tests {
             assert!(b.tokens.iter().all(|&token| token == Token::Literal(b'a')));
         }
 
-        let stored = compress(
-            &data[2 * block..3 * block],
-            Level::Ultrafast,
-            Options::default(),
-        );
+        // Equal literal frequencies leave no room for header savings.
+        let uniform: Vec<u8> = (0..block).map(|i| i as u8).collect();
+        let stored = compress(&uniform, Level::Ultrafast, Options::default());
         assert_eq!(stored[2] & 7, 0);
         assert_eq!(
             miniz_oxide::inflate::decompress_to_vec_zlib(&stored).unwrap(),
-            &data[2 * block..3 * block]
+            uniform
         );
+    }
+
+    #[test]
+    fn direct_ultrafast_adapts_to_different_frequent_literals_across_regions() {
+        let mut data = vec![b'a'; 2 << 20];
+        data.extend_from_slice(&[b'z'; super::BLOCK_BYTES]);
+        let stream = compress(&data, Level::Ultrafast, Options::default());
+        let blocks = super::super::bitstream::tests::decode_zlib(&stream).unwrap();
+        assert_eq!(
+            blocks.iter().map(|b| b.raw_len).collect::<Vec<_>>(),
+            [2 << 20, super::BLOCK_BYTES, 0]
+        );
+        assert!(stream.len() < data.len() / 7);
+        assert_eq!(
+            miniz_oxide::inflate::decompress_to_vec_zlib(&stream).unwrap(),
+            data
+        );
+        let mut encoder =
+            super::super::Compressor::new(Vec::new(), Level::Ultrafast, Options::default());
+        for part in data.chunks(1559) {
+            encoder.write(part).unwrap();
+        }
+        assert_eq!(encoder.finish().unwrap(), stream);
     }
 
     #[test]
@@ -444,7 +623,21 @@ mod tests {
             data.resize(data.len() + n, 0);
         }
         let block = super::BLOCK_BYTES;
-        for n in [1, 2, 3, 4, block - 1, block, block + 1, data.len()] {
+        for n in [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            block - 1,
+            block,
+            block + 1,
+            data.len(),
+        ] {
             let decoded = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(
                 &compress(&data[..n], Level::Ultrafast, Options::default()),
                 n,

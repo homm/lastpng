@@ -33,6 +33,7 @@ pub mod internals {
     pub use super::checksum::adler32;
     pub use super::parse::band_probe::{BandProbe, Trial};
     pub use super::ultrafast::BLOCK_BYTES as ULTRAFAST_BLOCK_BYTES;
+    pub use super::ultrafast::adaptive;
     #[cfg(target_arch = "x86_64")]
     pub use super::x86::{Backend, backend};
 }
@@ -41,7 +42,7 @@ pub mod internals {
 /// Individual inputs may compress better at a cheaper level.
 #[derive(Clone, Copy, Debug)]
 pub enum Level {
-    /// Pretrained codes, zero runs, and stored fallback. Ignores distance hints.
+    /// Adaptive Huffman codes, zero runs, and stored fallback. Ignores distance hints.
     Ultrafast,
     /// Greedy search with one dictionary entry per hash and reusable block storage.
     Fast,
@@ -62,7 +63,7 @@ pub struct Options {
     /// Maximum uncompressed bytes per block, normally 2 MiB. Smaller blocks
     /// bound pending input and tokens but can change compression. The limit
     /// applies to each block. None allows merging up to internal arithmetic limits.
-    /// Ultrafast ignores this limit and evaluates stored fallback in 8 KiB chunks.
+    /// Ultrafast ignores this limit and evaluates stored fallback in 32 KiB chunks.
     pub max_block_bytes: Option<std::num::NonZeroUsize>,
 }
 

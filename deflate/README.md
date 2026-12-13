@@ -25,9 +25,11 @@ This setting applies to the application and its Rust dependencies. Applications 
 
 Pass up to four backward byte offsets in `Options::extra_distances`. All levels except Ultrafast consider the supplied hints. Zeros, duplicates and offsets beyond the 32 KiB window are ignored.
 
+Ultrafast builds an adaptive Huffman tree from the first 32 KiB of each 2 MiB region, or the available bytes for a shorter region. Input write boundaries do not affect this sampling.
+
 ## Internal API
 
-The optional `internals` feature exposes row compression probes (`BandProbe`, `Trial`), `adler32`, `ULTRAFAST_BLOCK_BYTES`, and x86-64 backend selection (`Backend`, `backend`). These APIs support the PNG encoder and can change or disappear in any release, including patch releases. Pin the exact version if you depend on them.
+The optional `internals` feature exposes row compression probes (`BandProbe`, `Trial`), `adler32`, `ULTRAFAST_BLOCK_BYTES`, the sampled-row encoder (`adaptive`), and x86-64 backend selection (`Backend`, `backend`). These APIs support the PNG encoder and can change or disappear in any release, including patch releases. Pin the exact version if you depend on them.
 
 ```toml
 [dependencies]
