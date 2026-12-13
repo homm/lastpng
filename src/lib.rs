@@ -905,6 +905,13 @@ fn refine_filters(
 }
 
 fn exact_scores(row: &[u8], prev: &[u8], bpp: usize) -> [u64; 5] {
+    #[cfg(target_arch = "x86_64")]
+    if row.len() >= 32 && matches!(row_ops::backend(), row_ops::Backend::Avx2) {
+        assert_eq!(row.len(), prev.len());
+        assert!(bpp <= 8);
+        // SAFETY: The backend checks AVX2 and the prefix fits in one vector.
+        return unsafe { row_ops::exact_scores_avx2(row, prev, bpp) };
+    }
     let mut total = [0; 5];
     let first = row.len().min(bpp);
     let zeros = [0; 8];
@@ -3072,7 +3079,20 @@ mod tests {
             (state >> 24) as u8
         };
         for bpp in [1usize, 2, 3, 4, 6, 8] {
-            for len in [bpp, bpp * 3, bpp + 32768, bpp + 32769] {
+            for len in [
+                bpp,
+                bpp * 3,
+                31,
+                32,
+                33,
+                63,
+                64,
+                127,
+                128,
+                129,
+                bpp + 32768,
+                bpp + 32769,
+            ] {
                 let row: Vec<_> = (0..len).map(|_| byte()).collect();
                 let prev: Vec<_> = (0..len).map(|_| byte()).collect();
                 let mut expected = [0u64; 5];

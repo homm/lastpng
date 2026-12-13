@@ -167,8 +167,13 @@ fn ultrafast_filter(
     }
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     use neon::ultrafast_scores;
-    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        all(target_arch = "aarch64", target_feature = "neon")
+    )))]
     use scalar::ultrafast_scores;
+    #[cfg(target_arch = "x86_64")]
+    use x86::ultrafast_scores;
     let totals = match mode {
         UltrafastFilters::Paeth => return 4,
         UltrafastFilters::WithoutAverage => ultrafast_scores::<false>(row, above, bpp),

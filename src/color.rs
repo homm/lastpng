@@ -1232,7 +1232,22 @@ pub(super) fn prepare(image: &RowImage<'_>, flags: &Transforms) -> (OutputInfo, 
     fn pack<const STEP: usize, const INVERT: bool>(row: &[u8], output: &mut Vec<u8>) {
         let width = row.len() / STEP;
         output.resize(width.div_ceil(8), 0);
-        for (source, dst) in row.chunks_exact(8 * STEP).zip(output.iter_mut()) {
+        #[cfg(not(target_arch = "x86_64"))]
+        let first = 0;
+        #[cfg(target_arch = "x86_64")]
+        let first = if STEP == 1
+            && width >= 64
+            && matches!(crate::row_ops::backend(), crate::row_ops::Backend::Avx2)
+        {
+            // SAFETY: The AVX2 backend is available and all samples are 0 or 255.
+            unsafe { x86::pack_bilevel::<INVERT>(row, output) }
+        } else {
+            0
+        };
+        for (source, dst) in row[first * 8 * STEP..]
+            .chunks_exact(8 * STEP)
+            .zip(output[first..].iter_mut())
+        {
             let samples = std::array::from_fn(|i| source[i * STEP]);
             let bits = u64::from_le_bytes(samples) & 0x0101_0101_0101_0101;
             *dst = (bits.wrapping_mul(0x8040_2010_0804_0201) >> 56) as u8

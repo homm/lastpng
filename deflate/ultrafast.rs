@@ -7,6 +7,8 @@ use std::mem::MaybeUninit;
 // Sampled histograms with nonzero priors, inspired by fpnge L4.
 // https://github.com/veluca93/fpnge/blob/d7c0810f2d7029c58a054740c46ca131a6281410/fpnge.cc#L599
 struct Tree {
+    #[cfg(target_arch = "x86_64")]
+    short_codes: [[u8; 16]; 4],
     short_literals: bool,
     #[cfg(all(
         target_arch = "aarch64",
@@ -62,6 +64,21 @@ impl Tree {
         });
         let literals = std::array::from_fn(|i| (u32::from(lengths[i]) << 16) | u32::from(codes[i]));
         Self {
+            // Index positive residuals by x and negative ones by !x.
+            // A zero mask sends the whole group to the full-width encoder.
+            #[cfg(target_arch = "x86_64")]
+            short_codes: std::array::from_fn(|table| {
+                std::array::from_fn(|i| {
+                    let x = if table % 2 == 0 { i } else { 255 - i };
+                    if lengths[x] > 7 {
+                        0
+                    } else if table < 2 {
+                        ((1u16 << lengths[x]) - 1) as u8
+                    } else {
+                        codes[x] as u8
+                    }
+                })
+            }),
             short_literals: false,
             #[cfg(all(
                 target_arch = "aarch64",
@@ -120,10 +137,19 @@ struct Bits<'a> {
 }
 
 impl Bits<'_> {
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,bmi2,popcnt")]
+    unsafe fn encode_avx2(&mut self, input: &[u8]) {
+        // SAFETY: This function requires AVX2, BMI2 and POPCNT.
+        unsafe { self.encode::<true>(input) };
+    }
+
     // Keep the hot loop independent of the output writer so the literal
     // and zero-run paths can be compiled together inside this crate.
-    #[inline(never)]
-    fn encode<const FAST: bool>(&mut self, mut input: &[u8]) {
+    #[cfg_attr(target_arch = "x86_64", inline(always))]
+    #[cfg_attr(not(target_arch = "x86_64"), inline(never))]
+    // SAFETY: FAST on x86_64 requires AVX2, BMI2 and POPCNT.
+    unsafe fn encode<const FAST: bool>(&mut self, mut input: &[u8]) {
         let tree = self.tree;
         #[cfg(all(
             target_arch = "aarch64",
@@ -145,6 +171,14 @@ impl Bits<'_> {
             .map(|a| unsafe { vld1q_u8_x2(a.as_ptr()) });
         while let Some(bytes) = input.first_chunk::<8>() {
             if *bytes == [0; 8] {
+                #[cfg(target_arch = "x86_64")]
+                let n = if FAST {
+                    // SAFETY: Only encode_avx2 instantiates FAST on x86.
+                    unsafe { Self::zero_run_avx2(input) }
+                } else {
+                    Self::zero_run(input)
+                };
+                #[cfg(not(target_arch = "x86_64"))]
                 let n = Self::zero_run(input);
                 let len = (n - 1).min(258);
                 let first = tree.runs[len];
@@ -224,6 +258,49 @@ impl Bits<'_> {
                     input = &input[16..];
                     continue;
                 }
+                #[cfg(target_arch = "x86_64")]
+                if FAST && input.len() >= 16 && input[8..16] != [0; 8] {
+                    use std::arch::x86_64::*;
+                    // Short residual lookup inspired by fpnge.
+                    // https://github.com/veluca93/fpnge/blob/d7c0810f2d7029c58a054740c46ca131a6281410/fpnge.cc#L2945
+                    // SAFETY: encode_avx2 checks the CPU features. Both the
+                    // input and each lookup table contain at least 16 bytes.
+                    unsafe {
+                        let x = _mm_loadu_si128(input.as_ptr().cast());
+                        // Saturating addition sets the PSHUFB zero flag for indices >= 16.
+                        let pos = _mm_adds_epu8(x, _mm_set1_epi8(112));
+                        let neg =
+                            _mm_adds_epu8(_mm_xor_si128(x, _mm_set1_epi8(-1)), _mm_set1_epi8(112));
+                        let [mp, mn, cp, cn] = tree
+                            .short_codes
+                            .each_ref()
+                            .map(|t| _mm_loadu_si128(t.as_ptr().cast()));
+                        let masks =
+                            _mm_or_si128(_mm_shuffle_epi8(mp, pos), _mm_shuffle_epi8(mn, neg));
+                        if _mm_movemask_epi8(_mm_cmpeq_epi8(masks, _mm_setzero_si128())) == 0 {
+                            let codes =
+                                _mm_or_si128(_mm_shuffle_epi8(cp, pos), _mm_shuffle_epi8(cn, neg));
+                            // PEXT concatenates up to eight 7-bit codes per word.
+                            let [a, b]: [u64; 2] = std::mem::transmute(codes);
+                            let [m, n]: [u64; 2] = std::mem::transmute(masks);
+                            self.write_pair(
+                                _pext_u64(a, m),
+                                m.count_ones(),
+                                _pext_u64(b, n),
+                                n.count_ones(),
+                            );
+                            input = &input[16..];
+                            continue;
+                        }
+                    }
+                    for group in input[..16].as_chunks::<8>().0 {
+                        let (a, n) = tree.four(group.first_chunk().unwrap());
+                        let (b, m) = tree.four(group.last_chunk().unwrap());
+                        self.write_pair(a, n, b, m);
+                    }
+                    input = &input[16..];
+                    continue;
+                }
                 let (a, n) = tree.four(bytes.first_chunk().unwrap());
                 let (b, m) = tree.four(bytes.last_chunk().unwrap());
                 self.write_pair(a, n, b, m);
@@ -250,6 +327,26 @@ impl Bits<'_> {
         self.position += (n + m) as usize;
         // At least eight literals fill one byte. Only the final partial byte carries over.
         self.pending = (if end >= 64 { hi } else { lo }) >> (end & 56);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    unsafe fn zero_run_avx2(input: &[u8]) -> usize {
+        use std::arch::x86_64::*;
+        let mut n = 8;
+        while n + 32 <= input.len() {
+            // SAFETY: The caller enables AVX2 and the entire load fits.
+            let mask = unsafe {
+                let x = _mm256_loadu_si256(input.as_ptr().add(n).cast());
+                !(_mm256_movemask_epi8(_mm256_cmpeq_epi8(x, _mm256_setzero_si256())) as u32)
+            };
+            if mask != 0 {
+                return n + mask.trailing_zeros() as usize;
+            }
+            n += 32;
+        }
+        // zero_run expects eight known zeros at the start.
+        n - 8 + Self::zero_run(&input[n - 8..])
     }
 
     #[inline]
@@ -384,10 +481,27 @@ impl<W: Write> Encoder<W> {
         }
         // At most 14 bits per literal, plus room for the final wide store.
         self.append_bits((chunk.len() * 14).div_ceil(8) + 16, |bits| {
-            if bits.tree.short_literals {
-                bits.encode::<true>(chunk)
-            } else {
-                bits.encode::<false>(chunk)
+            #[cfg(target_arch = "x86_64")]
+            {
+                if matches!(super::x86::backend(), super::x86::Backend::Avx2)
+                    && is_x86_feature_detected!("bmi2")
+                    && is_x86_feature_detected!("popcnt")
+                {
+                    // SAFETY: All features required by encode_avx2 were checked.
+                    unsafe { bits.encode_avx2(chunk) }
+                } else {
+                    // SAFETY: The portable path has no feature requirements.
+                    unsafe { bits.encode::<false>(chunk) }
+                }
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            // SAFETY: Non-x86 SIMD is selected at compile time.
+            unsafe {
+                if bits.tree.short_literals {
+                    bits.encode::<true>(chunk)
+                } else {
+                    bits.encode::<false>(chunk)
+                }
             }
         });
 
@@ -480,6 +594,53 @@ impl<W: Write> Encoder<W> {
 #[cfg(test)]
 mod tests {
     use super::super::{Level, Options, compress};
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn avx2_matches_portable_stream_at_every_initial_bit_offset() {
+        if !(is_x86_feature_detected!("avx2")
+            && is_x86_feature_detected!("bmi2")
+            && is_x86_feature_detected!("popcnt"))
+        {
+            return;
+        }
+        let short = [1, 0, 255, 2, 254, 3, 253, 4];
+        let mut input = short.repeat(2);
+        for n in [
+            0, 1, 4, 7, 8, 9, 15, 16, 31, 32, 39, 40, 41, 258, 259, 516, 777,
+        ] {
+            input
+                .extend_from_slice(&[0, 1, 255, 2, 254, 0, 1, 255, 1, 2, 3, 4, 255, 254, 253, 252]);
+            input.extend(0..=255);
+            input.resize(input.len() + n, 0);
+        }
+        let tree = super::Tree::new(&short.repeat(1024));
+        for shift in 0..8 {
+            let encode = |fast| {
+                let mut dst = vec![std::mem::MaybeUninit::new(0u8); 2 * input.len() + 16];
+                let mut bits = super::Bits {
+                    tree: &tree,
+                    dst: &mut dst,
+                    position: shift,
+                    pending: (1 << shift) - 1,
+                };
+                // SAFETY: CPU features were checked above. The buffer starts initialized.
+                unsafe {
+                    if fast {
+                        bits.encode_avx2(&input)
+                    } else {
+                        bits.encode::<false>(&input)
+                    }
+                    let bytes = bits.dst[..bits.position / 8]
+                        .iter()
+                        .map(|v| v.assume_init())
+                        .collect::<Vec<_>>();
+                    (bytes, bits.position, bits.pending)
+                }
+            };
+            assert_eq!(encode(true), encode(false), "shift={shift}");
+        }
+    }
 
     #[cfg(feature = "internals")]
     #[test]

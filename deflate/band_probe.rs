@@ -115,15 +115,21 @@ impl BandProbe {
         hints: &[usize],
         mut c: Cursor,
     ) -> Cursor {
+        let heads = self.heads.first_chunk_mut::<65536>().unwrap();
         while c.at < stop {
             let i = c.at;
             let limit = (raw.len() - i).min(BLOCK - i % BLOCK).min(258);
             let mut len = 1;
             let mut distance = 0;
             if limit >= 3 {
-                let nearest = i.wrapping_sub(self.heads[key(raw, i)] as usize);
-                for d in [nearest, 1].into_iter().chain(hints.iter().copied()) {
-                    if d == 0 || d > i.min(32768) {
+                let nearest = i.wrapping_sub(heads[key(raw, i)] as usize);
+                for j in 0..hints.len() + 2 {
+                    let d = match j {
+                        0 => nearest,
+                        1 => 1,
+                        _ => hints[j - 2],
+                    };
+                    if d == 0 || d == distance || d > i.min(32768) {
                         continue;
                     }
                     if raw[i..i + 3] != raw[i - d..i - d + 3] {
@@ -133,6 +139,9 @@ impl BandProbe {
                     if n >= 3 && (n > len || n == len && d < distance) {
                         len = n;
                         distance = d;
+                        if len == limit && distance == 1 {
+                            break;
+                        }
                     }
                 }
             }
@@ -152,14 +161,17 @@ impl BandProbe {
                 c.stats[6] += f64::from(DISTANCE_EXTRA[dist] + LENGTH_EXTRA[length]);
             }
             c.at += len;
-            for j in i..c.at.min(raw.len().saturating_sub(2)) {
+            // Match bytes repeat every distance. Keep the last occurrence of
+            // each three-byte key, including the two crossing the match end.
+            let first = i.max(c.at.saturating_sub(distance + 2));
+            for j in first..c.at.min(raw.len().saturating_sub(2)) {
                 let k = key(raw, j);
                 // Only the first write to a key replaces a pre-trial position.
-                let old = self.heads[k];
+                let old = heads[k];
                 if TRIAL && (old == u32::MAX || (old as usize) < self.saved.at) {
                     self.undo.push((k as u16, old));
                 }
-                self.heads[k] = j as u32;
+                heads[k] = j as u32;
             }
             if c.at.is_multiple_of(BLOCK) {
                 (c.bits, c.paid) = c.parts();
