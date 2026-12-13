@@ -122,7 +122,9 @@ class ImageZeroTests(unittest.TestCase):
             self.assertGreaterEqual(ns, 0)
             return self.codec.verify(os.fsencode(path), data)
         with ThreadPoolExecutor(4) as pool:
-            self.assertEqual(list(pool.map(check, paths)), [0] * len(paths))
+            times = list(pool.map(check, paths))
+            self.assertGreaterEqual(min(times), 0)
+            self.assertGreater(max(times), 0)
 
 
 if __name__ == '__main__':

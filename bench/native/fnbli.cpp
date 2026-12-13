@@ -24,6 +24,7 @@ extern "C" long long encode_native(const char* preset, const ImageView* source,
 }
 
 extern "C" long long verify_native(const ImageView* source, const unsigned char* data, size_t size) try {
+    auto start = Clock::now();
     if (!__builtin_cpu_supports("avx2") || size < 14 || size % 2) return -1;
     // Match the upstream file reader's padding and provide two-byte alignment.
     std::vector<uint16_t> encoded(size / 2 + 256);
@@ -33,6 +34,7 @@ extern "C" long long verify_native(const ImageView* source, const unsigned char*
     uint32_t height, width, crc32;
     std::unique_ptr<unsigned char[]> actual(fNBLIdecompress(
         reinterpret_cast<unsigned char*>(encoded.data()), rgb, height, width, crc32));
+    auto ns = elapsed(start);
     if (!actual || width != source->width || height != source->height) return -1;
     for (size_t pixel = 0; pixel < size_t(width) * height; ++pixel) {
         const auto* expected = source->pixels.data + pixel * 4;
@@ -42,7 +44,7 @@ extern "C" long long verify_native(const ImageView* source, const unsigned char*
             if (expected[channel] != value[rgb ? channel : 0]) return -1;
         }
     }
-    return 0;
+    return ns;
 } catch (const std::exception&) {
     return -1;
 }

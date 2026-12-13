@@ -2,7 +2,7 @@
 import argparse
 from copy import copy
 
-ENCODER_NAMES = {'lastpng': 'LastPNG', 'imagezero': 'ImageZero', 'fnbli': 'fNBLI', 'png-zlib': 'libpng+zlib', 'png-ng': 'libpng+zlib-ng', 'spng-ng': 'libspng+zlib-ng', 'spng-miniz': 'libspng+miniz', 'oxipng': 'OxiPNG', 'oxipng-zopfli': 'OxiPNG+Zopfli', 'optipng': 'OptiPNG', 'zopflipng': 'ZopfliPNG'}
+ENCODER_NAMES = {'lastpng': 'LastPNG', 'imagezero': 'ImageZero', 'fnbli': 'fNBLI', 'png-zlib': 'libpng+zlib', 'png-ng': 'libpng+zlib-ng', 'spng-ng': 'spng+zlib-ng', 'spng-miniz': 'spng+miniz', 'oxipng': 'OxiPNG', 'oxipng-zopfli': 'OxiPNG+Zopfli', 'optipng': 'OptiPNG', 'zopflipng': 'ZopfliPNG', 'wll': 'webp:wll'}
 
 PRESETS = {
     "png-zlib": tuple(map(str, range(1, 10))),
@@ -23,9 +23,11 @@ PRESETS = {
     "qoi": ("default",),
     "optipng": tuple(map(str, range(1, 8))),
     "fpng": ("default", "slower"),
+    "fpnge": ("1", "2", "3", "4", "5"),
+    "wll": ("fast", "default"),
 }
-NON_PNG = ("imagezero", "fnbli", "webp", "avif-aom", "jxl", "jixel", "qoi")
-DEFAULT_ENCODERS = tuple(encoder for encoder in PRESETS if encoder not in (*NON_PNG, "fpng"))
+NON_PNG = ("imagezero", "fnbli", "webp", "avif-aom", "jxl", "jixel", "qoi", "wll")
+DEFAULT_ENCODERS = tuple(encoder for encoder in PRESETS if encoder not in (*NON_PNG, "fpng", "fpnge"))
 DEFAULT_PRESETS = {
     **PRESETS,
     "zopflipng": (),

@@ -12,13 +12,13 @@ sudo apt-get install -y build-essential cmake curl pkg-config python3 python3-ve
     liblcms2-dev
 git submodule update --init corpus
 uv sync --project bench --locked
-bash bench/build/build.sh
+./bench/build.sh
 uv run --project bench bench/benchmark.py /tmp/lastpng-linux.sqlite \
     --encoder lastpng png-zlib png-ng spng-miniz spng-ng rust-png oxipng oxipng-zopfli:all \
-    optipng zopflipng:all fpng imagezero fnbli webp avif-aom jxl jixel qoi
+    optipng zopflipng:all fpng fpnge imagezero fnbli webp wll avif-aom jxl jixel qoi
 ```
 
-The build includes fNBLI on Linux x86_64; running it requires AVX2. On other architectures, omit `fnbli` from the benchmark command. Check existing `bench/full-amd64.sqlite` or `bench/full-arm64.sqlite` results with `--list` before measuring. Use a separate database for new results.
+On x86_64, the build includes [fpnge](https://github.com/veluca93/fpnge) (requires SSE4.1). Omit `fpnge` on ARM. The build includes fNBLI on Linux x86_64; running it requires AVX2. On other architectures, omit `fnbli` from the benchmark command. Check existing `bench/full-amd64.sqlite` or `bench/full-arm64.sqlite` results with `--list` before measuring. Use a separate database for new results.
 
 **Linux amd64 with Docker:** use a native amd64 host for timings. Docker mounts the checkout.
 
@@ -33,14 +33,14 @@ python benchmark.py /work/bench-linux.sqlite
 **macOS arm64:**
 
 ```sh
-brew install cmake zlib webp jpeg-xl uv
+brew install cmake webp jpeg-xl uv
 git submodule update --init corpus
 uv sync --project bench --locked
-bash bench/build/build.sh
+./bench/build.sh
 uv run --project bench bench/benchmark.py bench/full-arm64.sqlite
 ```
 
-Rebuild after moving the checkout.
+Rebuild after moving the checkout. Run `bash bench/build/build-png.sh` before the first standalone `make -C bench build`. This builds both libpng and libspng variants and two shared libraries from source. The Rust benchmark, png-ng and spng-ng share zlib-ng 2.3.3. The png-zlib and OptiPNG adapters share zlib 1.4. For Docker, rebuild the image to pick up native changes.
 
 Benchmarks use `corpus/main.jsonl` by default. Select a manifest explicitly with `--manifest corpus/main.jsonl` or `--manifest corpus/subset.jsonl` (paths are relative to the current directory). Image paths inside either manifest remain relative to the corpus directory. `--corpus` and `--corpus-id` still select an external corpus and its immutable identifier.
 
@@ -60,6 +60,7 @@ python benchmark.py fnbli-amd64.sqlite --encoder fnbli
 | png-zlib / png-ng | 1–9 | libpng with zlib / zlib-ng; adaptive filters |
 | spng-miniz / spng-ng | 1–9; explicit 0 | libspng 0.7.4 with miniz 3.1.2 / zlib-ng 2.3.3; default filter selection |
 | rust-png | fastest, fast, 1–5, balanced, 7–8, high | balanced = 6; high = 9 |
+| fpnge | 1–5 | x86_64 with SSE4.1. Grayscale, grayscale-alpha, RGB and RGBA at 8 or 16 bits. |
 | fpng | default, slower | fpng 1.0.6; RGB/RGBA8 after lossless input expansion; dimensions ≤2²⁴, pixels ≤2³²−1 |
 | oxipng | 0–2; explicit 3–6 | libdeflate; hidden-color optimization enabled |
 | oxipng-zopfli | explicit 0–6 | OxiPNG with Zopfli (15 iterations); hidden-color optimization enabled |
@@ -68,12 +69,13 @@ python benchmark.py fnbli-amd64.sqlite --encoder fnbli
 | imagezero | default | Opaque RGB/RGBA8 only; dimensions ≤16,384 |
 | fnbli | default | Linux amd64 with AVX2; opaque RGB/Gray8; dimensions ≤32,000 |
 | webp | 0–8; explicit 9 | Lossless `cwebp -z N`; dimensions ≤16,383 |
+| wll | fast, default | [NovelAI wll](https://github.com/NovelAI/wll) lossless WebP, verified and timed with the same libwebp decoder as `webp`. Dimensions ≤16,384 |
 | avif-aom | 7–9; explicit 0–6 | Lossless AOM; 0 slowest. RGB/GBR identity in 8-bit 4:4:4, monochrome for grayscale; dimensions ≤65,536 |
 | jxl | 1–7; explicit 8–11 | Lossless JPEG XL; higher effort is slower; supports 16-bit samples |
 | jixel | fast, medium; explicit medium-slow, slow, extra-slow | jixel 0.5.14 lossless JPEG XL; one thread; supports 16-bit samples; verified with libjxl |
 | qoi | default | Fewer than 400 million pixels |
 
-fpng is excluded from the default encoder selection in benchmarks and plots. Select it with `--encoder fpng`; `all` also includes it.
+fpng and fpnge are excluded from the default encoder selection in benchmarks and plots. Select them by name or with `all`.
 
 Filter images with `--min-pixels` and `--max-pixels`: both are inclusive bounds on width times height. The minimum defaults to zero; there is no upper bound by default. Input conversion and eligibility follow the policy below.
 
@@ -95,9 +97,11 @@ L1–4 use 4 workers; L5–6 use 8 workers. `DB=PATH` passes an explicit databas
 
 Rust `png` decodes all inputs. Lossless conversion is allowed when the target codec has tools for that kind of image.
 
-- PNG encoders except fpng receive original rows and metadata. ZopfliPNG receives original PNG bytes and decodes them inside its API.
+- PNG encoders except fpng and fpnge receive original rows and metadata. ZopfliPNG receives original PNG bytes and decodes them inside its API.
+- fpnge expands palettes, low-depth grayscale and `tRNS` before timing. It preserves 16-bit samples and may remove opaque alpha. Rust `png` verifies the output.
 - fpng expands grayscale, palettes and `tRNS` to RGB/RGBA8 outside the timer; Adam7 inputs are decoded before timing. Opaque alpha may be removed. All 16-bit sources are unsupported. Output is noninterlaced RGB/RGBA8, verified with Rust `png`.
 - WebP and QOI expand grayscale and palettes to RGB/RGBA, using their color-correlation and indexing tools.
+- wll receives RGBA8 expanded before timing.
 - AVIF and JPEG XL retain grayscale and expand palettes, using monochrome and palette coding tools. AVIF expands low-depth grayscale to 8 bits. JPEG XL retains its depth.
 - jixel retains grayscale and 16-bit samples; low-depth grayscale is expanded to 8 bits. Palettes and `tRNS` are expanded. Its 16-bit byte-order conversion is included in encoding time.
 - WebP, QOI, AVIF and JPEG XL expand `tRNS` to alpha.
@@ -122,13 +126,23 @@ Use `--table` to show a Markdown table with `Encoder`, `Preset`, `time, s` and `
 uv run --project bench bench/benchmark.py bench/full-arm64.sqlite --table --encoder all
 ```
 
-Timing includes encoder setup, internal transformations, compression and output allocation. Input reading, preparation and verification are excluded; **ZopfliPNG also times PNG decoding**. Every attempt is pixel-verified: dimensions and alpha must match; RGB must match at nonzero alpha for PNG and WebP, everywhere for other formats.
+When decode timings are available, `--table` adds `decode, s` and `decode, MPx/s` (total shared pixels divided by total decode time). A dash means the series lacks timings for some or all shared files. Existing results remain usable. Resume skips completed files, so use a new database to measure missing timings.
 
-All workers warm up for 0.5 seconds using the CPU control workload. Once all workers finish warming up, they start a separate one-second measurement together. Only the measurement is recorded. Immediately after submitting the last encoding batch, the benchmark queues one more one-second control task per worker without another warmup. Free threads can run several samples while other threads finish encoding. Neither phase counts toward encoding time. Each lz-v1 iteration scans the same 128 KiB synthetic input, looking up matches in a 32 KiB window and counting literals and match lengths.
+Encoding time includes encoder setup, internal transformations, compression and output allocation. Input reading, preparation and verification are excluded; **ZopfliPNG also times PNG decoding**. Every attempt is pixel-verified: dimensions and alpha must match; RGB must match at nonzero alpha for PNG and WebP, everywhere for other formats.
+
+Each image is encoded once per encoder and preset. Comparisons use wall time from `measurements.encode_ns`. To check reproducibility, run independent passes with separate databases. Older runs may contain the fastest of two attempts below 100 ms. Check `measurements.attempts` before comparing those results with single-pass timings.
+
+`measurements.encode_cpu_ns` records the encoding thread's CPU time for LastPNG, rust-png, OxiPNG and OxiPNG-Zopfli. Older measurements and other adapters leave this column null. CPU clock reads surround the wall timer. The intervals differ slightly, so CPU time can exceed wall time on short encodes. Use it for diagnostics only.
+
+`measurements.decode_ns` records the in-memory output decode during verification. It includes decoder setup and output allocation, excluding reference loading and pixel comparison. All PNG outputs use Rust `png` with expansion to RGBA. Other formats use their verification decoders, with RGB for ImageZero, RGB or grayscale for fNBLI and RGBA for the rest. Rebuild native adapters to collect these timings.
+
+Runs using only the four Rust PNG adapters, including `make iteration`, use a shared Rust queue. Python shuffles paths with a fixed seed and keeps each image's tasks together. Rust workers claim batches with an atomic counter. Worker assignment and completion order can vary.
+
+After the encode and verification timers stop, each Rust worker uses zlib-ng to inflate the IDAT chunks as one stream and compress the row filter bytes at level 5. The worker releases the PNG before sending the record to Python over an unbounded channel. Python writes the results to SQLite. Runs including external adapters use the Python thread pool, where each worker also extracts metadata before returning its record. Both paths store zlib streams in `filters_zcompressed`. Compare the decompressed filter bytes across implementations.
+
+All workers warm up for 0.5 seconds using the CPU control workload. Once all workers finish warming up, they start a separate one-second measurement together. Only the measurement is recorded. Each Rust worker takes one final sample when it runs out of jobs. The Python pool queues one final sample per worker after submitting the last batch. Both paths allow final samples to overlap with the last encodes. Neither phase counts toward encoding time. Each lz-v1 iteration scans the same 128 KiB synthetic input, looking up matches in a 32 KiB window and counting literals and match lengths.
 
 `--list` shows mean iterations per second per sample and the change from start to end. Compare runs with the same workload, CPU, build settings and worker count. Encoding times are never rescaled. SQLite table `cpu_samples` stores iterations and elapsed_ns per series, run_ns, phase and worker (OS thread ID, not a pinned core). Presets measured together share the same samples. Resuming adds a run; overwriting replaces that series' samples. An interrupted run can have only start samples.
-
-Encoding is measured twice only when the first attempt takes less than 100 ms. The fastest verified attempt supplies both time and size.
 
 Rerun to resume: completed/unsupported files are skipped, failures and interrupted measurements retried. A series is `(corpus, platform, architecture, encoder, preset)`. Pending series require matching CPU, workers and timing boundary; conflicts suggest flags. Version changes only warn. Omitted flags use defaults. Completed series bypass checks; the corpus is assumed immutable.
 

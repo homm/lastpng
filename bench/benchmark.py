@@ -1,6 +1,6 @@
 """Benchmark image encoders on the PNG corpus manifest."""
 import argparse
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import fcntl
 import json
@@ -40,9 +40,9 @@ SERIES_SCHEMA = """CREATE TABLE benchmark_series(
     UNIQUE(corpus,os,arch,encoder,preset))"""
 MEASUREMENTS_SCHEMA = """CREATE TABLE measurements(
     path TEXT NOT NULL, series_id INTEGER NOT NULL REFERENCES benchmark_series(id),
-    attempts INTEGER, status TEXT, error TEXT, encode_ns INTEGER,
+    attempts INTEGER, status TEXT, error TEXT, encode_ns INTEGER, decode_ns INTEGER,
     png_bytes INTEGER, idat_bytes INTEGER, color INTEGER, depth INTEGER, adam7 INTEGER,
-    filters_zcompressed BLOB, PRIMARY KEY(path,series_id))"""
+    filters_zcompressed BLOB, encode_cpu_ns INTEGER, PRIMARY KEY(path,series_id))"""
 
 
 class UnsupportedInput(ValueError):
@@ -100,6 +100,7 @@ class NativeAdapter:
         self.ffi = ffi
         self.rust = rust
         self.library = library
+        self.decoder = ffi.dlopen(str(BIN / f"webp.{LIB_EXT}")) if name == "wll" else library
         self.name = name
 
     def encode(self, preset, source):
@@ -145,7 +146,7 @@ class NativeAdapter:
         reference = ffi.gc(reference, self.rust.free_reference)
         image = ffi.new("ImageView *")
         self.rust.reference_image(reference, image)
-        result = self.library.verify_native(image, ffi.from_buffer(data), len(data))
+        result = self.decoder.verify_native(image, ffi.from_buffer(data), len(data))
         ffi.release(reference)
         return result
 
@@ -230,8 +231,7 @@ def queue_cpu(pool, native, workers, *, startup):
     return [pool.submit(sample) for _ in range(workers)]
 
 
-def record_cpu(db, futures, series_ids, run_ns, phase):
-    samples = [future.result() for future in futures]
+def record_cpu(db, samples, series_ids, run_ns, phase):
     with db:
         # Earlier databases allowed only one sample per thread and phase.
         migrate = any(col[1] == "worker" and col[5] for col in db.execute("PRAGMA table_info(cpu_samples)"))
@@ -324,7 +324,7 @@ def list_series(db, database, external_corpus=None, manifest=None):
 def print_table(database, selectors):
     from plot import load_comparison
 
-    comparison = load_comparison(database, selectors or [])
+    comparison = load_comparison(database, selectors or [], decode=True)
     points = sorted(comparison.points, key=lambda point: point.megabytes, reverse=True)
     with sqlite3.connect(database.resolve().as_uri() + '?mode=ro', uri=True) as db:
         counts = {(encoder, preset): count for encoder, preset, count in db.execute('''
@@ -332,10 +332,18 @@ def print_table(database, selectors):
             JOIN benchmark_series s ON s.id=m.series_id WHERE m.status='ok'
             GROUP BY s.encoder,s.preset''')}
     show_ok = len({counts[point.encoder, point.preset] for point in points}) > 1
-    table = [['Encoder', 'Preset', 'time, s', 'size, MB'] + (['ok'] if show_ok else [])]
+    show_decode = any(point.decode_seconds is not None for point in points)
+    table = [['Encoder', 'Preset', 'time, s', 'size, MB']
+             + (['decode, s', 'decode, MPx/s'] if show_decode else []) + (['ok'] if show_ok else [])]
     for point in points:
         row = [ENCODER_NAMES.get(point.encoder, point.encoder), point.preset]
-        for value, digits in ((point.seconds, 3), (point.megabytes, 4)):
+        values = [(point.seconds, 3), (point.megabytes, 4)]
+        if show_decode:
+            values.extend([(point.decode_seconds, 3), (point.decode_mpx_per_second, 3)])
+        for value, digits in values:
+            if value is None:
+                row.append('-')
+                continue
             decimals = max(0, digits - 1 - math.floor(math.log10(value)))
             row.append(f'{value:.{decimals}f}')
         if show_ok:
@@ -387,9 +395,14 @@ def print_startup_series(encoders, paths, complete_keys, db, corpus):
 
 
 def migrate_series(db):
-    if db.execute("SELECT 1 FROM sqlite_master WHERE name='benchmark_series'").fetchone():
+    current = db.execute("SELECT 1 FROM sqlite_master WHERE name='benchmark_series'").fetchone()
+    if not current:
+        saved = read_series(db)
+    for column in ("decode_ns", "encode_cpu_ns"):
+        if not db.execute("SELECT 1 FROM pragma_table_info('measurements') WHERE name=?", (column,)).fetchone():
+            db.execute(f"ALTER TABLE measurements ADD COLUMN {column} INTEGER")
+    if current:
         return
-    saved = read_series(db)
     migrate_filters(db)
     migrate_attempts(db)
     with db:
@@ -400,8 +413,8 @@ def migrate_series(db):
         db.execute("ALTER TABLE measurements RENAME TO old_measurements")
         db.execute(MEASUREMENTS_SCHEMA)
         db.execute("""INSERT INTO measurements
-            SELECT m.path,s.id,m.attempts,m.status,m.error,m.encode_ns,
-                m.png_bytes,m.idat_bytes,m.color,m.depth,m.adam7,m.filters_zcompressed
+            SELECT m.path,s.id,m.attempts,m.status,m.error,m.encode_ns,m.decode_ns,
+                m.png_bytes,m.idat_bytes,m.color,m.depth,m.adam7,m.filters_zcompressed,m.encode_cpu_ns
             FROM old_measurements m CROSS JOIN run r
             JOIN benchmark_series s ON s.corpus=r.corpus
                 AND s.os=CASE WHEN r.os LIKE 'Linux %' THEN 'linux' ELSE 'darwin' END AND s.arch=r.arch
@@ -547,65 +560,56 @@ def repack_idat(data):
     return b"".join(output)
 
 
-def run_one(job, verify_output, encode_image, stopped):
-    path, encoder, preset, attempts = job
+def run_one(job, verify_output, encode_image):
+    path, encoder, preset = job
     source = os.fsencode(CORPUS / path)
-    best = None
-    error = None
-    for attempt in range(1, attempts + 1):
-        if stopped():
-            return None
-        encode_ns = None
-        try:
-            encode_ns, data = encode_image(encoder, preset, source)
-            if verify_output(encoder, source, data) < 0:
-                raise ValueError("image decode or pixel verification failed")
-            if best is None or encode_ns < best[0]:
-                best = (encode_ns, data)
-        except UnsupportedInput as exc:
-            return (*job[:3], 0, "unsupported", str(exc), *([None] * 7))
-        except (ValueError, OSError, zlib.error, struct.error) as exc:
-            error = str(exc)
-        if encode_ns is None or encode_ns >= 100_000_000:
-            break
-    if best is not None:
-        return (*job[:3], attempt, "ok", None, *best)
-    return (*job[:3], attempt, "error", error, *([None] * 7))
+    try:
+        encode_ns, cpu_ns, data = encode_image(encoder, preset, source)
+        decode_ns = verify_output(encoder, source, data)
+        if decode_ns < 0:
+            raise ValueError("image decode or pixel verification failed")
+        return (*job, 1, "ok", None, encode_ns, decode_ns or None, cpu_ns, data)
+    except UnsupportedInput as exc:
+        return (*job, 0, "unsupported", str(exc), *([None] * 9))
+    except (ValueError, OSError, zlib.error, struct.error) as exc:
+        return (*job, 1, "error", str(exc), *([None] * 9))
 
 
 def record_linkage(db, ffi, encoders):
     build = BIN.parent
+    backends = {"png-zlib": build / f"zlib/lib/libz-stock.{LIB_EXT}",
+                "png-ng": build / f"ng/lib/libz-bench.{LIB_EXT}"}
     db.execute("""CREATE TABLE IF NOT EXISTS linkage(
         encoder TEXT PRIMARY KEY, libpng TEXT, backend TEXT, load_commands TEXT, dyld_trace TEXT)""")
     if LINUX:
         loaded = {line.split()[-1] for line in Path("/proc/self/maps").read_text().splitlines()}
-        for name in ("png-zlib", "png-ng"):
+        for name, backend in backends.items():
             if name not in encoders:
                 continue
             png = build / name / "lib/libpng16.a"
-            backend = build / name.removeprefix("png-") / "lib/libz.a"
             adapter = BIN / f"{name}.so"
             link_map = (BIN / f"{name}.map").read_text().splitlines()
-            if str(adapter) not in loaded or not all(
-                    any(line.startswith(f"{archive}(") for line in link_map) for archive in (png, backend)):
-                raise RuntimeError(f"Missing loaded adapter or archive members for {adapter}")
-            members = [line for line in link_map if line.startswith((f"{png}(", f"{backend}("))]
+            members = [line for line in link_map if line.startswith(f"{png}(")]
+            links = [line for line in link_map if line == f"LOAD {backend}"]
+            backend = backend.resolve()
+            if str(backend) not in loaded:
+                raise RuntimeError(f"Missing loaded dependency: {backend}")
+            if str(adapter) not in loaded or not members or not links:
+                raise RuntimeError(f"Missing loaded adapter or link map entries for {adapter}")
             db.execute("INSERT OR REPLACE INTO linkage VALUES (?,?,?,?,?)",
-                       (name, str(png), str(backend), "\n".join(members), str(adapter)))
+                       (name, str(png), str(backend), "\n".join(members + links), str(adapter)))
         db.commit()
         return
     ffi.cdef("uint32_t _dyld_image_count(void); const char *_dyld_get_image_name(uint32_t);")
     dyld = ffi.dlopen(None)
     loaded = {Path(ffi.string(dyld._dyld_get_image_name(i)).decode()).resolve()
               for i in range(dyld._dyld_image_count())}
-    for name in ("png-zlib", "png-ng"):
+    for name, backend in backends.items():
         if name not in encoders:
             continue
-        prefix = (Path(subprocess.check_output(["brew", "--prefix", "zlib"], text=True).strip())
-                  if name == "png-zlib" else build / "ng")
         adapter = build / "bin" / f"{name}.dylib"
         png = (build / name / "lib/libpng16.dylib").resolve()
-        backend = (prefix / "lib/libz.dylib").resolve()
+        backend = backend.resolve()
         commands = []
         for library, dependency in ((adapter, png), (png, backend)):
             listing = subprocess.check_output(["otool", "-L", library], text=True)
@@ -617,6 +621,89 @@ def record_linkage(db, ffi, encoders):
         db.execute("INSERT OR REPLACE INTO linkage VALUES (?,?,?,?,?)",
                    (name, str(png), str(backend), "".join(commands), "\n".join(map(str, sorted(loaded)))))
     db.commit()
+
+
+def rust_measurements(ffi, rust, batches, workers, stopped, control):
+    ffi.cdef("""
+        typedef struct { const char *source, *encoder, *preset; _Bool first; } Job;
+        typedef struct {
+            size_t index;
+            int64_t encode_ns, cpu_ns, decode_ns;
+            size_t png_bytes, idat_bytes;
+            uint8_t color, depth, adam7;
+            unsigned char *data;
+            size_t size;
+            uint64_t worker;
+            CpuSample sample;
+        } Message;
+        void *start_queue(const Job *, size_t, size_t);
+        int next_measurement(void *, _Bool, Message *);
+        void free_queue(void *);
+    """)
+    jobs = [job for batch in batches for job in batch]
+    strings = {}
+    def cstring(value):
+        if value not in strings:
+            strings[value] = ffi.new("char[]", os.fsencode(value))
+        return strings[value]
+    inputs = ffi.new("Job[]", [(cstring(CORPUS / path), cstring(encoder), cstring(preset), i == 0)
+                               for batch in batches for i, (path, encoder, preset) in enumerate(batch)])
+    message = ffi.new("Message *")
+    samples = {2: [], 3: []}
+    run = rust.start_queue(inputs, len(jobs), workers)
+    try:
+        received = 0
+        while True:
+            status = rust.next_measurement(run, bool(stopped()), message)
+            if status == 0:
+                break
+            if status == 1:
+                yield None
+                continue
+            if status in samples:
+                samples[status].append((message.worker, message.sample.iterations, message.sample.elapsed_ns))
+                if len(samples[status]) == workers and not stopped():
+                    control("start" if status == 2 else "end", samples[status])
+                continue
+            job = jobs[message.index]
+            received += 1
+            try:
+                data = bytes(ffi.buffer(message.data, message.size))
+            finally:
+                rust.free_png(message.data, message.size)
+            if status < 0:
+                yield (*job, 1, "error", data.decode(errors="replace"), *([None] * 9))
+            else:
+                yield (*job, 1, "ok", None, message.encode_ns, message.decode_ns, message.cpu_ns,
+                       message.png_bytes, message.idat_bytes, message.color, message.depth, message.adam7, data)
+        if not stopped() and received != len(jobs):
+            raise RuntimeError(f"Rust workers returned {received} of {len(jobs)} results")
+    finally:
+        rust.free_queue(run)
+
+
+def adapter_measurements(rust, batches, workers, stopped, control, run_batch):
+    with ThreadPoolExecutor(workers) as pool:
+        samples = queue_cpu(pool, rust, workers, startup=True)
+        control("start", [future.result() for future in samples])
+        pending = iter(batches)
+        futures = set()
+        job = next(pending, None)
+        while job is not None or futures:
+            while not stopped() and job is not None and len(futures) < workers:
+                futures.add(pool.submit(run_batch, job))
+                job = next(pending, None)
+                if job is None:
+                    tail = queue_cpu(pool, rust, workers, startup=False)
+            if not futures:
+                break
+            done, futures = wait(futures, timeout=0.25, return_when=FIRST_COMPLETED)
+            if not done:
+                yield None
+            for future in done:
+                yield from future.result()
+        if not stopped():
+            control("end", [future.result() for future in tail])
 
 
 def main():
@@ -693,7 +780,7 @@ def main():
     manifest = args.manifest if args.manifest is not None else CORPUS / "main.jsonl"
     rows = [json.loads(line) for line in manifest.read_text().splitlines()]
     native = {e: ffi.dlopen(str(BIN / f"{'jxl' if e == 'jixel' else e}.{LIB_EXT}"))
-              for e in encoders if e in ("png-zlib", "png-ng", "spng-miniz", "spng-ng", "zopflipng", "fpng", *NON_PNG)}
+              for e in encoders if e in ("png-zlib", "png-ng", "spng-miniz", "spng-ng", "zopflipng", "fpng", "fpnge", *NON_PNG)}
     adapters = {e: NativeAdapter(ffi, rust, library, e) for e, library in native.items()}
     if "optipng" in encoders:
         instances = [ffi.dlopen(str(BIN / f"optipng-{i + 1}.{LIB_EXT}")) for i in range(args.workers)]
@@ -703,14 +790,15 @@ def main():
     ffi.cdef("const char *encoder_version(const char *);")
     worker = threading.local()
     rust_encoders = ("rust-png", "oxipng", "oxipng-zopfli", "lastpng")
-    ffi.cdef("""long long encode_png_bytes(const char *, const char *, const char *,
+    ffi.cdef("""long long last_encode_cpu_ns(void);
+                long long encode_png_bytes(const char *, const char *, const char *,
                 unsigned char **, size_t *, char *, size_t);
                 long long prepare_png(const char *, void **, char *, size_t);
                 void free_source(void *);
                 long long encode_prepared_png(const char *, const char *, void *, unsigned char **, size_t *, char *, size_t);
                 _Bool inflate_idat(const unsigned char *, size_t, unsigned char *, size_t);""")
     def inflate(idat, length):
-        if len(worker.scratch) < length:
+        if not hasattr(worker, "scratch") or len(worker.scratch) < length:
             worker.scratch = bytearray(length)
         raw = memoryview(worker.scratch)[:length]
         if not rust.inflate_idat(ffi.from_buffer(idat), len(idat), ffi.from_buffer(raw), length):
@@ -729,7 +817,7 @@ def main():
                 ns = worker.optipng.encode_optipng(preset.encode(), os.fsencode(repaired), os.fsencode(dest))
             if ns < 0:
                 raise ValueError("optipng encoding failed")
-            return ns, dest.read_bytes()
+            return ns, None, dest.read_bytes()
         if encoder in rust_encoders:
             error = ffi.new("char[1501]")
             output = ffi.new("unsigned char **")
@@ -747,19 +835,20 @@ def main():
                 raise ValueError(ffi.string(error).decode(errors="replace"))
             length = size[0]
             owned = ffi.gc(output[0], lambda data: rust.free_png(data, length))
-            return ns, ffi.buffer(owned, length)
-        return adapters[encoder].encode(preset, source)
+            return ns, rust.last_encode_cpu_ns(), ffi.buffer(owned, length)
+        ns, data = adapters[encoder].encode(preset, source)
+        return ns, None, data
     if LINUX:
         cpu = next((line.partition(":")[2].strip() for line in Path("/proc/cpuinfo").read_text().splitlines()
                     if line.startswith("model name")), platform.machine())
     else:
         cpu = subprocess.check_output(["sysctl","-n","machdep.cpu.brand_string"], text=True).strip()
     environment = dict(corpus=args.corpus_id or "corpus-v1", os=platform.system().lower(), arch=platform.machine(), cpu=cpu,
-                       workers=args.workers, repeats=2, repeat_max_mb=None,
+                       workers=args.workers, repeats=1, repeat_max_mb=None,
                        rustc=subprocess.check_output(["rustc","-V"], text=True).strip())
     profiles = [(e, ffi.string((native[e] if e in native and e != 'jixel' else rust).encoder_version(e.encode())).decode(),
                  {"optipng": "file-to-file", "zopflipng": "png-memory-to-png", "imagezero": "pixels-to-iz", "fnbli": "pixels-to-fnbli",
-                  "webp": "pixels-to-webp", "avif-aom": "pixels-to-avif",
+                  "webp": "pixels-to-webp", "wll": "pixels-to-webp", "avif-aom": "pixels-to-avif",
                   "jxl": "pixels-to-jxl", "jixel": "pixels-to-jxl", "qoi": "pixels-to-qoi"}.get(e, "pixels-to-png"))
                 for e in encoders]
     selected = [dict(environment, encoder=e, preset=p, version=v, boundary=b)
@@ -804,7 +893,7 @@ def main():
                 if key in complete_keys:
                     complete += 1
                 else:
-                    jobs.append((*key, 2))
+                    jobs.append(key)
     print_startup_series(encoders, {r["path"] for r in selected_rows}, complete_keys, db, environment['corpus'])
     print(f"{len(jobs)} pending measurements", flush=True)
     stopped = 0
@@ -816,84 +905,82 @@ def main():
     errors = 0
     unsupported = 0
     written = 0
-    pending = iter(measurement_batches(jobs))
+    batches = measurement_batches(jobs)
     def run_batch(batch):
-        first = batch[0]
-        fast = (first[1] == "lastpng" and first[2] in ("1", "2")) or (first[1] == "rust-png" and first[2] in ("fastest", "fast"))
-        worker.shared = len(batch) > 1 or (fast and first[3] > 1)
+        worker.shared = len(batch) > 1
         worker.source = worker.reference = ffi.NULL
         results = []
         try:
             for job in batch:
                 if stopped:
                     break
-                result = run_one(job, verify_output, encode_image, lambda: stopped)
-                if result is not None:
-                    results.append(result)
+                result = run_one(job, verify_output, encode_image)
+                if result[4] == "ok":
+                    try:
+                        if result[1] in NON_PNG:
+                            result = (*result[:9], len(result[9]), *([None] * 5))
+                        else:
+                            metadata = structure(result[9], inflate)
+                            result = (*result[:9], *metadata[:-1], zlib_ng.compress(metadata[-1], 5))
+                    except (ValueError, OSError, zlib.error, struct.error) as exc:
+                        result = (*result[:4], "error", str(exc), *([None] * 9))
+                    finally:
+                        if hasattr(worker, "scratch") and len(worker.scratch) > 2_000_000:
+                            worker.scratch = bytearray()
+                results.append(result)
             return results
         finally:
             if worker.source != ffi.NULL:
                 rust.free_source(worker.source)
             if worker.reference != ffi.NULL:
                 rust.free_reference(worker.reference)
-    worker.scratch = bytearray()
+    run_ns = time_ns()
+    start_rate = None
+    def control(phase, samples):
+        nonlocal start_rate
+        rate = record_cpu(db, samples, series_ids.values(), run_ns, phase)
+        if phase == "start":
+            start_rate = rate
+        else:
+            tqdm.write(f"CPU throughput change: {rate/start_rate-1:+.2%}")
+
+    if not jobs:
+        results = nullcontext(())
+    elif all(encoder in rust_encoders for encoder in encoders):
+        results = closing(rust_measurements(ffi, rust, batches, args.workers, lambda: stopped, control))
+    else:
+        results = closing(adapter_measurements(rust, batches, args.workers, lambda: stopped, control, run_batch))
     with ((TemporaryDirectory(prefix="lastpng-optipng-") if "optipng" in encoders else nullcontext()) as tmp,
-          ThreadPoolExecutor(args.workers) as pool,
+          results as stream,
           tqdm(total=complete + len(jobs), initial=complete, unit="obs",
                desc="Measurements", smoothing=0.03) as progress):
-        if jobs:
-            run_ns = time_ns()
-            start_samples = queue_cpu(pool, rust, args.workers, startup=True)
-            start_rate = record_cpu(db, start_samples, series_ids.values(), run_ns, "start")
-        tail_samples = []
-        job = next(pending, None)
-        futures = set()
         buffered = []
         deadline = 0
-        while True:
-            while not stopped and job is not None and len(futures) < args.workers:
-                futures.add(pool.submit(run_batch, job))
-                job = next(pending, None)
-                if job is None:
-                    tail_samples = queue_cpu(pool, rust, args.workers, startup=False)
-            timeout = max(0, deadline - monotonic()) if buffered else None
-            done, futures = wait(futures, timeout=timeout, return_when=FIRST_COMPLETED)
-            for future in done:
-                for result in future.result():
-                    if result[4] == "ok" and len(result) == 8:
-                        try:
-                            if result[1] in NON_PNG:
-                                result = (*result[:7], len(result[7]), *([None] * 5))
-                            else:
-                                metadata = structure(result[7], inflate)
-                                result = (*result[:7], *metadata[:-1], zlib_ng.compress(metadata[-1], 5))
-                        except (ValueError, OSError, zlib.error, struct.error) as exc:
-                            result = (*result[:4], "error", str(exc), *([None] * 7))
-                        finally:
-                            if len(worker.scratch) > 2_000_000:
-                                worker.scratch = bytearray()
-                    if not buffered:
-                        deadline = monotonic() + 0.25
-                    buffered.append(result)
-                    if result[4] == "unsupported":
-                        unsupported += 1
-                    elif result[4] != "ok":
-                        errors += 1
-                        progress.write(str(result[:6]))
-            if buffered and (len(buffered) >= 32 or monotonic() >= deadline or not futures):
-                with db:
-                    db.executemany("""INSERT OR REPLACE INTO measurements(
-                        path,series_id,attempts,status,error,encode_ns,png_bytes,idat_bytes,
-                        color,depth,adam7,filters_zcompressed) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
-                                   ((result[0], series_ids[result[1:3]], *result[3:]) for result in buffered))
-                written += len(buffered)
-                progress.update(len(buffered))
-                buffered.clear()
-            if not done and not futures:
-                break
-        if tail_samples and not stopped:
-            end_rate = record_cpu(db, tail_samples, series_ids.values(), run_ns, "end")
-            progress.write(f"CPU throughput change: {end_rate/start_rate-1:+.2%}")
+        def flush():
+            nonlocal written
+            with db:
+                db.executemany("""INSERT OR REPLACE INTO measurements(
+                    path,series_id,attempts,status,error,encode_ns,decode_ns,encode_cpu_ns,png_bytes,idat_bytes,
+                    color,depth,adam7,filters_zcompressed) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                               ((r[0], series_ids[r[1:3]], *r[3:]) for r in buffered))
+            written += len(buffered)
+            progress.update(len(buffered))
+            buffered.clear()
+
+        for result in stream:
+            if result is not None:
+                if not buffered:
+                    deadline = monotonic() + 0.25
+                buffered.append(result)
+                if result[4] == "unsupported":
+                    unsupported += 1
+                elif result[4] != "ok":
+                    errors += 1
+                    progress.write(str(result[:6]))
+            if buffered and (len(buffered) >= 32 or monotonic() >= deadline):
+                flush()
+        if buffered:
+            flush()
     db.close()
     lockfile.close()
     summary = f"{len(rows)} images, {written} measurements written, {errors} errors"

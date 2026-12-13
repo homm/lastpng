@@ -89,6 +89,7 @@ extern "C" long long encode_native(const char* preset, const ImageView* source,
 extern "C" void free_native(void* owner) { delete static_cast<Bytes*>(owner); }
 
 extern "C" long long verify_native(const ImageView* source, const unsigned char* data, size_t size) try {
+    auto start = Clock::now();
     auto context = std::unique_ptr<heif_context, decltype(&heif_context_free)>(heif_context_alloc(), heif_context_free);
     check_heif(heif_context_read_from_memory_without_copy(context.get(), data, size, nullptr));
     heif_image_handle* raw_handle = nullptr;
@@ -102,13 +103,14 @@ extern "C" long long verify_native(const ImageView* source, const unsigned char*
     heif_image* raw_image = nullptr;
     check_heif(heif_decode_image(handle.get(), &raw_image, heif_colorspace_RGB, heif_chroma_interleaved_RGBA, options.get()));
     auto image = std::unique_ptr<heif_image, decltype(&heif_image_release)>(raw_image, heif_image_release);
+    auto ns = elapsed(start);
     if (heif_image_get_width(image.get(), heif_channel_interleaved) != source->width ||
         heif_image_get_height(image.get(), heif_channel_interleaved) != source->height) return -1;
     int stride;
     const auto* actual = heif_image_get_plane_readonly(image.get(), heif_channel_interleaved, &stride);
     for (unsigned y = 0; y < source->height; ++y)
         if (std::memcmp(actual + size_t(y) * stride, source->pixels.data + size_t(y) * source->width * 4, source->width * 4)) return -1;
-    return 0;
+    return ns;
 } catch (const std::exception&) {
     return -1;
 }

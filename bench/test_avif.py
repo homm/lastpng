@@ -45,7 +45,7 @@ class AvifTests(unittest.TestCase):
                         self.assertEqual(matrix, 0)  # RGB/GBR identity
                         av1_offset = encoded.index(b'av1C')
                         self.assertEqual(encoded[av1_offset + 6] & 0x40, 0)  # 8-bit samples
-                        self.assertEqual(codec.verify(source, data), 0)
+                        self.assertGreater(codec.verify(source, data), 0)
                         self.assertLess(codec.verify(changed, data), 0)
                         self.assertLess(codec.verify(different_shape, data), 0)
             unsupported = png('unsupported.png', bytes([0, 1]) + bytes(14), depth=16)

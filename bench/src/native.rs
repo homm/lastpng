@@ -50,7 +50,7 @@ fn normalize(image: &mut Prepared, encoder: &str) -> bool {
     if encoder == "imagezero" && !matches!(image.source_color, ColorType::Rgb | ColorType::Rgba) {
         return false;
     }
-    if !matches!(encoder, "jxl" | "jixel") && image.frame.bit_depth == BitDepth::Sixteen {
+    if !matches!(encoder, "jxl" | "jixel" | "fpnge") && image.frame.bit_depth == BitDepth::Sixteen {
         return false;
     }
     let sample = if image.frame.bit_depth == BitDepth::Sixteen {
@@ -151,7 +151,13 @@ pub unsafe extern "C" fn prepare_native_source(
                 png::Transformations::EXPAND
             };
             let mut image = crate::decode(&encoded, transformations)?;
-            if !normalize(&mut image, encoder) {
+            if encoder == "wll" {
+                if image.frame.bit_depth != png::BitDepth::Eight {
+                    return Ok(-2);
+                }
+                image.raw = crate::verify::rgba(&image.frame, image.raw)?.pixels;
+                image.frame.color_type = png::ColorType::Rgba;
+            } else if !normalize(&mut image, encoder) {
                 return Ok(-2);
             }
             let source = Box::new(NativeSource {

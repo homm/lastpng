@@ -34,6 +34,7 @@ extern "C" long long encode_native(const char*, const ImageView* source,
 }
 
 extern "C" long long verify_native(const ImageView* source, const unsigned char* data, size_t size) try {
+    auto start = Clock::now();
     if (size < 4) return -1;
     unsigned width = source->width, height = source->height;
     IZ::Image<> image;
@@ -42,11 +43,12 @@ extern "C" long long verify_native(const ImageView* source, const unsigned char*
     Bytes actual(size_t(width) * height * 3);
     image.setData(actual.data());
     IZ::decodeImage(image, data);
+    auto ns = elapsed(start);
     for (size_t pixel = 0; pixel < size_t(width) * height; ++pixel) {
         const auto* expected = source->pixels.data + pixel * 4;
         if (expected[3] != 255 || std::memcmp(actual.data() + pixel * 3, expected, 3)) return -1;
     }
-    return 0;
+    return ns;
 } catch (const std::exception&) {
     return -1;
 }

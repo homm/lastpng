@@ -46,6 +46,7 @@ extern "C" long long encode_native(const char* preset, const ImageView* source,
 }
 
 extern "C" long long verify_native(const ImageView* source, const unsigned char* data, size_t size) try {
+    auto start = Clock::now();
     const auto& image = *source;
     WebPBitstreamFeatures features;
     if (WebPGetFeatures(data, size, &features) != VP8_STATUS_OK ||
@@ -53,12 +54,13 @@ extern "C" long long verify_native(const ImageView* source, const unsigned char*
         features.height != int(image.height)) return -1;
     Bytes actual(image.pixels.size);
     if (!WebPDecodeRGBAInto(data, size, actual.data(), actual.size(), image.width * 4)) return -1;
+    auto ns = elapsed(start);
     for (size_t offset = 0; offset < actual.size(); offset += 4) {
         const auto* expected = image.pixels.data + offset;
         const auto* pixel = actual.data() + offset;
         if (pixel[3] != expected[3] || (expected[3] && std::memcmp(pixel, expected, 3))) return -1;
     }
-    return 0;
+    return ns;
 } catch (const std::exception&) {
     return -1;
 }

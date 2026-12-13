@@ -30,12 +30,14 @@ extern "C" long long encode_native(const char* preset, const ImageView* image,
 }
 
 extern "C" long long verify_native(const ImageView* image, const unsigned char* data, size_t size) try {
+    auto start = Clock::now();
     const auto& source = *image;
     if (size > INT32_MAX) return -1;
     qoi_desc desc;
     std::unique_ptr<void, decltype(&std::free)> actual(qoi_decode(data, int(size), &desc, 4), std::free);
+    auto ns = elapsed(start);
     if (!actual || desc.width != source.width || desc.height != source.height) return -1;
-    return std::memcmp(actual.get(), source.pixels.data, source.pixels.size) == 0 ? 0 : -1;
+    return std::memcmp(actual.get(), source.pixels.data, source.pixels.size) == 0 ? ns : -1;
 } catch (const std::exception&) {
     return -1;
 }

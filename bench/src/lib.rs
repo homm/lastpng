@@ -1,6 +1,6 @@
 use std::{
     error::Error,
-    ffi::{CStr, OsStr, c_char},
+    ffi::{CStr, OsStr, c_char, c_int, c_uint, c_ulong, c_void},
     fs,
     io::Cursor,
     os::unix::ffi::OsStrExt,
@@ -11,6 +11,7 @@ use std::{
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 mod native;
+mod queue;
 mod verify;
 
 #[repr(C)]
@@ -73,18 +74,18 @@ pub extern "C" fn measure_cpu(seconds: f64) -> CpuSample {
     }
 }
 
-// Preserve the wire representation of tRNS, including 16-bit keys for low-depth inputs.
-fn chunk<'a>(mut png: &'a [u8], name: &[u8; 4]) -> Option<&'a [u8]> {
-    png = png.get(8..)?;
-    while png.len() >= 12 {
-        let n = u32::from_be_bytes(png[..4].try_into().ok()?) as usize;
-        let data = png.get(8..8 + n)?;
-        if &png[4..8] == name {
-            return Some(data);
+fn chunks<'a>(png: &'a [u8], name: &'static [u8; 4]) -> impl Iterator<Item = &'a [u8]> {
+    let mut png = png.get(8..).unwrap_or_default();
+    std::iter::from_fn(move || {
+        loop {
+            let n = u32::from_be_bytes(*png.first_chunk()?) as usize;
+            let chunk = png.get(..n + 12)?;
+            png = &png[chunk.len()..];
+            if &chunk[4..8] == name {
+                return Some(&chunk[8..8 + n]);
+            }
         }
-        png = png.get(n + 12..)?;
-    }
-    None
+    })
 }
 
 pub struct Prepared {
@@ -115,11 +116,39 @@ fn decode(input: &[u8], transformations: png::Transformations) -> Result<Prepare
     Ok(Prepared {
         frame,
         raw,
-        palette: chunk(input, b"PLTE").map(<[u8]>::to_vec),
-        trns: chunk(input, b"tRNS").map(<[u8]>::to_vec),
+        palette: chunks(input, b"PLTE").next().map(<[u8]>::to_vec),
+        // Preserve the wire representation of tRNS, including 16-bit keys for low-depth inputs.
+        trns: chunks(input, b"tRNS").next().map(<[u8]>::to_vec),
         source_color,
         source_depth,
     })
+}
+
+thread_local! {
+    static ENCODE_CPU_NS: std::cell::Cell<i64> = const { std::cell::Cell::new(-1) };
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn last_encode_cpu_ns() -> i64 {
+    ENCODE_CPU_NS.get()
+}
+
+fn thread_cpu_ns() -> Result<i64> {
+    let mut time = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: time is a writable timespec for the duration of the call.
+    if unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(time.tv_sec * 1_000_000_000 + time.tv_nsec)
+}
+
+fn finish_encode(start: Instant, cpu_start: i64) -> Result<i64> {
+    let elapsed = start.elapsed();
+    ENCODE_CPU_NS.set(thread_cpu_ns()? - cpu_start);
+    Ok(elapsed.as_nanos().try_into()?)
 }
 
 fn encode(encoder: &str, preset: &str, image: &mut Prepared) -> Result<(i64, Vec<u8>)> {
@@ -130,6 +159,7 @@ fn encode(encoder: &str, preset: &str, image: &mut Prepared) -> Result<(i64, Vec
     let trns = image.trns.as_deref();
     let output;
     let elapsed;
+    let cpu_start;
     match encoder {
         "lastpng" => {
             let level = match preset {
@@ -141,6 +171,7 @@ fn encode(encoder: &str, preset: &str, image: &mut Prepared) -> Result<(i64, Vec
                 "6" => lastpng::Level::MaxEffort,
                 _ => return Err("unknown LastPNG level".into()),
             };
+            cpu_start = thread_cpu_ns()?;
             let start = Instant::now();
             let mut png = Vec::new();
             lastpng::Encoder::from_buffer(
@@ -158,9 +189,10 @@ fn encode(encoder: &str, preset: &str, image: &mut Prepared) -> Result<(i64, Vec
             )?
             .write_png(&mut png)?;
             output = png;
-            elapsed = start.elapsed();
+            elapsed = finish_encode(start, cpu_start)?;
         }
         "rust-png" => {
+            cpu_start = thread_cpu_ns()?;
             let start = Instant::now();
             let mut buf = Vec::new();
             let mut enc = png::Encoder::new(&mut buf, w, h);
@@ -185,7 +217,7 @@ fn encode(encoder: &str, preset: &str, image: &mut Prepared) -> Result<(i64, Vec
             let mut writer = enc.write_header()?;
             writer.write_image_data(raw)?;
             writer.finish()?;
-            elapsed = start.elapsed();
+            elapsed = finish_encode(start, cpu_start)?;
             output = buf;
         }
         "oxipng" | "oxipng-zopfli" => {
@@ -195,6 +227,7 @@ fn encode(encoder: &str, preset: &str, image: &mut Prepared) -> Result<(i64, Vec
                 opts.deflater = oxipng::Deflater::Zopfli(oxipng::ZopfliOptions::default());
             }
             let depth = oxipng::BitDepth::try_from(frame.bit_depth as u8)?;
+            cpu_start = thread_cpu_ns()?;
             let start = Instant::now();
             let key = |bytes: &[u8], at| u16::from_be_bytes([bytes[at], bytes[at + 1]]);
             let color = match frame.color_type {
@@ -225,11 +258,11 @@ fn encode(encoder: &str, preset: &str, image: &mut Prepared) -> Result<(i64, Vec
             };
             output = oxipng::RawImage::new(w, h, color, depth, std::mem::take(&mut image.raw))?
                 .create_optimized_png(&opts)?;
-            elapsed = start.elapsed();
+            elapsed = finish_encode(start, cpu_start)?;
         }
         _ => return Err("unknown encoder".into()),
     }
-    Ok((elapsed.as_nanos().try_into()?, output))
+    Ok((elapsed, output))
 }
 
 // All public C calls that can fail use the same error convention.
@@ -387,6 +420,109 @@ pub unsafe extern "C" fn free_png(data: *mut u8, size: usize) {
     }
 }
 
+// z_stream from zlib-ng's public zlib.h with ZLIB_COMPAT enabled.
+#[repr(C)]
+#[derive(Default)]
+struct ZStream {
+    next_in: *const u8,
+    avail_in: u32,
+    total_in: c_ulong,
+    next_out: *mut u8,
+    avail_out: u32,
+    total_out: c_ulong,
+    msg: *const c_char,
+    state: *mut c_void,
+    zalloc: Option<unsafe extern "C" fn(*mut c_void, c_uint, c_uint) -> *mut c_void>,
+    zfree: Option<unsafe extern "C" fn(*mut c_void, *mut c_void)>,
+    opaque: *mut c_void,
+    data_type: c_int,
+    adler: c_ulong,
+    reserved: c_ulong,
+}
+
+unsafe extern "C" {
+    #[link_name = "bench_zlibVersion"]
+    fn zlibVersion() -> *const c_char;
+    #[link_name = "bench_inflateInit_"]
+    fn inflateInit_(stream: *mut ZStream, version: *const c_char, size: c_int) -> c_int;
+    #[link_name = "bench_inflate"]
+    fn inflate(stream: *mut ZStream, flush: c_int) -> c_int;
+    #[link_name = "bench_inflateEnd"]
+    fn inflateEnd(stream: *mut ZStream) -> c_int;
+    #[link_name = "bench_compressBound"]
+    fn compressBound(len: libc::c_ulong) -> libc::c_ulong;
+    #[link_name = "bench_compress2"]
+    fn compress2(
+        dst: *mut u8,
+        size: *mut libc::c_ulong,
+        src: *const u8,
+        len: libc::c_ulong,
+        level: libc::c_int,
+    ) -> libc::c_int;
+}
+
+fn inflate_parts<'a>(parts: impl IntoIterator<Item = &'a [u8]>, output: &mut [u8]) -> bool {
+    const Z_OK: c_int = 0;
+    const Z_STREAM_END: c_int = 1;
+    const Z_NO_FLUSH: c_int = 0;
+
+    let Ok(available) = u32::try_from(output.len()) else {
+        return false;
+    };
+    let mut stream = ZStream::default();
+    // SAFETY: The default stream requests zlib's allocators. Its address stays
+    // fixed until inflateEnd, and inflateInit_ checks the stream size.
+    if unsafe { inflateInit_(&mut stream, zlibVersion(), size_of::<ZStream>() as c_int) } != Z_OK {
+        return false;
+    }
+    stream.next_out = output.as_mut_ptr();
+    stream.avail_out = available;
+    let mut overflow = 0u8;
+    let mut status = Z_OK;
+    for part in parts {
+        if part.is_empty() || status == Z_STREAM_END {
+            continue;
+        }
+        let Ok(size) = u32::try_from(part.len()) else {
+            break;
+        };
+        stream.next_in = part.as_ptr();
+        stream.avail_in = size;
+        // The checksum may start in a new IDAT after the last output byte.
+        if stream.avail_out == 0 {
+            stream.next_out = &raw mut overflow;
+            stream.avail_out = 1;
+        }
+        // SAFETY: Input and output pointers cover the advertised byte counts.
+        // Both buffers and the overflow byte remain live throughout inflation.
+        status = unsafe { inflate(&mut stream, Z_NO_FLUSH) };
+        if status == Z_STREAM_END {
+            continue;
+        }
+        if status != Z_OK || stream.avail_in != 0 || stream.total_out > available.into() {
+            break;
+        }
+    }
+    // SAFETY: Every successfully initialized stream is released once.
+    unsafe { inflateEnd(&mut stream) };
+    status == Z_STREAM_END && stream.total_out == available.into()
+}
+
+fn compress_filters(filters: &[u8]) -> Result<Vec<u8>> {
+    let len = filters.len() as libc::c_ulong;
+    // SAFETY: compressBound takes only the input length. Both slices remain valid
+    // for compress2, which writes at most the supplied destination size.
+    unsafe {
+        let mut size = compressBound(len);
+        let mut compressed = vec![0; size as usize];
+        if compress2(compressed.as_mut_ptr(), &mut size, filters.as_ptr(), len, 5) != 0 {
+            return Err("zlib-ng filter compression failed".into());
+        }
+        compressed.truncate(size as usize);
+        Ok(compressed)
+    }
+}
+
 // The destination has the exact filtered byte count implied by IHDR and Adam7.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn inflate_idat(
@@ -396,12 +532,8 @@ pub unsafe extern "C" fn inflate_idat(
     len: usize,
 ) -> bool {
     unsafe {
-        miniz_oxide::inflate::decompress_slice_iter_to_slice(
-            std::slice::from_raw_parts_mut(dst, len),
-            std::iter::once(std::slice::from_raw_parts(src, size)),
-            true,
-            false,
-        ) == Ok(len)
+        let part = std::slice::from_raw_parts(src, size);
+        inflate_parts([part], std::slice::from_raw_parts_mut(dst, len))
     }
 }
 
@@ -423,6 +555,15 @@ mod tests {
                 12
             ));
             assert_eq!(&output[..12], b"Hello, zlib!");
+            for split in 0..=input.len() {
+                let parts = [&input[..split], &[], &input[split..]];
+                output.fill(0);
+                assert!(
+                    super::inflate_parts(parts, &mut output[..12]),
+                    "IDAT split at {split}"
+                );
+                assert_eq!(&output[..12], b"Hello, zlib!");
+            }
             for len in [11, 13] {
                 assert!(!inflate_idat(
                     input.as_ptr(),

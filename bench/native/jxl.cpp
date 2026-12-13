@@ -71,6 +71,7 @@ extern "C" long long encode_native(const char* preset, const ImageView* image,
 }
 
 extern "C" long long verify_native(const ImageView* image, const unsigned char* data, size_t size) try {
+    auto start = Clock::now();
     const auto& source = *image;
     std::unique_ptr<JxlDecoder, decltype(&JxlDecoderDestroy)> decoder(JxlDecoderCreate(nullptr), JxlDecoderDestroy);
     if (!decoder || JxlDecoderSubscribeEvents(decoder.get(), JXL_DEC_BASIC_INFO | JXL_DEC_FULL_IMAGE) != JXL_DEC_SUCCESS ||
@@ -86,7 +87,8 @@ extern "C" long long verify_native(const ImageView* image, const unsigned char* 
     if (JxlDecoderSetImageOutBuffer(decoder.get(), &format, actual.data(), actual.size()) != JXL_DEC_SUCCESS ||
         JxlDecoderProcessInput(decoder.get()) != JXL_DEC_FULL_IMAGE ||
         JxlDecoderProcessInput(decoder.get()) != JXL_DEC_SUCCESS) return -1;
-    return std::memcmp(actual.data(), source.pixels.data, actual.size()) == 0 ? 0 : -1;
+    auto ns = elapsed(start);
+    return std::memcmp(actual.data(), source.pixels.data, actual.size()) == 0 ? ns : -1;
 } catch (const std::exception&) {
     return -1;
 }

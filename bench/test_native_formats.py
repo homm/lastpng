@@ -46,6 +46,42 @@ class NativeFormatTests(unittest.TestCase):
             struct.pack('>I', zlib.crc32(tag + payload)) for tag, payload in chunks))
         return os.fsencode(path)
 
+    def test_rust_queue_reports_every_job_once_with_timings_and_png_metadata(self):
+        path = os.fsdecode(self.png(2, 8, bytes([1, 2, 3])))
+        jobs = [(path, 'lastpng', '1'), (path, 'lastpng', '2'), (path, 'lastpng', '4'),
+                (path, 'rust-png', 'fast'), (path, 'oxipng', '0'),
+                (path + '.missing', 'lastpng', '4')]
+        controls = {}
+        results = benchmark.rust_measurements(self.ffi, self.rust, benchmark.measurement_batches(jobs),
+                                              2, lambda: False, controls.__setitem__)
+        rows = [row for row in results if row is not None]
+        self.assertCountEqual([row[:3] for row in rows], jobs)
+        self.ffi.cdef("""long long encode_png_bytes(const char *, const char *, const char *,
+                          unsigned char **, size_t *, char *, size_t);""")
+        for row in rows:
+            if row[:3] == jobs[-1]:
+                self.assertEqual(row[3:5], (1, 'error'))
+                self.assertTrue(row[5])
+                self.assertEqual(row[6:], (None,) * 9)
+            else:
+                self.assertEqual(row[3:6], (1, 'ok', None))
+                self.assertTrue(all(t > 0 for t in row[6:9]))
+                # Compare against the independent parser used by the external adapters.
+                out = self.ffi.new("unsigned char **")
+                size = self.ffi.new("size_t *")
+                error = self.ffi.new("char[1501]")
+                ns = self.rust.encode_png_bytes(row[1].encode(), row[2].encode(), os.fsencode(row[0]),
+                                                out, size, error, self.ffi.sizeof(error))
+                self.assertGreaterEqual(ns, 0, self.ffi.string(error))
+                try:
+                    expected = benchmark.structure(bytes(self.ffi.buffer(out[0], size[0])))
+                finally:
+                    self.rust.free_png(out[0], size[0])
+                self.assertEqual((*row[9:14], zlib.decompress(row[14])), expected)
+        self.assertEqual(set(controls), {'start', 'end'})
+        for samples in controls.values():
+            self.assertEqual(len({worker for worker, _, _ in samples}), 2)
+
     def check_encoder(self, name, presets):
         adapter = benchmark.BIN / f'{"jxl" if name == "jixel" else name}.{benchmark.LIB_EXT}'
         if not adapter.exists():
@@ -53,14 +89,16 @@ class NativeFormatTests(unittest.TestCase):
         library = self.ffi.dlopen(str(adapter))
         codec = benchmark.NativeAdapter(self.ffi, self.rust, library, name)
         verify = codec.verify
-        if name == 'fpng':
+        if name in ('fpng', 'fpnge'):
             self.ffi.cdef('long long verify_png_bytes(const char*,const unsigned char*,size_t);')
-            verify = lambda source, data: min(0, self.rust.verify_png_bytes(source, self.ffi.from_buffer(data), len(data)))
+            verify = lambda source, data: self.rust.verify_png_bytes(source, self.ffi.from_buffer(data), len(data))
         rgba = bytes([11, 22, 33, 0, 254, 127, 1, 123])
         source = self.png(6, 8, rgba, width=2)
         exact16 = self.png(6, 16, b''.join(bytes([x, x]) for x in rgba), width=2)
         cases = [(source, source)]
         unsupported = []
+        if name == 'wll':
+            unsupported.append(self.png(0, 8, bytes(16385), width=16385))
         for depth, pixels, values in [
                 (1, b'\xa0', [255, 0, 255]),
                 (2, b'\x18', [0, 85, 170]),
@@ -71,7 +109,7 @@ class NativeFormatTests(unittest.TestCase):
                           self.png(6, 8, reference, width=3)))
         cases.append((self.png(0, 1, b'\x80', transparency=b'\0\x01'),
                       self.png(6, 8, bytes([255, 255, 255, 0]))))
-        if name in ('jxl', 'jixel'):
+        if name in ('jxl', 'jixel', 'fpnge'):
             cases.append((exact16, source))
         else:
             unsupported.append(exact16)
@@ -91,7 +129,7 @@ class NativeFormatTests(unittest.TestCase):
         opaque = self.png(6, 8, bytes([11, 22, 33, 255]))
         cases.append((opaque, opaque))
         inexact16 = self.png(6, 16, bytes([0, 1, 18, 52, 171, 205, 0, 0]))
-        if name in ('jxl', 'jixel'):
+        if name in ('jxl', 'jixel', 'fpnge'):
             cases.append((inexact16, inexact16))
             for color, pixels in ((0, b'\x12\x34'), (2, b'\x12\x34\xab\xcd\x00\x01'),
                                    (4, b'\x12\x34\x56\x78')):
@@ -102,17 +140,22 @@ class NativeFormatTests(unittest.TestCase):
         changed = self.png(6, 8, rgba[:4] + bytes([253]) + rgba[5:], width=2)
         different_shape = self.png(6, 8, rgba + rgba[:4], width=3)
         for preset in presets:
+            decode_times = []
             for path, reference in cases:
                 with self.subTest(encoder=name, preset=preset, path=path):
                     ns, data = codec.encode(preset, path)
                     self.assertGreaterEqual(ns, 0)
                     if name == 'qoi' and path in (source, opaque):
                         self.assertEqual(bytes(data)[12], 4 if path == source else 3)
-                    self.assertEqual(verify(reference, data), 0)
+                    decode_times.append(verify(reference, data))
+                    self.assertGreaterEqual(decode_times[-1], 0)
                     if path == source:
+                        if name == 'wll':
+                            self.assertEqual(bytes(data)[8:16], b'WEBPVP8L')
                         self.assertLess(verify(changed, data), 0)
                         self.assertLess(verify(different_shape, data), 0)
                         self.assertLess(verify(source, data[:1]), 0)
+            self.assertGreater(max(decode_times), 0)
         for path in unsupported:
             with self.assertRaises(benchmark.UnsupportedInput):
                 codec.encode(presets[0], path)
@@ -126,8 +169,14 @@ class NativeFormatTests(unittest.TestCase):
     def test_qoi_lossless_and_unsupported_samples(self):
         self.check_encoder('qoi', ('default',))
 
+    def test_wll_lossless_at_both_levels(self):
+        self.check_encoder('wll', ('fast', 'default'))
+
     def test_fpng_lossless_formats_and_unsupported_16bit_at_both_presets(self):
         self.check_encoder('fpng', ('default', 'slower'))
+
+    def test_fpnge_lossless_at_every_level(self):
+        self.check_encoder('fpnge', ('1', '2', '3', '4', '5'))
 
     def test_fpng_packed_palette_and_adam7_inputs(self):
         library = self.ffi.dlopen(str(benchmark.BIN / f'fpng.{benchmark.LIB_EXT}'))
@@ -192,7 +241,7 @@ class NativeFormatTests(unittest.TestCase):
             self.assertGreaterEqual(ns, 0)
             # The format records whether the codec used the AVX2 body path.
             self.assertEqual(struct.unpack_from('<H', data, 12)[0], int(avx2))
-            self.assertEqual(codec.verify(reference, data), 0)
+            self.assertGreaterEqual(codec.verify(reference, data), 0)
             self.assertLess(codec.verify(reference, data[:1]), 0)
         with ThreadPoolExecutor(4) as pool:
             list(pool.map(check, cases))
@@ -229,8 +278,8 @@ class NativeFormatTests(unittest.TestCase):
         for preset in map(str, range(10)):
             with self.subTest(preset=preset):
                 _, data = codec.encode(preset, source)
-                self.assertEqual(codec.verify(source, data), 0)
-                self.assertEqual(codec.verify(hidden, data), 0)
+                self.assertGreaterEqual(codec.verify(source, data), 0)
+                self.assertGreaterEqual(codec.verify(hidden, data), 0)
                 for reference in changed:
                     self.assertLess(codec.verify(reference, data), 0)
 
@@ -245,7 +294,7 @@ class NativeFormatTests(unittest.TestCase):
 
         def encode(index):
             _, data = codec.encode(str(7 + index % 2), source)
-            self.assertEqual(codec.verify(source, data), 0)
+            self.assertGreaterEqual(codec.verify(source, data), 0)
 
         with ThreadPoolExecutor(max_workers=14) as pool:
             list(pool.map(encode, range(28)))

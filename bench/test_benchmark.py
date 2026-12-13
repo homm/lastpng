@@ -82,6 +82,29 @@ class EncoderSelectionTests(unittest.TestCase):
             self.assertEqual(cells[0], ['Encoder', 'Preset', 'time, s', 'size, MB'])
             self.assertEqual(cells[2:], [['LastPNG', '2', '1.00', '0.0001500'], ['LastPNG', '1', '2.00', '0.0001000']])
 
+    def test_table_reports_decode_throughput_only_for_complete_shared_timings(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'decode.sqlite'
+            with sqlite3.connect(path) as db:
+                db.executescript('''
+                    CREATE TABLE benchmark_series(id INTEGER PRIMARY KEY,corpus,os,arch,cpu,encoder,preset);
+                    CREATE TABLE measurements(path,series_id,status,encode_ns,png_bytes,decode_ns);
+                    CREATE TABLE images(corpus,path,width,height);
+                    INSERT INTO images VALUES ('c','a',1000,1000),('c','b',2000,1000),('c','extra',1,1);
+                    INSERT INTO benchmark_series VALUES
+                        (1,'c','darwin','arm64','CPU','lastpng','1'),
+                        (2,'c','darwin','arm64','CPU','lastpng','2');
+                    INSERT INTO measurements VALUES
+                        ('a',1,'ok',1,100,5000000),('b',1,'ok',1,100,25000000),('extra',1,'ok',1,1,NULL),
+                        ('a',2,'ok',1,50,5000000),('b',2,'ok',1,50,NULL);
+                ''')
+            with patch('sys.stdout', new_callable=io.StringIO) as output:
+                benchmark.print_table(path, [])
+            cells = [[cell.strip() for cell in line.split('|')[5:7]]
+                     for line in output.getvalue().splitlines()]
+            self.assertEqual(cells[0], ['decode, s', 'decode, MPx/s'])
+            self.assertEqual(cells[2:], [['0.0300', '100'], ['-', '-']])
+
     def test_table_formats_three_significant_time_digits_and_four_size_digits(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'precision.sqlite'
@@ -151,7 +174,7 @@ class EncoderSelectionTests(unittest.TestCase):
             for run, phase in [(1, 'start'), (1, 'end'), (2, 'start')]:
                 durations.clear()
                 samples = benchmark.queue_cpu(pool, native, 2, startup=phase == 'start')
-                rate = benchmark.record_cpu(db, samples, [1, 2], run, phase)
+                rate = benchmark.record_cpu(db, [f.result() for f in samples], [1, 2], run, phase)
                 self.assertEqual(durations, [0.5, 0.5, 1, 1] if phase == 'start' else [1, 1])
                 self.assertEqual(rate, 30)
         rows = db.execute("""SELECT series_id, run_ns, phase, count(*),
@@ -176,7 +199,7 @@ class EncoderSelectionTests(unittest.TestCase):
                 for future in samples:
                     future.result(timeout=5)
                 self.assertFalse(busy.done())
-                self.assertEqual(benchmark.record_cpu(db, samples, [1], 1, 'end'), 20)
+                self.assertEqual(benchmark.record_cpu(db, [f.result() for f in samples], [1], 1, 'end'), 20)
             finally:
                 release.set()
         self.assertEqual(db.execute('SELECT count(*), count(DISTINCT worker) FROM cpu_samples').fetchone(),
@@ -270,8 +293,9 @@ class EncoderSelectionTests(unittest.TestCase):
 
     def test_defaults_exclude_slow_and_explicit_presets(self):
         self.assertEqual(benchmark.select_encoders(['fpng']), {'fpng': ('default', 'slower')})
+        self.assertEqual(benchmark.select_encoders(['fpnge']), {'fpnge': ('1', '2', '3', '4', '5')})
         self.assertEqual(benchmark.select_encoders(None),
-                         {e: p for e, p in benchmark.DEFAULT_PRESETS.items() if e not in (*benchmark.NON_PNG, 'fpng') and p})
+                         {e: p for e, p in benchmark.DEFAULT_PRESETS.items() if e not in (*benchmark.NON_PNG, 'fpng', 'fpnge') and p})
         self.assertEqual(benchmark.select_encoders(['avif-aom', 'jxl']),
                          {'avif-aom': ('7', '8', '9'), 'jxl': tuple(map(str, range(1, 8)))})
         self.assertEqual(benchmark.select_encoders(['oxipng', 'oxipng-zopfli', 'webp']),
@@ -363,7 +387,7 @@ class MeasurementTests(unittest.TestCase):
     def test_images_are_shuffled_but_every_series_uses_the_same_image_order(self):
         paths = [f'{i}.png' for i in range(10)]
         series = [('lastpng', '1'), ('lastpng', '2'), ('lastpng', '3'), ('jxl', '1'), ('jxl', '9')]
-        jobs = [(path, encoder, preset, 2) for path in paths for encoder, preset in series]
+        jobs = [(path, encoder, preset) for path in paths for encoder, preset in series]
         batches = benchmark.measurement_batches(jobs)
         ordered = [job for batch in batches for job in batch]
         image_order = list(dict.fromkeys(job[0] for job in ordered))
@@ -371,15 +395,15 @@ class MeasurementTests(unittest.TestCase):
         self.assertCountEqual(ordered, jobs)
         self.assertEqual(batches, benchmark.measurement_batches(jobs))
         for encoder, preset in series:
-            self.assertEqual([path for path, e, p, _ in ordered if (e, p) == (encoder, preset)], image_order)
+            self.assertEqual([path for path, e, p in ordered if (e, p) == (encoder, preset)], image_order)
         for path in image_order:
             indices = [i for i, job in enumerate(ordered) if job[0] == path]
             self.assertEqual(indices, list(range(indices[0], indices[-1] + 1)))
 
     def test_batches_preserve_pending_jobs_and_only_share_fast_encodes_of_one_image(self):
-        jobs = [('a.png', 'lastpng', '1', 2), ('a.png', 'lastpng', '2', 2),
-                ('a.png', 'rust-png', 'fast', 2), ('b.png', 'jxl', '9', 2),
-                ('b.png', 'lastpng', '3', 2)]
+        jobs = [('a.png', 'lastpng', '1'), ('a.png', 'lastpng', '2'),
+                ('a.png', 'rust-png', 'fast'), ('b.png', 'jxl', '9'),
+                ('b.png', 'lastpng', '3')]
         batches = benchmark.measurement_batches(jobs)
         self.assertCountEqual([job for batch in batches for job in batch], jobs)
         self.assertIn(jobs[:3], batches)
@@ -424,74 +448,52 @@ class MeasurementTests(unittest.TestCase):
         self.assertEqual([line.split() for line in output.getvalue().splitlines()],
                          [['Encoder:preset', 'OK', 'Done', 'total', 'Default'], ['lastpng:1', '0', '0', '1', '+']])
 
-    def test_only_encodes_below_100_ms_are_repeated(self):
-        for first, attempts in ((99_999_999, 2), (100_000_000, 1), (100_000_001, 1)):
-            with self.subTest(first=first):
+    def test_single_measurement_preserves_wall_cpu_decode_and_output(self):
+        for elapsed in (1, 99_999_999, 100_000_000, 100_000_001):
+            with self.subTest(elapsed=elapsed):
                 calls = []
                 def encode(*args):
                     calls.append(args)
-                    return (first, b'first') if len(calls) == 1 else (10, b'second')
-                result = benchmark.run_one(('file.png', 'lastpng', '1', 2),
-                                           lambda *args: 0, encode, lambda: False)
-                self.assertEqual(len(calls), attempts)
-                self.assertEqual(result[3], attempts)
-                self.assertEqual(result[6:], (10, b'second') if attempts == 2 else (first, b'first'))
-
-    def run_measurement(self, outcomes, stopped=lambda: False):
-        outcomes = iter(outcomes)
-        calls = 0
-
-        def encode(*args):
-            nonlocal calls
-            calls += 1
-            value = next(outcomes)
-            if isinstance(value, Exception):
-                raise value
-            return value, bytes([value, calls])
-
-        return benchmark.run_one(("file.png", "lastpng", "1", 2),
-                                 lambda encoder, source, data: 7, encode, stopped)
-
-    def test_fastest_success_supplies_time_and_output(self):
-        result = self.run_measurement([20, 10])
-        self.assertEqual(result[:7], ("file.png", "lastpng", "1", 2, "ok", None, 10))
-        self.assertEqual(result[7], bytes([10, 2]))
-
-    def test_later_failure_preserves_success_and_equal_times_keep_first(self):
-        for second in (10, ValueError("failed")):
-            with self.subTest(second=second):
-                result = self.run_measurement([10, second])
-                self.assertEqual(result[3:7], (2, "ok", None, 10))
-                self.assertEqual(result[7], bytes([10, 1]))
+                    return elapsed, 42, b'png'
+                result = benchmark.run_one(('file.png', 'lastpng', '1'), lambda *args: 7, encode)
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(result, ('file.png', 'lastpng', '1', 1, 'ok', None,
+                                          elapsed, 7, 42, b'png'))
 
     def test_encoding_failure_without_a_timing_is_not_repeated(self):
-        result = self.run_measurement([ValueError("one")])
+        calls = []
+        def encode(*args):
+            calls.append(args)
+            raise ValueError("one")
+        result = benchmark.run_one(("file.png", "lastpng", "1"), lambda *args: 0, encode)
+        self.assertEqual(len(calls), 1)
         self.assertEqual(result[3:6], (1, "error", "one"))
-        self.assertEqual(result[6:], (None,) * 7)
+        self.assertEqual(result[6:], (None,) * 9)
 
-    def test_interruption_discards_partial_measurement(self):
-        checks = iter([False, True])
-        self.assertIsNone(self.run_measurement([10], lambda: next(checks)))
+    def test_interruption_stops_submission_of_pending_batches(self):
+        with patch.object(benchmark, 'queue_cpu', return_value=[]):
+            results = benchmark.adapter_measurements(None, [[('file.png', 'lastpng', '1')]], 1,
+                                                      lambda: True, lambda *args: None,
+                                                      lambda batch: self.fail('unexpected encode'))
+            self.assertEqual(list(results), [])
 
     def test_failure_of_verification_is_counted(self):
-        with patch.object(benchmark, "CORPUS", benchmark.HERE):
-            values = iter([10, 20])
-            result = benchmark.run_one(("file.png", "lastpng", "1", 2),
-                                       lambda encoder, source, data: -1,
-                                       lambda *args: (next(values), b"png"), lambda: False)
-        self.assertEqual(result[3:6], (2, "error", "image decode or pixel verification failed"))
+        result = benchmark.run_one(("file.png", "lastpng", "1"),
+                                   lambda encoder, source, data: -1,
+                                   lambda *args: (10, None, b"png"))
+        self.assertEqual(result[3:6], (1, "error", "image decode or pixel verification failed"))
 
     def test_unsupported_input_is_not_retried_or_counted_as_an_encode(self):
         calls = []
         def encode(*args):
             calls.append(args)
             raise benchmark.UnsupportedInput('requires opaque RGB8')
-        result = benchmark.run_one(('file.png', 'imagezero', 'default', 3),
+        result = benchmark.run_one(('file.png', 'imagezero', 'default'),
                                    lambda *args: self.fail('unsupported input must not be verified'),
-                                   encode, lambda: False)
+                                   encode)
         self.assertEqual(len(calls), 1)
         self.assertEqual(result[:6], ('file.png', 'imagezero', 'default', 0, 'unsupported', 'requires opaque RGB8'))
-        self.assertEqual(result[6:], (None,) * 7)
+        self.assertEqual(result[6:], (None,) * 9)
 
 
 class MigrationTests(unittest.TestCase):
@@ -566,6 +568,18 @@ class MigrationTests(unittest.TestCase):
         """)
         return db
 
+    def test_existing_series_without_decode_times_keep_measurements(self):
+        db = sqlite3.connect(':memory:')
+        db.executescript('''
+            CREATE TABLE benchmark_series(id INTEGER PRIMARY KEY);
+            CREATE TABLE measurements(series_id,encode_ns);
+            INSERT INTO measurements VALUES (1,10);
+        ''')
+        benchmark.migrate_series(db)
+        benchmark.migrate_series(db)
+        self.assertEqual(db.execute('SELECT encode_ns,decode_ns,encode_cpu_ns FROM measurements').fetchall(),
+                         [(10, None, None)])
+
     def test_series_migration_preserves_results_and_has_no_file_selection(self):
         db = self.series_database()
         benchmark.migrate_series(db)
@@ -581,7 +595,7 @@ class MigrationTests(unittest.TestCase):
         self.assertEqual(set(benchmark.SERIES_COLUMNS) | {'id'},
                          {r[1] for r in db.execute('PRAGMA table_info(benchmark_series)')})
         self.assertNotIn('decoder', {r[1] for r in db.execute('PRAGMA table_info(benchmark_series)')})
-        self.assertNotIn('decode_ns', {r[1] for r in db.execute('PRAGMA table_info(measurements)')})
+        self.assertEqual(db.execute('SELECT decode_ns FROM measurements').fetchall(), [(7,), (7,)])
         self.assertFalse(db.execute('PRAGMA foreign_key_check').fetchall())
         before = list(db.iterdump())
         benchmark.migrate_series(db)

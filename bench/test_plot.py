@@ -123,10 +123,11 @@ class PlotTests(unittest.TestCase):
     def test_tradeoff_table_uses_display_names_and_preserves_unknown_names(self):
         comparison = plot.Comparison([plot.Point('lastpng', '1', 1, 100),
                                       plot.Point('spng-ng', '2', 2, 90),
+                                      plot.Point('spng-miniz', '2', 3, 85),
                                       plot.Point('custom', '3', 4, 80)], 10, 'CPU', 'linux/amd64')
         rows = [line for line in plot.tradeoff_table(comparison).splitlines() if line.startswith('|')][2:]
         self.assertEqual([line.split('|')[1].strip() for line in rows],
-                         ['LastPNG', 'libspng+zlib-ng', 'custom'])
+                         ['LastPNG', 'spng+zlib-ng', 'spng+miniz', 'custom'])
 
     def test_tradeoff_table_keeps_exactly_one_percent_per_doubling(self):
         comparison = plot.Comparison([plot.Point('a', '1', 1, 100), plot.Point('b', '2', 2, 99)],
@@ -432,8 +433,27 @@ class PlotTests(unittest.TestCase):
                     plot.load_comparison(database, selectors)
             with sqlite3.connect(database) as db:
                 db.execute("UPDATE benchmark_series SET cpu='different CPU' WHERE id=3")
-            with self.assertRaisesRegex(ValueError, 'different corpora, platforms or CPUs'):
+            with self.assertRaisesRegex(ValueError, 'cpu=CPU: lastpng:1, lastpng:2') as error:
                 plot.load_comparison(database, ['lastpng', 'other'])
+            self.assertIn('cpu=different CPU: other:default', str(error.exception))
+            self.assertNotIn('corpus=', str(error.exception))
+
+    def test_mixed_corpora_report_series_in_each_corpus(self):
+        with tempfile.TemporaryDirectory() as directory:
+            database = Path(directory) / 'results.sqlite'
+            with sqlite3.connect(database) as db:
+                db.executescript('''
+                    CREATE TABLE benchmark_series(id INTEGER, corpus, os, arch, cpu, encoder, preset);
+                    INSERT INTO benchmark_series VALUES
+                        (1,'qoi','darwin','arm64','CPU','lastpng','6'),
+                        (2,'corpus-v1','darwin','arm64','CPU','lastpng','6'),
+                        (3,'corpus-v1','darwin','arm64','CPU','oxipng','6');
+                ''')
+            with self.assertRaises(ValueError) as error:
+                plot.load_comparison(database, ['lastpng:6', 'oxipng:6'])
+            self.assertIn('corpus=qoi: lastpng:6', str(error.exception))
+            self.assertIn('corpus=corpus-v1: lastpng:6, oxipng:6', str(error.exception))
+            self.assertNotIn('cpu=', str(error.exception))
 
     def test_cli_reports_completion_for_selected_series_against_the_saved_corpus(self):
         with tempfile.TemporaryDirectory() as directory:

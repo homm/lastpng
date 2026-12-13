@@ -17,6 +17,8 @@ class Point:
     megabytes: float
     mpx_per_second: float | None = None
     percent: float | None = None
+    decode_seconds: float | None = None
+    decode_mpx_per_second: float | None = None
 
 
 @dataclass(frozen=True)
@@ -27,7 +29,7 @@ class Comparison:
     platform: str
 
 
-def load_comparison(database, selectors, speed=False, report=False):
+def load_comparison(database, selectors, speed=False, report=False, decode=False):
     with sqlite3.connect(database.resolve().as_uri() + '?mode=ro', uri=True) as db:
         db.execute('BEGIN')
         rows = db.execute('''SELECT id,corpus,os,arch,cpu,encoder,preset FROM benchmark_series
@@ -54,10 +56,18 @@ def load_comparison(database, selectors, speed=False, report=False):
                 series.extend(row for row in available if row[6] in presets)
         if not series:
             raise ValueError('no active presets selected')
-        environments = {tuple(row[1:5]) for row in series}
+        environments = {}
+        for row in series:
+            environments.setdefault(row[1:5], []).append(f'{row[5]}:{row[6]}')
         if len(environments) != 1:
-            raise ValueError('selected series span different corpora, platforms or CPUs; use one environment')
-        _, operating_system, architecture, cpu = environments.pop()
+            fields = ('corpus', 'os', 'arch', 'cpu')
+            different = [i for i, values in enumerate(zip(*environments)) if len(set(values)) > 1]
+            lines = ['cannot compare series from different environments:']
+            for environment, names in environments.items():
+                label = ', '.join(f'{fields[i]}={environment[i]}' for i in different)
+                lines.append(f'  {label}: {", ".join(names)}')
+            raise ValueError('\n'.join(lines))
+        _, operating_system, architecture, cpu = series[0][1:5]
         ids = [row[0] for row in series]
         placeholders = ','.join('?' for _ in ids)
         if report:
@@ -84,6 +94,17 @@ def load_comparison(database, selectors, speed=False, report=False):
             SELECT series_id,count(*),sum(encode_ns),sum(png_bytes)
             FROM measurements JOIN shared USING(path)
             WHERE series_id IN ({placeholders}) GROUP BY series_id''', parameters).fetchall()
+        decoding = {}
+        if decode and db.execute("SELECT 1 FROM pragma_table_info('measurements') WHERE name='decode_ns'").fetchone():
+            for series_id, ns, pixels in db.execute(shared_sql + f'''
+                    SELECT m.series_id,sum(m.decode_ns),sum(i.width*i.height)
+                    FROM measurements m JOIN shared USING(path)
+                    JOIN benchmark_series s ON s.id=m.series_id
+                    LEFT JOIN images i ON i.corpus=s.corpus AND i.path=m.path
+                    WHERE m.series_id IN ({placeholders}) GROUP BY m.series_id
+                    HAVING count(m.decode_ns)=count(*) AND min(m.decode_ns)>0
+                        AND count(i.width*i.height)=count(*)''', parameters):
+                decoding[series_id] = (ns / 1e9, pixels * 1000 / ns)
         speeds = {}
         if speed and totals:
             samples = {series_id: [] for series_id in ids}
@@ -110,7 +131,7 @@ def load_comparison(database, selectors, speed=False, report=False):
         raise ValueError('selected presets do not have one common sample set')
     aggregate = {row[0]: row[2:] for row in totals}
     points = [Point(row[5], row[6], aggregate[row[0]][0] / 1e9, aggregate[row[0]][1] / 1e6,
-                    *speeds.get(row[0], (None, None)))
+                    *speeds.get(row[0], (None, None)), *decoding.get(row[0], (None, None)))
               for row in series]
     return Comparison(points, counts.pop(), cpu, f'{operating_system}/{architecture}')
 

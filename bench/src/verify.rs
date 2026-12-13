@@ -9,10 +9,12 @@ pub struct Rgba {
     pub(crate) pixels: Vec<u8>,
 }
 
-fn decode(bytes: &[u8]) -> Result<Rgba> {
+pub(super) fn decode(bytes: &[u8]) -> Result<Rgba> {
     let image = crate::decode(bytes, png::Transformations::EXPAND)?;
-    let frame = image.frame;
-    let raw = image.raw;
+    rgba(&image.frame, image.raw)
+}
+
+pub(crate) fn rgba(frame: &png::OutputInfo, raw: Vec<u8>) -> Result<Rgba> {
     let sample = if frame.bit_depth == png::BitDepth::Sixteen {
         2
     } else {
@@ -66,7 +68,7 @@ fn decode(bytes: &[u8]) -> Result<Rgba> {
     })
 }
 
-fn compare(expected: &Rgba, bytes: &[u8]) -> Result<i64> {
+pub(super) fn compare(expected: &Rgba, bytes: &[u8]) -> Result<i64> {
     let start = Instant::now();
     let actual = decode(bytes)?;
     let ns = start.elapsed().as_nanos().try_into()?;
