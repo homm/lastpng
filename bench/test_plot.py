@@ -311,6 +311,7 @@ class PlotTests(unittest.TestCase):
                     'jxl': tuple(map(str, range(1, 8))),
                     'oxipng': ('0', '1', '2'),
                     'optipng': ('1', '2'),
+                    'ect': ('1', '2', '3'),
                     'oxipng-zopfli': (),
                     'webp': tuple(map(str, range(9))),
                     'zopflipng': (),

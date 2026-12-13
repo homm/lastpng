@@ -86,6 +86,7 @@ NATIVE_CDEF = """
     long long verify_native(const ImageView *, const unsigned char *, size_t);
     void free_native(void *);
     long long encode_optipng(const char *, const char *, const char *);
+    long long encode_ect(const char *, const char *);
 """
 
 
@@ -324,7 +325,7 @@ def list_series(db, database, external_corpus=None, manifest=None):
 def print_table(database, selectors):
     from plot import load_comparison
 
-    comparison = load_comparison(database, selectors or [], decode=True)
+    comparison = load_comparison(database, selectors or [])
     points = sorted(comparison.points, key=lambda point: point.megabytes, reverse=True)
     with sqlite3.connect(database.resolve().as_uri() + '?mode=ro', uri=True) as db:
         counts = {(encoder, preset): count for encoder, preset, count in db.execute('''
@@ -332,18 +333,11 @@ def print_table(database, selectors):
             JOIN benchmark_series s ON s.id=m.series_id WHERE m.status='ok'
             GROUP BY s.encoder,s.preset''')}
     show_ok = len({counts[point.encoder, point.preset] for point in points}) > 1
-    show_decode = any(point.decode_seconds is not None for point in points)
-    table = [['Encoder', 'Preset', 'time, s', 'size, MB']
-             + (['decode, s', 'decode, MPx/s'] if show_decode else []) + (['ok'] if show_ok else [])]
+    table = [['Encoder', 'Preset', 'time, s', 'size, MB'] + (['ok'] if show_ok else [])]
     for point in points:
         row = [ENCODER_NAMES.get(point.encoder, point.encoder), point.preset]
         values = [(point.seconds, 3), (point.megabytes, 4)]
-        if show_decode:
-            values.extend([(point.decode_seconds, 3), (point.decode_mpx_per_second, 3)])
         for value, digits in values:
-            if value is None:
-                row.append('-')
-                continue
             decimals = max(0, digits - 1 - math.floor(math.log10(value)))
             row.append(f'{value:.{decimals}f}')
         if show_ok:
@@ -532,6 +526,19 @@ def structure(data, inflate=None):
     if offset != len(raw) or max(filters) > 4:
         raise ValueError("invalid scanline structure")
     return len(data), len(idat), color, depth, adam7, filters
+
+
+def remove_hist(data):
+    # ECT's libpng 1.6.58 rejects hIST after PLTE even though -strip discards it.
+    offset = 8
+    while offset + 12 <= len(data):
+        size, tag = struct.unpack_from(">I4s", data, offset)
+        if tag == b"IDAT":
+            break
+        if tag == b"hIST":
+            return data[:offset] + data[offset + size + 12:]
+        offset += size + 12
+    return data
 
 
 def repack_idat(data):
@@ -782,6 +789,8 @@ def main():
     native = {e: ffi.dlopen(str(BIN / f"{'jxl' if e == 'jixel' else e}.{LIB_EXT}"))
               for e in encoders if e in ("png-zlib", "png-ng", "spng-miniz", "spng-ng", "zopflipng", "fpng", "fpnge", *NON_PNG)}
     adapters = {e: NativeAdapter(ffi, rust, library, e) for e, library in native.items()}
+    if "ect" in encoders:
+        native["ect"] = ffi.dlopen(str(BIN / f"ect.{LIB_EXT}"))
     if "optipng" in encoders:
         instances = [ffi.dlopen(str(BIN / f"optipng-{i + 1}.{LIB_EXT}")) for i in range(args.workers)]
         native["optipng"] = instances[0]
@@ -805,6 +814,17 @@ def main():
             raise ValueError("invalid IDAT stream or inflated length")
         return raw
     def encode_image(encoder, preset, source):
+        if encoder == "ect":
+            dest = Path(tmp) / f"ect-{threading.get_ident()}.png"
+            dest.write_bytes(Path(os.fsdecode(source)).read_bytes())
+            ns = native["ect"].encode_ect(preset.encode(), os.fsencode(dest))
+            if ns in (-3, -4):
+                repair = repack_idat if ns == -3 else remove_hist
+                dest.write_bytes(repair(Path(os.fsdecode(source)).read_bytes()))
+                ns = native["ect"].encode_ect(preset.encode(), os.fsencode(dest))
+            if ns < 0:
+                raise ValueError("ect encoding failed")
+            return ns, None, dest.read_bytes()
         if encoder == "optipng":
             if not hasattr(worker, "optipng"):
                 with opt_lock:
@@ -847,7 +867,7 @@ def main():
                        workers=args.workers, repeats=1, repeat_max_mb=None,
                        rustc=subprocess.check_output(["rustc","-V"], text=True).strip())
     profiles = [(e, ffi.string((native[e] if e in native and e != 'jixel' else rust).encoder_version(e.encode())).decode(),
-                 {"optipng": "file-to-file", "zopflipng": "png-memory-to-png", "imagezero": "pixels-to-iz", "fnbli": "pixels-to-fnbli",
+                 {"optipng": "file-to-file", "ect": "file-to-file", "zopflipng": "png-memory-to-png", "imagezero": "pixels-to-iz", "fnbli": "pixels-to-fnbli",
                   "webp": "pixels-to-webp", "wll": "pixels-to-webp", "avif-aom": "pixels-to-avif",
                   "jxl": "pixels-to-jxl", "jixel": "pixels-to-jxl", "qoi": "pixels-to-qoi"}.get(e, "pixels-to-png"))
                 for e in encoders]
@@ -950,7 +970,7 @@ def main():
         results = closing(rust_measurements(ffi, rust, batches, args.workers, lambda: stopped, control))
     else:
         results = closing(adapter_measurements(rust, batches, args.workers, lambda: stopped, control, run_batch))
-    with ((TemporaryDirectory(prefix="lastpng-optipng-") if "optipng" in encoders else nullcontext()) as tmp,
+    with ((TemporaryDirectory(prefix="lastpng-") if "ect" in encoders or "optipng" in encoders else nullcontext()) as tmp,
           results as stream,
           tqdm(total=complete + len(jobs), initial=complete, unit="obs",
                desc="Measurements", smoothing=0.03) as progress):

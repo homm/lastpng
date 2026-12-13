@@ -1,0 +1,62 @@
+# Measure ECT's own encoding even when the input PNG is smaller.
+# Level 1 writes through OptiPNG. Levels 2–8 write through ZopfliPNG.
+# Level 9 starts with a level 3 pass, so its final pass must still compete
+# with ECT's first result.
+# Keep OptiPNG's temporary file beside the benchmark copy for same-filesystem renames.
+# Report recoverable libpng diagnostics to the adapter for an untimed input repair.
+
+--- a/optipng/optipng.cpp
++++ b/optipng/optipng.cpp
+@@ -103,3 +103,5 @@
++bool ect_recoverable(const char* message);
+ void opng_warning(const char *fname, const char *message)
+ {
++    if (ect_recoverable(message)) return;
+     fprintf(stderr, "%s: warning: %s\n", fname ? fname : "ECT", message);
+@@ -113,3 +115,4 @@
+ {
++    if (ect_recoverable(message)) return;
+     fprintf(stderr, "%s: error: %s\n", fname ? fname : "ECT", message);
+ }
+@@ -183,3 +186,2 @@
+     int result = opng_read_file(session, fstream, force_no_palette);
+-    long orig_size = ftell(fstream);
+     fclose(fstream);
+@@ -212,4 +214,9 @@
+     FILE* backup_stream;
++#ifdef _WIN32
+     char backup_fname[32];
+-
++#else
++    std::string backup_name;
++    char* backup_fname;
++#endif
++
+     if (options->optim_level < 2) {
+@@ -232,4 +239,4 @@
+ #else
+-      memcpy(backup_fname, "tmpXXXXXX.png", strlen("tmpXXXXXX.png") + 1);
+-
++      backup_name = std::string(Infile) + ".XXXXXX.png";
++      backup_fname = backup_name.data();
+       int fd = mkstemps(backup_fname, 4);
+@@ -291,10 +298,4 @@
+         if (options->optim_level == 1) {
+-            opng_write_file(session, backup_stream, optimal_filter == 5, 1, false);
+-            long new_size = ftell(backup_stream);
+-            fclose(backup_stream);
+-            if (new_size <= orig_size) {
+-                RenameAndReplace(backup_fname, Infile);
+-            } else {
+-                unlink(backup_fname);
+-            }
++            int status = opng_write_file(session, backup_stream, optimal_filter == 5, 1, false);
++            if (fclose(backup_stream) || status || rename(backup_fname, Infile)) return -1;
+         }
+--- a/zopflipng.cpp
++++ b/zopflipng.cpp
+@@ -576,3 +576,3 @@
+   if (ZopfliPNGOptimize(Infile, origpng, png_options, &resultpng, filter, filters, palette_filter)) {return -1;}
+-  if (resultpng.size() >= origpng.size()) {return 1;}
++  if (Mode == 9 && resultpng.size() >= origpng.size()) {return 1;}
+   if (lodepng::save_file(resultpng, Infile) != 0) {

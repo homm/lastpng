@@ -15,7 +15,7 @@ uv sync --project bench --locked
 ./bench/build.sh
 uv run --project bench bench/benchmark.py /tmp/lastpng-linux.sqlite \
     --encoder lastpng png-zlib png-ng spng-miniz spng-ng rust-png oxipng oxipng-zopfli:all \
-    optipng zopflipng:all fpng fpnge imagezero fnbli webp wll avif-aom jxl jixel qoi
+    optipng ect zopflipng:all fpng fpnge imagezero fnbli webp wll avif-aom jxl jixel qoi
 ```
 
 On x86_64, the build includes [fpnge](https://github.com/veluca93/fpnge) (requires SSE4.1). Omit `fpnge` on ARM. The build includes fNBLI on Linux x86_64; running it requires AVX2. On other architectures, omit `fnbli` from the benchmark command. Check existing `bench/full-amd64.sqlite` or `bench/full-arm64.sqlite` results with `--list` before measuring. Use a separate database for new results.
@@ -65,6 +65,7 @@ python benchmark.py fnbli-amd64.sqlite --encoder fnbli
 | oxipng | 0–2; explicit 3–6 | libdeflate; hidden-color optimization enabled |
 | oxipng-zopfli | explicit 0–6 | OxiPNG with Zopfli (15 iterations); hidden-color optimization enabled |
 | optipng | 1–2; explicit 3–7 | OptiPNG 7.9.1; at most eight workers with isolated native instances; file-to-file timing |
+| ect | 1–3; explicit 4–9 | ECT 0.9.6 (`70cd6502`); `-strip`, hidden-color optimization enabled; file-to-file timing |
 | zopflipng | explicit default, 5 | Default: 15 iterations on small images, 5 on large; preset 5: always 5. Lossy transparent enabled; lossy 8-bit disabled |
 | imagezero | default | Opaque RGB/RGBA8 only; dimensions ≤16,384 |
 | fnbli | default | Linux amd64 with AVX2; opaque RGB/Gray8; dimensions ≤32,000 |
@@ -78,6 +79,8 @@ python benchmark.py fnbli-amd64.sqlite --encoder fnbli
 fpng and fpnge are excluded from the default encoder selection in benchmarks and plots. Select them by name or with `all`.
 
 Filter images with `--min-pixels` and `--max-pixels`: both are inclusive bounds on width times height. The minimum defaults to zero; there is no upper bound by default. Input conversion and eligibility follow the policy below.
+
+ECT optimizes a private copy in place. If libpng reports a misplaced `hIST`, the adapter removes that chunk from the copy and retries. For an invalid DEFLATE distance or Adler-32 checksum it repacks IDAT as for OptiPNG. Timing covers the successful attempt including input decoding and file I/O, excluding copy preparation and output loading. The [benchmark patch](build/ect/encode.patch) forces ECT to write its own encoding even when the input is smaller. Level 9 keeps the smaller of its two passes. All PNG outputs use the same Rust PNG decoder for verification against the original and decode timing.
 
 OptiPNG reads the original PNG and writes a temporary PNG. Its timer includes input decoding and file I/O, unlike the pixel-to-PNG encoders. Native engine initialization/finalization, temporary-directory creation, output loading into Python, and verification are outside its timer. If libpng reports an invalid DEFLATE distance or Adler-32 checksum, the input IDAT is decompressed and recompressed outside the timer before retrying OptiPNG. Verification still compares against the original input. The build uses the same pinned libpng/zlib as the png-zlib adapter.
 
@@ -125,8 +128,6 @@ Use `--table` to show a Markdown table with `Encoder`, `Preset`, `time, s` and `
 ```sh
 uv run --project bench bench/benchmark.py bench/full-arm64.sqlite --table --encoder all
 ```
-
-When decode timings are available, `--table` adds `decode, s` and `decode, MPx/s` (total shared pixels divided by total decode time). A dash means the series lacks timings for some or all shared files. Existing results remain usable. Resume skips completed files, so use a new database to measure missing timings.
 
 Encoding time includes encoder setup, internal transformations, compression and output allocation. Input reading, preparation and verification are excluded; **ZopfliPNG also times PNG decoding**. Every attempt is pixel-verified: dimensions and alpha must match; RGB must match at nonzero alpha for PNG and WebP, everywhere for other formats.
 

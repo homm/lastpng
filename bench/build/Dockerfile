@@ -21,6 +21,14 @@ COPY --from=png /opt/bench/.build/zlib/ /opt/bench/.build/zlib/
 RUN --mount=type=cache,id=build-lock,target=/tmp/build-lock,sharing=locked \
     bash build/build-optipng.sh "$BUILD"
 
+# -------------------------------- ect ---------------------------------------------
+FROM base AS ect
+COPY build/build-ect.sh build/
+COPY build/ect/ build/ect/
+COPY native/ect.cpp native/
+RUN --mount=type=cache,id=build-lock,target=/tmp/build-lock,sharing=locked \
+    bash build/build-ect.sh "$BUILD"
+
 # -------------------------------- zopfli ---------------------------------------------
 FROM base AS zopfli
 COPY build/build-zopfli.sh build/
@@ -77,6 +85,7 @@ COPY --from=png /opt/bench/.build/bin/ .build/bin/
 COPY --from=png /opt/bench/.build/ng/lib/ .build/ng/lib/
 COPY --from=png /opt/bench/.build/zlib/lib/ .build/zlib/lib/
 COPY --from=optipng /opt/bench/.build/bin/ .build/bin/
+COPY --from=ect /opt/bench/.build/bin/ .build/bin/
 COPY --from=zopfli /opt/bench/.build/bin/ .build/bin/
 COPY --from=imagezero /opt/bench/.build/bin/ .build/bin/
 COPY --from=fnbli /opt/bench/.build/bin/ .build/bin/

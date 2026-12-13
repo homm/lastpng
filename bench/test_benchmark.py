@@ -82,7 +82,7 @@ class EncoderSelectionTests(unittest.TestCase):
             self.assertEqual(cells[0], ['Encoder', 'Preset', 'time, s', 'size, MB'])
             self.assertEqual(cells[2:], [['LastPNG', '2', '1.00', '0.0001500'], ['LastPNG', '1', '2.00', '0.0001000']])
 
-    def test_table_reports_decode_throughput_only_for_complete_shared_timings(self):
+    def test_table_omits_decode_columns_even_when_timings_are_available(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'decode.sqlite'
             with sqlite3.connect(path) as db:
@@ -100,10 +100,10 @@ class EncoderSelectionTests(unittest.TestCase):
                 ''')
             with patch('sys.stdout', new_callable=io.StringIO) as output:
                 benchmark.print_table(path, [])
-            cells = [[cell.strip() for cell in line.split('|')[5:7]]
+            cells = [[cell.strip() for cell in line.split('|')[1:-1]]
                      for line in output.getvalue().splitlines()]
-            self.assertEqual(cells[0], ['decode, s', 'decode, MPx/s'])
-            self.assertEqual(cells[2:], [['0.0300', '100'], ['-', '-']])
+            self.assertEqual(cells[0], ['Encoder', 'Preset', 'time, s', 'size, MB', 'ok'])
+            self.assertEqual([row[4:] for row in cells[2:]], [['3'], ['2']])
 
     def test_table_formats_three_significant_time_digits_and_four_size_digits(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -308,6 +308,8 @@ class EncoderSelectionTests(unittest.TestCase):
         self.assertEqual(benchmark.select_encoders(['zopflipng', 'oxipng-zopfli']), {})
         self.assertEqual(benchmark.select_encoders(['zopflipng:default']), {'zopflipng': ('default',)})
         self.assertEqual(benchmark.select_encoders(['zopflipng:5']), {'zopflipng': ('5',)})
+        self.assertEqual(benchmark.select_encoders(['ect']), {'ect': ('1', '2', '3')})
+        self.assertEqual(benchmark.select_encoders(['ect:all']), {'ect': tuple(map(str, range(1, 10)))})
         self.assertEqual(benchmark.select_encoders(['oxipng-zopfli:3,4,5,6']),
                          {'oxipng-zopfli': ('3', '4', '5', '6')})
         self.assertEqual(benchmark.select_encoders(['oxipng:3,4,5,6', 'webp:9', 'avif-aom:0,6', 'jxl:8,9,10']),

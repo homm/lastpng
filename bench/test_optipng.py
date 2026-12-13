@@ -83,6 +83,8 @@ class OptipngTests(unittest.TestCase):
         dest = self.directory / 'output.png'
         library = self.libraries[0]
         self.assertEqual(library.encode_optipng(b'1', os.fsencode(source), os.fsencode(dest)), -3)
+        ect = self.ffi.dlopen(str(benchmark.BIN / f'ect.{benchmark.LIB_EXT}'))
+        self.assertEqual(ect.encode_ect(b'1', os.fsencode(source)), -3)
         repaired = benchmark.repack_idat(original)
         self.assertIn(b'Comment\0Preserve this chunk', repaired)
         self.assertGreaterEqual(self.rust.verify_png_bytes(
@@ -111,6 +113,8 @@ class OptipngTests(unittest.TestCase):
         dest = self.directory / 'output.png'
         library = self.libraries[0]
         self.assertEqual(library.encode_optipng(b'1', os.fsencode(source), os.fsencode(dest)), -3)
+        ect = self.ffi.dlopen(str(benchmark.BIN / f'ect.{benchmark.LIB_EXT}'))
+        self.assertEqual(ect.encode_ect(b'1', os.fsencode(source)), -3)
         repaired = benchmark.repack_idat(original)
         self.assertGreaterEqual(self.rust.verify_png_bytes(
             os.fsencode(source), self.ffi.from_buffer(repaired), len(repaired)), 0)

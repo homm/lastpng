@@ -2,7 +2,7 @@
 set -eu
 cd "$(dirname "$0")"
 work="$PWD/.build"
-for library in png optipng zopfli imagezero webp wll avif jxl qoi fpng; do
+for library in png optipng zopfli ect imagezero webp wll avif jxl qoi fpng; do
     bash "build/build-$library.sh" "$work"
 done
 if [ "$(uname -m)" = x86_64 ]; then

@@ -46,6 +46,53 @@ class NativeFormatTests(unittest.TestCase):
             struct.pack('>I', zlib.crc32(tag + payload)) for tag, payload in chunks))
         return os.fsencode(path)
 
+    def test_ect_input_removes_only_the_palette_histogram(self):
+        source = self.png(3, 8, b'\0\1', width=2, palette=b'\0\0\0\xff\xff\xff')
+        original = Path(os.fsdecode(source)).read_bytes()
+        offset = original.index(b'IDAT') - 4
+        histogram = b'hIST\0\1\0\1'
+        chunk = struct.pack('>I', 4) + histogram + struct.pack('>I', zlib.crc32(histogram))
+        data = original[:offset] + chunk + original[offset:]
+        ect = self.ffi.dlopen(str(benchmark.BIN / f'ect.{benchmark.LIB_EXT}'))
+        path = self.directory / 'histogram.png'
+        path.write_bytes(data)
+        self.assertEqual(ect.encode_ect(b'3', os.fsencode(path)), -4)
+        self.assertEqual(benchmark.remove_hist(data), original)
+        self.assertEqual(benchmark.remove_hist(original), original)
+
+    def test_ect_can_encode_with_a_read_only_working_directory(self):
+        source = self.png(0, 8, bytes(range(64)), width=64)
+        ect = self.ffi.dlopen(str(benchmark.BIN / f'ect.{benchmark.LIB_EXT}'))
+        work = self.directory / 'read-only'
+        work.mkdir(mode=0o555)
+        cwd = Path.cwd()
+        try:
+            os.chdir(work)
+            self.assertGreater(ect.encode_ect(b'1', source), 0)
+        finally:
+            os.chdir(cwd)
+
+    def test_ect_writes_its_own_encoding_even_when_larger(self):
+        # Four identical grayscale ramps with Sub filtering compress to a 15-byte IDAT.
+        original = bytes.fromhex(
+            '89504e470d0a1a0a0000000d49484452000000400000000408000000001bcb6678'
+            '0000000f4944415478da6364a710300e7d030091bb070525bdf67e0000000049454e44ae426082')
+        source = self.directory / 'original.png'
+        source.write_bytes(original)
+        ect = self.ffi.dlopen(str(benchmark.BIN / f'ect.{benchmark.LIB_EXT}'))
+        self.ffi.cdef('long long verify_png_bytes(const char *, const unsigned char *, size_t);')
+
+        def encode(preset):
+            path = self.directory / f'ect-{preset}.png'
+            path.write_bytes(original)
+            self.assertGreater(ect.encode_ect(preset.encode(), os.fsencode(path)), 0)
+            data = path.read_bytes()
+            self.assertGreater(len(data), len(original))
+            self.assertGreater(self.rust.verify_png_bytes(os.fsencode(source), data, len(data)), 0)
+
+        with ThreadPoolExecutor(4) as pool:
+            list(pool.map(encode, benchmark.PRESETS['ect']))
+
     def test_rust_queue_reports_every_job_once_with_timings_and_png_metadata(self):
         path = os.fsdecode(self.png(2, 8, bytes([1, 2, 3])))
         jobs = [(path, 'lastpng', '1'), (path, 'lastpng', '2'), (path, 'lastpng', '4'),

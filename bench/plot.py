@@ -17,8 +17,6 @@ class Point:
     megabytes: float
     mpx_per_second: float | None = None
     percent: float | None = None
-    decode_seconds: float | None = None
-    decode_mpx_per_second: float | None = None
 
 
 @dataclass(frozen=True)
@@ -29,7 +27,7 @@ class Comparison:
     platform: str
 
 
-def load_comparison(database, selectors, speed=False, report=False, decode=False):
+def load_comparison(database, selectors, speed=False, report=False):
     with sqlite3.connect(database.resolve().as_uri() + '?mode=ro', uri=True) as db:
         db.execute('BEGIN')
         rows = db.execute('''SELECT id,corpus,os,arch,cpu,encoder,preset FROM benchmark_series
@@ -94,17 +92,6 @@ def load_comparison(database, selectors, speed=False, report=False, decode=False
             SELECT series_id,count(*),sum(encode_ns),sum(png_bytes)
             FROM measurements JOIN shared USING(path)
             WHERE series_id IN ({placeholders}) GROUP BY series_id''', parameters).fetchall()
-        decoding = {}
-        if decode and db.execute("SELECT 1 FROM pragma_table_info('measurements') WHERE name='decode_ns'").fetchone():
-            for series_id, ns, pixels in db.execute(shared_sql + f'''
-                    SELECT m.series_id,sum(m.decode_ns),sum(i.width*i.height)
-                    FROM measurements m JOIN shared USING(path)
-                    JOIN benchmark_series s ON s.id=m.series_id
-                    LEFT JOIN images i ON i.corpus=s.corpus AND i.path=m.path
-                    WHERE m.series_id IN ({placeholders}) GROUP BY m.series_id
-                    HAVING count(m.decode_ns)=count(*) AND min(m.decode_ns)>0
-                        AND count(i.width*i.height)=count(*)''', parameters):
-                decoding[series_id] = (ns / 1e9, pixels * 1000 / ns)
         speeds = {}
         if speed and totals:
             samples = {series_id: [] for series_id in ids}
@@ -131,7 +118,7 @@ def load_comparison(database, selectors, speed=False, report=False, decode=False
         raise ValueError('selected presets do not have one common sample set')
     aggregate = {row[0]: row[2:] for row in totals}
     points = [Point(row[5], row[6], aggregate[row[0]][0] / 1e9, aggregate[row[0]][1] / 1e6,
-                    *speeds.get(row[0], (None, None)), *decoding.get(row[0], (None, None)))
+                    *speeds.get(row[0], (None, None)))
               for row in series]
     return Comparison(points, counts.pop(), cpu, f'{operating_system}/{architecture}')
 
