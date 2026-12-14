@@ -1,2 +1,12 @@
 [target.'cfg(target_arch = "x86_64")']
 rustflags = ["-C", "target-cpu=x86-64-v2"]
+
+[target.aarch64-apple-darwin]
+# On Apple Silicon, short loops can slow down when they cross a 4 KiB
+# boundary, even within a single page. Ask LLVM to move nearby loop starts
+# to the next boundary. A 32-byte loop can cross it only if it starts in
+# the last seven ARM64 instruction slots, so cap padding at 28 bytes.
+rustflags = [
+    "-Cllvm-args=--align-loops=4096",
+    "-Cllvm-args=--max-bytes-for-alignment=28",
+]

@@ -4,6 +4,12 @@ Use `bench/benchmark.py` for corpus benchmarks. It accepts a subset path via `--
 
 Run your own benchmarks in a separate temporary database outside the repository (for example, in `/tmp`). Do not write to existing result databases. Measure only the necessary presets and avoid unnecessary repeated runs. See `bench/README.md` for commands.
 
+## Selecting candidate compression algorithms
+
+Compare with `main`. Rank by total PNG bytes on `subset` (4 workers). Reserve `small.jsonl` for regression checks and the full corpus for finalists.
+
+For smaller but slower candidates, compare percent saved per doubling of encode time against moving to the next slower preset on `main`. Use `100 * (1 - bytes_new / bytes_base) / log2(time_new / time_base)`.
+
 # Code style
 
 Run `cargo fmt` after any changes.
