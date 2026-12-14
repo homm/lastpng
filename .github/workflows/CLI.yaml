@@ -7,6 +7,9 @@ on:
 
 permissions:
   contents: read
+  id-token: write
+  attestations: write
+  artifact-metadata: write
 
 jobs:
   linux:
@@ -42,6 +45,9 @@ jobs:
           if grep -q NEEDED dynamic.txt; then exit 1; fi
           ./lastpng --version
           tar czf "$ARCHIVE" lastpng LICENSE
+      - uses: actions/attest@v4
+        with:
+          subject-path: ${{ env.ARCHIVE }}
       - uses: actions/upload-artifact@v7
         with:
           archive: false
@@ -68,6 +74,9 @@ jobs:
           Copy-Item "target/$env:TARGET/release/lastpng.exe" .
           ./lastpng.exe --version
           Compress-Archive -Path lastpng.exe,LICENSE -DestinationPath $env:ARCHIVE
+      - uses: actions/attest@v4
+        with:
+          subject-path: ${{ env.ARCHIVE }}
       - uses: actions/upload-artifact@v7
         with:
           archive: false
