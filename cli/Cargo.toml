@@ -1,6 +1,6 @@
 [package]
 name = "lastpng-cli"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 license = "MIT"
 description = "Optimize PNG files and convert binary Netpbm images to PNG"
@@ -17,7 +17,7 @@ name = "lastpng"
 path = "main.rs"
 
 [dependencies]
-lastpng = { path = "..", version = "=0.5.0" }
+lastpng = { path = "..", version = "=0.6.0" }
 png = "=0.18.1"
 crc32fast = "1"
 kamadak-exif = "0.6.1"
