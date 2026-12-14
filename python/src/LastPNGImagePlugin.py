@@ -456,13 +456,14 @@ def save(im, fp, filename):
                      transparency=ffi.from_buffer(trns), transparency_len=len(trns)))
     error = ffi.new("lastpng_error *")
     handle = ffi.new("lastpng_encoder **")
+    exact = bool(im.encoderinfo.get("exact", False))
     if layout is None:
         pixels = im.tobytes()
-        handle[0] = lib.lastpng_encoder_from_buffer(config, ffi.from_buffer(pixels), len(pixels), error)
+        handle[0] = lib.lastpng_encoder_from_buffer(config, ffi.from_buffer(pixels), len(pixels), exact, error)
     else:
         capsule = im.getim()
         raster = _raster(capsule, layout, im.size)
-        handle[0] = lib.lastpng_encoder_from_rows(config, raster.image, error)
+        handle[0] = lib.lastpng_encoder_from_rows(config, raster.image, exact, error)
     if handle[0] == ffi.NULL:
         raise ValueError(ffi.string(error.message).decode())
     try:

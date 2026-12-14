@@ -1,0 +1,102 @@
+name: CLI
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    if: ${{ !github.event.deleted }}
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+            archive: lastpng-linux-x86_64.tar.gz
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            archive: lastpng-linux-aarch64.tar.gz
+    runs-on: ${{ matrix.runner }}
+    env:
+      TARGET: ${{ matrix.target }}
+      ARCHIVE: ${{ matrix.archive }}
+      RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: rustup target add "$TARGET"
+      - run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Build and test
+        run: |
+          cargo test --locked --release -p lastpng-cli --target "$TARGET"
+          cargo build --locked --release -p lastpng-cli --target "$TARGET"
+      - name: Package static CLI
+        run: |
+          cp "target/$TARGET/release/lastpng" .
+          readelf -d lastpng > dynamic.txt
+          if grep -q NEEDED dynamic.txt; then exit 1; fi
+          ./lastpng --version
+          tar czf "$ARCHIVE" lastpng LICENSE
+      - uses: actions/upload-artifact@v7
+        with:
+          archive: false
+          overwrite: true
+          path: ${{ env.ARCHIVE }}
+          if-no-files-found: error
+
+  windows:
+    if: ${{ !github.event.deleted }}
+    runs-on: windows-2022
+    env:
+      TARGET: x86_64-pc-windows-msvc
+      ARCHIVE: lastpng-windows-x86_64.zip
+      RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: rustup target add $env:TARGET
+      - run: cargo test --locked --release -p lastpng-cli --target $env:TARGET
+      - run: cargo build --locked --release -p lastpng-cli --target $env:TARGET
+      - name: Package Windows CLI
+        run: |
+          Copy-Item "target/$env:TARGET/release/lastpng.exe" .
+          ./lastpng.exe --version
+          Compress-Archive -Path lastpng.exe,LICENSE -DestinationPath $env:ARCHIVE
+      - uses: actions/upload-artifact@v7
+        with:
+          archive: false
+          overwrite: true
+          path: ${{ env.ARCHIVE }}
+          if-no-files-found: error
+
+  draft:
+    needs: [linux, windows]
+    runs-on: ubuntu-24.04
+    concurrency: cli-draft-${{ github.sha }}
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          merge-multiple: true
+          skip-decompress: true
+      - name: Create a draft for this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          tag="cli-${SHA:0:12}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            exit 0
+          fi
+          files=(lastpng-linux-x86_64.tar.gz lastpng-linux-aarch64.tar.gz lastpng-windows-x86_64.zip)
+          subject=$(gh api "repos/$GH_REPO/commits/$SHA" --jq '.commit.message | split("\n")[0]')
+          gh release create "$tag" --draft --target "$SHA" \
+            --title "LastPNG CLI ${SHA:0:12} — $subject" --notes "" "${files[@]}"

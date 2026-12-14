@@ -465,10 +465,14 @@ pub(crate) fn filter(
     image: &FilterImage<'_>,
     bytes: usize,
     bpp: usize,
+    exact: bool,
     choose: impl FnMut(usize, usize, &Inputs) -> usize,
     write: impl FnMut(&[u8]) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
     use crate::BitDepth;
+    if exact {
+        return filter_alpha::<1, 0>(image, bytes, bpp, choose, write);
+    }
     match (image.color, image.depth) {
         (ColorType::GrayscaleAlpha, BitDepth::Eight) => {
             filter_alpha::<2, 1>(image, bytes, bpp, choose, write)

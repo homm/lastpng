@@ -58,6 +58,7 @@ fn scan_blocks(
 // Permissions supplied by the caller, independent of intermediate rasters.
 #[derive(Clone, Copy)]
 pub(super) struct Transforms {
+    pub exact: bool,
     pub grayscale: bool,
     pub index: bool,
     pub gray_index: bool,
@@ -215,7 +216,11 @@ fn scan_blocks(
                 let gray = vandq_u8(vceqq_u8(r, g), vceqq_u8(g, b));
                 let opaque = vceqq_u8(a, full);
                 if state.gray {
-                    state.gray = vminvq_u8(vorrq_u8(gray, vceqq_u8(a, zero))) == 255;
+                    state.gray = vminvq_u8(if flags.exact {
+                        gray
+                    } else {
+                        vorrq_u8(gray, vceqq_u8(a, zero))
+                    }) == 255;
                 }
                 state.opaque &= vminvq_u8(a) == 255;
                 if flags.transparency_key {
@@ -711,14 +716,35 @@ fn key_ids<const STEP: usize, const BYTES: usize, const GRAY: bool, const WIDE: 
     }
 }
 
-fn transparent_key(image: &RowImage<'_>, info: &mut OutputInfo) -> Option<RowLayout> {
-    let gray = match info.color {
-        ColorType::GrayscaleAlpha => true,
-        ColorType::Rgba => false,
-        _ => return None,
+// Alpha is binary here. Check the whole image for opaque uses of the key,
+// including pixels preceding the first transparent one.
+fn exact_key(image: &RowImage<'_>, wide: bool) -> Option<[u16; 3]> {
+    let bytes = image.depth as usize / 8;
+    let channels = image.color.samples() - 1;
+    let step = if image.layout == PixelLayout::Lxxa {
+        4
+    } else {
+        (channels + 1) * bytes
     };
+    let mut pixels = image.rows.iter().flat_map(|row| row.chunks_exact(step));
+    let hidden = |p: &[u8]| p[step - 1] == 0;
+    let first = pixels.clone().find(|p| hidden(p))?;
+    let color = &first[..channels * bytes];
+    if !pixels.all(|p| hidden(p) == p.starts_with(color)) {
+        return None;
+    }
+    Some([0, 1, 2].map(|c| {
+        let i = (c % channels) * bytes;
+        if wide {
+            u16::from_be_bytes([color[i], color[i + 1]])
+        } else {
+            color[i] as u16
+        }
+    }))
+}
+
+fn unused_key(image: &RowImage<'_>, gray: bool, wide: bool) -> Option<[u16; 3]> {
     let count = image.width as usize * image.height as usize;
-    let wide = info.depth == BitDepth::Sixteen;
     // With at least one transparent pixel, P candidate colors suffice for P
     // pixels. RGB16 candidates repeat each channel byte; only exact members of
     // that set occupy bits. Gray16 uses the full sample instead.
@@ -807,6 +833,21 @@ fn transparent_key(image: &RowImage<'_>, info: &mut OutputInfo) -> Option<RowLay
         let b = (id >> 16) as u8 ^ r;
         [r, g, b].map(|v| u16::from(v) * if wide { 257 } else { 1 })
     };
+    Some(key)
+}
+
+fn transparent_key(image: &RowImage<'_>, info: &mut OutputInfo, exact: bool) -> Option<RowLayout> {
+    let gray = match info.color {
+        ColorType::GrayscaleAlpha => true,
+        ColorType::Rgba => false,
+        _ => return None,
+    };
+    let wide = info.depth == BitDepth::Sixteen;
+    let key = if exact {
+        exact_key(image, wide)
+    } else {
+        unused_key(image, gray, wide)
+    }?;
     fn write<const STEP: usize, const SOURCE_BYTES: usize, const BYTES: usize, const OUT: usize>(
         row: &[u8],
         output: &mut Vec<u8>,
@@ -893,7 +934,7 @@ fn analyze_direct<const CACHE_PREVIOUS: bool>(
         };
         visit::<true>(&image, |p, exact, count| {
             analysis.exact8 &= exact;
-            analysis.gray &= p[3] == 0 || (p[0] == p[1] && p[1] == p[2]);
+            analysis.gray &= (!flags.exact && p[3] == 0) || (p[0] == p[1] && p[1] == p[2]);
             analysis.opaque &= p[3] == 255;
             if flags.transparency_key {
                 analysis.binary_alpha &= p[3] == 0 || p[3] == 255;
@@ -912,7 +953,7 @@ fn analyze_direct<const CACHE_PREVIOUS: bool>(
             if let Some(indexed) = &mut analysis.indexed {
                 if !exact
                     || indexed
-                        .extend::<CACHE_PREVIOUS>(if p[3] == 0 { [0; 4] } else { p }, count)
+                        .extend::<CACHE_PREVIOUS>(if !flags.exact && p[3] == 0 { [0; 4] } else { p }, count)
                         .is_none()
                     || (image.color == ColorType::Grayscale && indexed.len() > 16)
                     // All 256 opaque gray shades already fill the palette.
@@ -1031,7 +1072,7 @@ pub(super) fn prepare(image: &RowImage<'_>, flags: &Transforms) -> (OutputInfo, 
                 _ => false,
             };
         let layout = candidate
-            .then(|| transparent_key(image, &mut info))
+            .then(|| transparent_key(image, &mut info, flags.exact))
             .flatten();
         return (info, Raster::Rows(layout.unwrap_or(input)));
     }
@@ -1093,7 +1134,7 @@ pub(super) fn prepare(image: &RowImage<'_>, flags: &Transforms) -> (OutputInfo, 
     if flags.transparency_key
         && alpha
         && analysis.binary_alpha
-        && let Some(layout) = transparent_key(image, &mut info)
+        && let Some(layout) = transparent_key(image, &mut info, flags.exact)
     {
         return (info, Raster::Rows(layout));
     }
@@ -1220,8 +1261,26 @@ pub(super) fn prepare(image: &RowImage<'_>, flags: &Transforms) -> (OutputInfo, 
                 _ => unreachable!(),
             }
         }
-        let write = match info.color {
+        // In an exact GA8 projection the first and last bytes are the gray
+        // and alpha samples, including when narrowing repeated 16-bit bytes.
+        fn exact_ga<const STEP: usize>(row: &[u8], output: &mut Vec<u8>) {
+            output.clear();
+            output.extend(
+                row.as_chunks::<STEP>()
+                    .0
+                    .iter()
+                    .flat_map(|p| [p[0], p[STEP - 1]]),
+            );
+        }
+        let write: RowWriter = match info.color {
             ColorType::Grayscale => row_writer::<1>(image),
+            ColorType::GrayscaleAlpha if flags.exact => {
+                if image.depth == BitDepth::Sixteen && image.color == ColorType::Rgba {
+                    exact_ga::<8>
+                } else {
+                    exact_ga::<4>
+                }
+            }
             ColorType::GrayscaleAlpha => row_writer::<2>(image),
             ColorType::Rgb => row_writer::<3>(image),
             ColorType::Rgba => row_writer::<4>(image),
