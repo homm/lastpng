@@ -192,6 +192,10 @@ Practical frontier:
 
 </details>
 
+## Command line
+
+Run `cargo install --path cli` from the repository root. Use `lastpng -3 image.png` to optimize a PNG in place or `lastpng -6 -r assets/ --outdir dist/` to write a separate directory. See the [CLI documentation](cli/README.md) for options and supported input formats.
+
 ## Rust API
 
 Add the crate with `cargo add lastpng`. `Encoder` accepts decoded pixels from a contiguous buffer or separate rows and writes to any `std::io::Write`, including files and memory buffers. Construction selects the PNG representation. L6 uses sampled cost estimates to select palettes. Final compression happens when writing.
@@ -239,9 +243,15 @@ Rows are supplied top to bottom. `Packed` uses PNG sample packing, with big-endi
 
 For custom metadata handling, inspect `output_info()` and use `write_image_chunks()` to write PLTE, tRNS, and IDAT chunks; the caller supplies the remaining PNG structure. Set `EncoderOptions::preserve_color_space` when embedding an ICC profile for the input color space.
 
+Set `EncoderOptions::exact` to preserve the colors of fully transparent pixels.
+
 ## C API
 
-Build with `cargo build --release --features c-api` and link against `lastpng` in `target/release`. Pass a contiguous pixel buffer or an array of row pointers. Keep pixel, palette, and transparency data alive and unchanged until writing finishes.
+Build with `cargo build --release --features c-api` and link against `lastpng` in `target/release`.
+
+Use `lastpng_encoder_from_buffer` for a contiguous pixel buffer or `lastpng_encoder_from_rows` for an array of row pointers. Both constructors take an `exact` argument. Set it to `true` to preserve the colors of fully transparent pixels or `false` to let LastPNG change them for better compression. Keep pixel, palette, and transparency data alive and unchanged until writing finishes.
+
+`lastpng_version()` returns the library release version. On Linux, the shared library's SONAME is `liblastpng.so.<LASTPNG_ABI_VERSION>`. Cargo builds `liblastpng.so`; install it under its SONAME and symlink `liblastpng.so` to it for linking.
 
 Use `lastpng_encoder_write_png` for a complete file. To write custom metadata, query `lastpng_encoder_output_info` for the header and use `lastpng_encoder_write_image_chunks` for the palette, transparency, and image data. Both write functions consume the encoder. See the [C API and callback contract](include/lastpng.h).
 

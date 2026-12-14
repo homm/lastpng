@@ -2,13 +2,20 @@
 #define LASTPNG_H
 
 #include <stddef.h>
+#include <stdbool.h>
 #include <stdint.h>
+
+/* Increment on incompatible C ABI changes. */
+#define LASTPNG_ABI_VERSION 2
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 typedef struct lastpng_encoder lastpng_encoder;
+
+/* Library release version. The returned string is owned by the library. */
+const char *lastpng_version(void);
 
 enum {
     LASTPNG_GRAY = 0, LASTPNG_RGB = 2, LASTPNG_INDEXED = 3,
@@ -42,14 +49,20 @@ typedef struct { char message[256]; } lastpng_error;
  * bytes readable and unchanged until write or free returns. Use zero lengths
  * for absent payloads. The config and row pointer array may be discarded
  * immediately. Use one handle from one caller at a time. */
+
+/* Supply a contiguous buffer of pixels_len bytes, ordered top to bottom.
+ * Set exact to true to preserve the colors of fully transparent pixels
+ * or false to let LastPNG change them for better compression. */
 lastpng_encoder *lastpng_encoder_from_buffer(const lastpng_config *config,
-    const uint8_t *pixels, size_t pixels_len, lastpng_error *error);
+    const uint8_t *pixels, size_t pixels_len, bool exact, lastpng_error *error);
 
 /* Supply height addresses in top-to-bottom order. Each points to at least one
  * complete row. Packed samples use PNG bit order and big-endian 16-bit values.
- * RGBX and LXXA use four bytes per pixel, with padding ignored. */
+ * RGBX and LXXA use four bytes per pixel, with padding ignored.
+ * Set exact to true to preserve the colors of fully transparent pixels
+ * or false to let LastPNG change them for better compression. */
 lastpng_encoder *lastpng_encoder_from_rows(const lastpng_config *config,
-    const uint8_t *const *rows, lastpng_error *error);
+    const uint8_t *const *rows, bool exact, lastpng_error *error);
 
 /* Pass a live encoder. The returned IHDR fields are available before writing.
  * Compression, filter method and interlace method are all zero. */

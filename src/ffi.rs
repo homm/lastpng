@@ -3,12 +3,17 @@ use super::{
     BitDepth, ColorType, Encoder, EncoderOptions, Level, PixelFormat, PixelLayout, row_bytes,
 };
 use std::error::Error;
-use std::ffi::{c_int, c_void};
+use std::ffi::{c_char, c_int, c_void};
 use std::io::{self, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::{ptr, slice};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
+
+#[unsafe(no_mangle)]
+extern "C" fn lastpng_version() -> *const c_char {
+    concat!(env!("CARGO_PKG_VERSION"), "\0").as_ptr().cast()
+}
 
 #[repr(C)]
 struct Config {
@@ -53,7 +58,7 @@ unsafe fn input_slice<'a, T>(data: *const T, len: usize) -> Result<&'a [T]> {
 }
 
 impl Config {
-    unsafe fn parse(&self) -> Result<(PixelFormat<'static>, EncoderOptions)> {
+    unsafe fn parse(&self, exact: bool) -> Result<(PixelFormat<'static>, EncoderOptions)> {
         let color = ColorType::from_u8(self.color).ok_or("invalid PNG color type")?;
         let depth = BitDepth::from_u8(self.depth).ok_or("invalid PNG bit depth")?;
         let layout = match self.layout {
@@ -89,8 +94,9 @@ impl Config {
         Ok((
             format,
             EncoderOptions {
-                level,
                 preserve_color_space,
+                exact,
+                ..EncoderOptions::from(level)
             },
         ))
     }
@@ -115,12 +121,13 @@ unsafe extern "C" fn lastpng_encoder_from_buffer(
     config: *const Config,
     pixels: *const u8,
     len: usize,
+    exact: bool,
     error: *mut Diagnostic,
 ) -> *mut Handle {
     unsafe {
         ffi_call(error, ptr::null_mut(), || {
             let config = config.as_ref().ok_or("missing config")?;
-            let (format, options) = config.parse()?;
+            let (format, options) = config.parse(exact)?;
             let encoder = Encoder::from_buffer(
                 config.width,
                 config.height,
@@ -137,12 +144,13 @@ unsafe extern "C" fn lastpng_encoder_from_buffer(
 unsafe extern "C" fn lastpng_encoder_from_rows(
     config: *const Config,
     rows: *const *const u8,
+    exact: bool,
     error: *mut Diagnostic,
 ) -> *mut Handle {
     unsafe {
         ffi_call(error, ptr::null_mut(), || {
             let config = config.as_ref().ok_or("missing config")?;
-            let (format, options) = config.parse()?;
+            let (format, options) = config.parse(exact)?;
             let stride = row_bytes(
                 config.width,
                 config.height,

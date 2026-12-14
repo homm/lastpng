@@ -1008,6 +1008,14 @@ def test_pnginfo_rejects_mdcv_without_cicp_before_output():
     assert fp.getvalue() == b""
 
 
+@pytest.mark.parametrize("level", range(1, 7))
+def test_exact_hidden_colors(level):
+    image = Image.frombytes("RGBA", (32, 16), bytes([1, 2, 3, 0, 8, 9, 10, 255]) * 256)
+    output = io.BytesIO()
+    image.save(output, format="LASTPNG", level=level, exact=True)
+    assert Image.open(output).convert("RGBA").tobytes() == image.tobytes()
+
+
 def test_transparency():
     source = Image.new("P", (2, 1))
     source.putpalette([10, 20, 30, 55, 70, 90, 100, 110], rawmode="RGBA")

@@ -1162,6 +1162,7 @@ fn stream_rows(
     stride: usize,
     bpp: usize,
     level: Level,
+    exact: bool,
     mut strategy: RowFilter,
     mut write: impl FnMut(&[u8]) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
@@ -1225,7 +1226,7 @@ fn stream_rows(
                         bigrams.filter(&mut filtered, row, prev, bpp, &filter_paeth)
                     }
                 }
-                if refine {
+                if refine && !exact {
                     match (image.color, image.depth) {
                         (ColorType::GrayscaleAlpha, BitDepth::Eight) => {
                             repair.repair::<2, 1>(row, prev, &mut filtered)
@@ -1250,6 +1251,7 @@ fn stream_rows(
 fn compress(
     image: &FilterImage<'_>,
     level: Level,
+    exact: bool,
     model: impl FnMut(usize, usize, &row_model::Inputs) -> usize,
     out: &mut impl std::io::Write,
 ) -> Result<(), Box<dyn Error>> {
@@ -1371,7 +1373,9 @@ fn compress(
     };
     if matches!(level, Level::MaxEffort) && !row_model::fixed_filter(image) {
         compressor = Compressor::new(out, deflate_level, options);
-        row_model::filter(image, stride, bpp, model, |row| compressor.write(row))?;
+        row_model::filter(image, stride, bpp, exact, model, |row| {
+            compressor.write(row)
+        })?;
     } else {
         let fixed = if fast { None } else { choose_fixed() };
         let refine = matches!(level, Level::High | Level::Extra);
@@ -1390,7 +1394,7 @@ fn compress(
                 && matches!(image.color, ColorType::Rgb | ColorType::Rgba);
             compressor.pixel_layout(row_len, bpp, rgb8);
         }
-        stream_rows(image, stride, bpp, level, strategy, |row| {
+        stream_rows(image, stride, bpp, level, exact, strategy, |row| {
             compressor.write(row)
         })?;
     }
@@ -1555,8 +1559,8 @@ mod tests {
                         format,
                         &pixels,
                         EncoderOptions {
-                            level,
                             preserve_color_space: true,
+                            ..EncoderOptions::from(level)
                         },
                     )
                     .unwrap();
@@ -1662,8 +1666,8 @@ mod tests {
                     format,
                     &pixels,
                     EncoderOptions {
-                        level,
                         preserve_color_space,
+                        ..EncoderOptions::from(level)
                     },
                 )
                 .unwrap();
@@ -1684,8 +1688,8 @@ mod tests {
                     },
                     &padded,
                     EncoderOptions {
-                        level,
                         preserve_color_space,
+                        ..EncoderOptions::from(level)
                     },
                 )
                 .unwrap()
@@ -1725,8 +1729,8 @@ mod tests {
                 format,
                 &pixels,
                 EncoderOptions {
-                    level: Level::Balance,
                     preserve_color_space,
+                    ..EncoderOptions::from(Level::Balance)
                 },
             )
             .unwrap();
@@ -2007,8 +2011,8 @@ mod tests {
                     format,
                     &pixels,
                     EncoderOptions {
-                        level,
                         preserve_color_space,
+                        ..EncoderOptions::from(level)
                     },
                 )
                 .unwrap();
@@ -2085,8 +2089,8 @@ mod tests {
             Level::MaxEffort,
         ] {
             let options = EncoderOptions {
-                level,
                 preserve_color_space: true,
+                ..EncoderOptions::from(level)
             };
             let format = PixelFormat::new(ColorType::Rgba, BitDepth::Eight, PixelLayout::Packed);
             let rgb = Encoder::from_buffer(256, 1, format, &rgba, options).unwrap();
@@ -2563,8 +2567,8 @@ mod tests {
         let format = PixelFormat::new(ColorType::Grayscale, BitDepth::Eight, PixelLayout::Packed);
         for preserve_color_space in [false, true] {
             let options = EncoderOptions {
-                level: Level::MaxEffort,
                 preserve_color_space,
+                ..EncoderOptions::from(Level::MaxEffort)
             };
             let encoder =
                 Encoder::from_buffer(width as u32, height as u32, format, &pixels, options)
@@ -2968,8 +2972,8 @@ mod tests {
                             },
                             &raw,
                             EncoderOptions {
-                                level,
                                 preserve_color_space: true,
+                                ..EncoderOptions::from(level)
                             },
                         )
                         .unwrap();
@@ -3237,8 +3241,8 @@ mod tests {
                                     format,
                                     &pixels,
                                     EncoderOptions {
-                                        level,
                                         preserve_color_space: true,
+                                        ..EncoderOptions::from(level)
                                     },
                                 )
                                 .unwrap();

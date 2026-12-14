@@ -36,7 +36,7 @@ fn trial_filtered(
         }
         return Ok(filtered);
     }
-    row_model::filter(&image, bytes, bpp, model, |row| {
+    row_model::filter(&image, bytes, bpp, false, model, |row| {
         filtered.extend_from_slice(row);
         Ok(())
     })?;

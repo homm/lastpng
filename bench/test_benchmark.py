@@ -16,6 +16,28 @@ from zlib_ng import zlib_ng
 
 
 class EncoderSelectionTests(unittest.TestCase):
+    def test_missing_worktree_corpus_uses_main_checkout(self):
+        with tempfile.TemporaryDirectory() as directory:
+            main = Path(directory).resolve() / 'main checkout'
+            local = main.parent / 'worktree' / 'corpus'
+            local.mkdir(parents=True)
+            (local.parent / '.git').touch()
+            shared = main / 'corpus'
+            shared.mkdir(parents=True)
+            (shared / 'main.jsonl').touch()
+            (shared / 'subset.jsonl').touch()
+            with patch.object(benchmark, 'CORPUS', local), \
+                    patch.object(benchmark.subprocess, 'check_output', return_value=f'worktree {main}\0HEAD abc\0'):
+                self.assertEqual(benchmark.resolve_manifest(None, None), shared / 'main.jsonl')
+                subset = local / 'subset.jsonl'
+                self.assertEqual(benchmark.resolve_manifest(subset, None), shared / subset.name)
+                self.assertEqual(benchmark.resolve_manifest(subset, local), subset)
+                other = main / 'subset.jsonl'
+                self.assertEqual(benchmark.resolve_manifest(other, None), other)
+                (local / 'main.jsonl').touch()
+                self.assertEqual(benchmark.resolve_manifest(None, None), local / 'main.jsonl')
+                self.assertEqual(benchmark.resolve_manifest(subset, None), subset)
+
     def test_table_cli_sums_shared_files_sorts_by_size_and_is_read_only(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'table.sqlite'

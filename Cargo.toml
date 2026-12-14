@@ -1,11 +1,12 @@
 [workspace]
-members = ["deflate"]
+members = ["deflate", "cli"]
 default-members = [".", "deflate"]
 exclude = ["bench", "training", "python/decoder"]
 resolver = "3"
 
 [workspace.lints.clippy]
 items_after_test_module = "deny"
+print_stdout = "deny"
 
 [lints]
 workspace = true
@@ -19,6 +20,7 @@ description = "A vibe-coded, blazingly fast PNG compressor"
 repository = "https://github.com/homm/lastpng"
 publish = ["crates-io"]
 include = [
+    "/build.rs",
     "/src/",
     "/include/",
     "/models/",

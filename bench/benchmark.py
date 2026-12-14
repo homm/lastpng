@@ -713,6 +713,20 @@ def adapter_measurements(rust, batches, workers, stopped, control, run_batch):
             control("end", [future.result() for future in tail])
 
 
+def resolve_manifest(manifest, corpus):
+    path = manifest or (corpus or CORPUS) / "main.jsonl"
+    if corpus or path.exists() or path.parent.resolve() != CORPUS:
+        return path
+    root = CORPUS.parent
+    if (root / ".git").is_file() and not (CORPUS / "main.jsonl").exists():
+        trees = subprocess.check_output(["git", "worktree", "list", "--porcelain", "-z"], cwd=root, text=True)
+        main = Path(trees.split("\0", 1)[0].removeprefix("worktree "))
+        shared = main / "corpus" / path.name
+        if shared.is_file():
+            return shared
+    return path
+
+
 def main():
     parser = argparse.ArgumentParser(formatter_class=EncoderHelpFormatter)
     arch = platform.machine()
@@ -781,7 +795,7 @@ def main():
                     raise ValueError("cannot decode reference PNG")
             return rust.verify_reference(worker.reference, ffi.from_buffer(data), len(data))
         return rust.verify_png_bytes(source, ffi.from_buffer(data), len(data))
-    manifest = args.manifest or (args.corpus or CORPUS) / "main.jsonl"
+    manifest = resolve_manifest(args.manifest, args.corpus)
     corpus = (args.corpus or manifest.parent).resolve()
     rows = [json.loads(line) for line in manifest.read_text().splitlines()]
     native = {e: ffi.dlopen(str(BIN / f"{'jxl' if e == 'jixel' else e}.{LIB_EXT}"))

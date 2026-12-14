@@ -36,6 +36,8 @@ Use `register_as_default(encoder=False)` to enable only Rust decoding and keep t
 
 Choose a compression level from 1 (fastest) to 6 (highest effort). The default is 3.
 
+Pass `exact=True` to preserve the colors of fully transparent pixels.
+
 ### Save options
 
 Supports `pnginfo`, `icc_profile`, `transparency`, `dpi`, and `exif`. An ICC profile preserves the input color family.

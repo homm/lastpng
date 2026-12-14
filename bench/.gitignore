@@ -1,5 +1,6 @@
-/.build/
-/target/
+/.build
+/target
+/.venv
 *.sqlite
 *.sqlite.lock
 *.sqlite-journal

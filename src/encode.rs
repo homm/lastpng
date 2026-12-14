@@ -19,6 +19,7 @@ pub(super) fn color_transforms(options: EncoderOptions) -> color::Transforms {
         Level::MaxEffort => (true, true, true, true, true),
     };
     let mut transforms = color::Transforms {
+        exact: options.exact,
         grayscale: true,
         index,
         gray_index,
@@ -156,6 +157,7 @@ pub struct Encoder<'a> {
     pub(crate) raster: Raster,
     pub(crate) info: OutputInfo,
     level: Level,
+    exact: bool,
 }
 
 /// Options applied before the encoder selects its output representation.
@@ -165,6 +167,8 @@ pub struct EncoderOptions {
     /// Keep grayscale inputs grayscale and RGB-family inputs RGB or indexed.
     /// Use this when embedding an ICC profile for the input color space.
     pub preserve_color_space: bool,
+    /// Preserve color samples even when alpha is zero.
+    pub exact: bool,
 }
 
 impl From<Level> for EncoderOptions {
@@ -172,6 +176,7 @@ impl From<Level> for EncoderOptions {
         Self {
             level,
             preserve_color_space: false,
+            exact: false,
         }
     }
 }
@@ -318,6 +323,7 @@ impl<'a> Encoder<'a> {
             raster,
             info,
             level: options.level,
+            exact: options.exact,
         })
     }
 
@@ -369,13 +375,27 @@ impl<'a> Encoder<'a> {
         if let Some(transparency) = &self.info.transparency {
             write_chunk(out, b"tRNS", transparency)?;
         }
+        self.write_idat_with_model(out, model)
+    }
+
+    /// Write only framed IDAT chunks when the caller supplies PLTE and tRNS.
+    pub fn write_idat(self, mut out: impl Write) -> Result<(), Box<dyn Error>> {
+        let model = row_model::choose(self.level)?;
+        self.write_idat_with_model(&mut out, model)
+    }
+
+    fn write_idat_with_model(
+        self,
+        out: &mut impl Write,
+        model: impl FnMut(usize, usize, &row_model::Inputs) -> usize,
+    ) -> Result<(), Box<dyn Error>> {
         let (layout, rows) = self.raster.rows(&self.source.rows);
         let image = self.info.view(layout, &rows);
         let mut idat = IdatWriter {
             out,
             pending: Vec::new(),
         };
-        compress(&image, self.level, model, &mut idat)?;
+        compress(&image, self.level, self.exact, model, &mut idat)?;
         idat.emit()?;
         Ok(())
     }
@@ -534,8 +554,8 @@ fn small_indexed_packing_respects_effort_and_preserve_color_space() {
     ] {
         for preserve_color_space in [false, true] {
             let options = EncoderOptions {
-                level,
                 preserve_color_space,
+                ..EncoderOptions::from(level)
             };
             let encoder = Encoder::from_buffer(9, 1, format, &pixels, options).unwrap();
             assert_eq!(encoder.output_info().color, ColorType::Indexed);
@@ -587,6 +607,7 @@ fn lower_levels_keep_the_existing_palette_preparation() {
             raster: reduced,
             info,
             level,
+            exact: false,
         }
         .write_png(&mut expected)
         .unwrap();

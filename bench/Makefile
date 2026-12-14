@@ -6,8 +6,20 @@ iteration: build
 	uv run benchmark.py $(DB) --encoder lastpng:5,6 --workers 8 --overwrite
 
 .PHONY: build
-build:
+build: prepare-worktree
 	cargo build --lib --release --locked
+
+.PHONY: prepare-worktree
+prepare-worktree:
+	@set -e; cd ..; \
+	[ -f .git ] || exit 0; \
+	main=$$(git worktree list --porcelain | sed -n '1s/^worktree //p'); \
+	[ -n "$$main" ] && [ "$$main" != "$$(pwd -P)" ] || exit 0; \
+	for path in bench/.build bench/target bench/.venv; do \
+		if [ -d "$$main/$$path" ] && [ ! -e "$$path" ] && [ ! -L "$$path" ]; then \
+			ln -s "$$main/$$path" "$$path"; \
+		fi; \
+	done
 
 .PHONY: docker_build
 docker_build:
