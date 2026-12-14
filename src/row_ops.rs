@@ -1,12 +1,16 @@
+fn sample_step(len: usize) -> usize {
+    // An odd step helps catch regularly spaced edges such as 32-pixel RGB stripes.
+    if len >= 4096 { 127 } else { 63 }
+}
+
 pub(crate) mod scalar {
-    #[cfg(any(test, not(all(target_arch = "aarch64", target_feature = "neon"))))]
     pub(super) fn ultrafast_scores<const AVERAGE: bool>(
         row: &[u8],
         above: &[u8],
         bpp: usize,
     ) -> [u64; 4] {
         let mut scores = [0u64; 4];
-        for start in (bpp..=row.len() - 16).step_by(if row.len() >= 4096 { 128 } else { 64 }) {
+        for start in (bpp..=row.len() - 16).step_by(super::sample_step(row.len())) {
             for i in start..start + 16 {
                 let a = row[i - bpp];
                 let b = above[i];
@@ -125,6 +129,7 @@ pub(crate) fn all_bilevel(rows: &[&[u8]]) -> bool {
 
 #[derive(Clone, Copy)]
 pub(crate) enum UltrafastFilters {
+    Fast,
     All,
     WithoutAverage,
     Paeth,
@@ -153,7 +158,7 @@ pub(crate) fn filter_ultrafast(
 }
 
 // Inspired by fpnge's per-row predictor selection (https://github.com/veluca93/fpnge).
-// Sample 16 bytes every 64 bytes, or every 128 for rows of at least 4 KiB.
+// Sample 16-byte windows along the row.
 // Leading zeros reward small signed residuals.
 fn ultrafast_filter(
     row: &[u8],
@@ -178,6 +183,14 @@ fn ultrafast_filter(
         UltrafastFilters::Paeth => return 4,
         UltrafastFilters::WithoutAverage => ultrafast_scores::<false>(row, above, bpp),
         UltrafastFilters::All => ultrafast_scores::<true>(row, above, bpp),
+        UltrafastFilters::Fast => {
+            let mut scores = ultrafast_scores::<true>(row, above, bpp);
+            // Prefer vertical copies when noisy samples on flat regions nearly tie.
+            if bpp == 4 {
+                scores[1] += scores[1] / 100;
+            }
+            scores
+        }
     };
     let mut best = usize::from(fallback - 1);
     for k in 0..4 {
@@ -186,6 +199,34 @@ fn ultrafast_filter(
         }
     }
     best as u8 + 1
+}
+
+#[test]
+fn fast_and_ultrafast_detect_edges_between_rgb_stripes() {
+    let row = std::array::from_fn::<_, 768, _>(|i| 20 + (i / 96) as u8 * 24);
+    let above = row.map(|v| v - 1);
+    for mode in [
+        UltrafastFilters::Fast,
+        UltrafastFilters::All,
+        UltrafastFilters::WithoutAverage,
+    ] {
+        assert_eq!(ultrafast_filter(&row, &above, 3, 2, mode), 4);
+    }
+}
+
+#[test]
+fn fast_prefers_up_on_nearly_identical_rgba_rows() {
+    let row = [10; 260];
+    let mut above = row;
+    above[4] = 9;
+    assert_eq!(
+        ultrafast_filter(&row, &above, 4, 2, UltrafastFilters::All),
+        1
+    );
+    assert_eq!(
+        ultrafast_filter(&row, &above, 4, 2, UltrafastFilters::Fast),
+        2
+    );
 }
 
 #[test]
@@ -216,6 +257,9 @@ fn ultrafast_selects_predictors_for_mixed_rows() {
             let encoded = encode(UltrafastFilters::All);
             assert_eq!(encoded[0], filter, "bpp={bpp}");
             assert!(encoded[1 + bpp..].iter().all(|&v| v == 0));
+            if matches!(bpp, 3 | 4) {
+                assert_eq!(encode(UltrafastFilters::Fast), encoded);
+            }
             assert_ne!(encode(UltrafastFilters::WithoutAverage)[0], 3);
             // Identical rows still use Up even when the band selects Paeth.
             assert_eq!(
@@ -258,8 +302,12 @@ mod neon {
         // SAFETY: Each vector fits both rows, including the loads shifted by bpp.
         unsafe {
             let mut scores = [vdupq_n_u32(0); 4];
-            let step = if row.len() >= 4096 { 128 } else { 64 };
+            let step = super::sample_step(row.len());
             let count = 1 + (row.len() - 16 - bpp) / step;
+            // Each lane sums four weights of up to eight per window.
+            if count > u32::MAX as usize / 32 {
+                return super::scalar::ultrafast_scores::<AVERAGE>(row, above, bpp);
+            }
             for j in 0..count {
                 let i = bpp + j * step;
                 let x = vld1q_u8(row.as_ptr().add(i));

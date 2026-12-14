@@ -42,9 +42,9 @@ pub mod internals {
 /// Individual inputs may compress better at a cheaper level.
 #[derive(Clone, Copy, Debug)]
 pub enum Level {
-    /// Adaptive Huffman codes, zero runs, and stored fallback. Ignores distance hints.
+    /// Adaptive Huffman codes, repeated bytes, and stored fallback. Ignores distance hints.
     Ultrafast,
-    /// Greedy search with one dictionary entry per hash and reusable block storage.
+    /// One dictionary entry per hash, short-match lookahead and reusable block storage.
     Fast,
     Balance,
     High,
@@ -105,7 +105,7 @@ fn settings(level: Level) -> scanline::Options {
         refine: 0,
     };
     match level {
-        Level::Ultrafast => unreachable!("separate zero-run encoder"),
+        Level::Ultrafast => unreachable!("separate run encoder"),
         Level::Fast => scanline::Options {
             block_size: 384 * 1024,
             ..base
@@ -165,6 +165,19 @@ impl<W: Write> Compressor<W> {
         })
     }
 
+    /// Pass filtered PNG scanline geometry independently of the distance hints.
+    #[cfg(any(feature = "internals", test))]
+    #[doc(hidden)]
+    pub fn pixel_layout(&mut self, row: usize, bpp: usize, rgb8: bool) {
+        if let Engine::Standard(enc) = &mut self.0
+            && (2..=8).contains(&bpp)
+            && row > bpp
+            && (row - 1).is_multiple_of(bpp)
+        {
+            enc.parser.pixel_layout(row, bpp, rgb8);
+        }
+    }
+
     /// Consume the entire chunk, writing finalized bytes to the sink.
     pub fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
         match &mut self.0 {
@@ -209,9 +222,9 @@ impl<W: Write> Standard<W> {
         let mut distances = [0; 4];
         let mut distance_count = 0;
         for distance in config.extra_distances {
-            // Only Balance needs a hint to cover distance one.
+            // The higher presets already probe distance one.
             if !(1..=32768).contains(&distance)
-                || (distance == 1 && !matches!(level, Level::Balance))
+                || (distance == 1 && !matches!(level, Level::Fast | Level::Balance))
                 || distances[..distance_count].contains(&distance)
             {
                 continue;
@@ -417,6 +430,54 @@ mod tests {
                 encoder.write(chunk).unwrap();
             }
             assert_eq!(encoder.finish().unwrap(), expected, "length {len}");
+        }
+    }
+
+    #[test]
+    fn pixel_search_preserves_chunking() {
+        for level in [Level::Fast, Level::Balance, Level::High, Level::Extra] {
+            for b in [2, 3, 4, 6, 8] {
+                let row = b * 191 + 1;
+                let options = Options {
+                    extra_distances: [row, b, 0, 0],
+                    ..Default::default()
+                };
+                // Sparse, textured, then sparse RGBA scanlines exercise both
+                // hash-width transitions across Fast block boundaries.
+                let sparse = matches!(level, Level::Fast) && b == 4;
+                let rows = if sparse { 1100 } else { 420 };
+                let raw: Vec<_> = (0..row * rows)
+                    .map(|i| {
+                        if i % row == 0 {
+                            (i / row % 5) as u8
+                        } else if sparse && !(row * 520..row * 1024).contains(&i) {
+                            0
+                        } else if i % 231 < 190 {
+                            ((i % row) % 23) as u8
+                        } else {
+                            ((i * 13 + i / 53) % 256) as u8
+                        }
+                    })
+                    .collect();
+                let mut full = Compressor::new(Vec::new(), level, options);
+                let rgb8 = b == 3 || b == 4;
+                full.pixel_layout(row, b, rgb8);
+                full.write(&raw).unwrap();
+                let expected = full.finish().unwrap();
+                for size in [97, row, 32767] {
+                    let mut enc = Compressor::new(Vec::new(), level, options);
+                    enc.pixel_layout(row, b, rgb8);
+                    for part in raw.chunks(size) {
+                        enc.write(part).unwrap();
+                    }
+                    let z = enc.finish().unwrap();
+                    assert!(z == expected, "level={level:?}, bpp={b}, chunk={size}");
+                    assert_eq!(
+                        miniz_oxide::inflate::decompress_to_vec_zlib(&z).unwrap(),
+                        raw
+                    );
+                }
+            }
         }
     }
 

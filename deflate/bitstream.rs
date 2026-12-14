@@ -97,15 +97,18 @@ pub fn frequencies(tokens: &[Token]) -> Histogram {
 /// Build a complete tree, including a second one-bit code for singleton alphabets.
 pub fn code_lengths(freqs: &[u32], max_bits: u8) -> Vec<u8> {
     let mut lens = vec![0; freqs.len()];
-    let mut leaves: Vec<_> = freqs
-        .iter()
-        .enumerate()
-        .filter_map(|(i, &f)| (f != 0).then_some((u64::from(f), i)))
-        .collect();
+    // Preserve frequency and symbol tie order in one sortable key.
+    let mut leaves = Vec::with_capacity(freqs.len());
+    leaves.extend(
+        freqs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &f)| (f != 0).then_some((u64::from(f) << 32) | i as u64)),
+    );
     let n = leaves.len();
     if n < 2 {
         lens[0] = 1;
-        lens[leaves.first().map_or(1, |&(_, i)| i.max(1))] = 1;
+        lens[leaves.first().map_or(1, |&v| (v as u32 as usize).max(1))] = 1;
         return lens;
     }
     assert!(n <= 1 << max_bits);
@@ -118,9 +121,9 @@ pub fn code_lengths(freqs: &[u32], max_bits: u8) -> Vec<u8> {
     for parent in n..2 * n - 1 {
         let mut sum = 0;
         for _ in 0..2 {
-            if leaf < n && (branch == sums.len() || leaves[leaf].0 <= sums[branch]) {
+            if leaf < n && (branch == sums.len() || (leaves[leaf] >> 32) <= sums[branch]) {
                 parents[leaf] = parent;
-                sum += leaves[leaf].0;
+                sum += leaves[leaf] >> 32;
                 leaf += 1;
             } else {
                 parents[n + branch] = parent;
@@ -134,7 +137,8 @@ pub fn code_lengths(freqs: &[u32], max_bits: u8) -> Vec<u8> {
         parents[i] = 1 + parents[parents[i]];
     }
     if parents[..n].iter().all(|&d| d <= max_bits as usize) {
-        for (i, &(_, symbol)) in leaves.iter().enumerate() {
+        for (i, &v) in leaves.iter().enumerate() {
+            let symbol = v as u32 as usize;
             lens[symbol] = parents[i] as u8;
         }
         return lens;
@@ -142,6 +146,10 @@ pub fn code_lengths(freqs: &[u32], max_bits: u8) -> Vec<u8> {
 
     // Length-limited package-merge. Each level merges leaves with adjacent
     // pairs from the previous level. Unpack the cheapest 2n-2 final entries.
+    let leaves: Vec<_> = leaves
+        .into_iter()
+        .map(|v| (v >> 32, v as u32 as usize))
+        .collect();
     let mut level = leaves.clone();
     let mut pairs = Vec::new();
     for _ in 1..max_bits {
@@ -345,7 +353,9 @@ fn reprice_header(lens: &[u8], model: &[u8]) -> Header {
         price[i] = u16::from(if n == 0 { 7 } else { n }) + u16::from(RUN_EXTRA[i]);
     }
     let mut cost = [0u16; 317];
-    let mut choice = [(0u8, 0u8, 0usize); 316];
+    let mut choice = [(0u8, 0u8, 0u8); 316]; // For code 18 the legal suffix window slides left by one.
+    // Prefer the smaller take on a tie, as in the forward scan below.
+    let mut zero_min = 0;
     let mut run = 0;
     for at in (0..lens.len()).rev() {
         let value = lens[at];
@@ -364,11 +374,29 @@ fn reprice_header(lens: &[u8], model: &[u8]) -> Header {
             } else if value != 0 {
                 continue;
             }
+            if sym == 18 && run >= 11 {
+                if run == 11 || cost[at + 11] <= cost[zero_min] {
+                    zero_min = at + 11;
+                } else if zero_min > at + 138 {
+                    zero_min = at + 11;
+                    for pos in at + 12..=at + 138 {
+                        if cost[pos] < cost[zero_min] {
+                            zero_min = pos;
+                        }
+                    }
+                }
+                let bits = price[18] + cost[zero_min];
+                if bits < cost[at] {
+                    cost[at] = bits;
+                    choice[at] = (18, (zero_min - at - 11) as u8, (zero_min - at) as u8);
+                }
+                continue;
+            }
             for take in min..=max.min(run) {
                 let bits = price[sym] + cost[at + take];
                 if bits < cost[at] {
                     cost[at] = bits;
-                    choice[at] = (sym as u8, (take - min) as u8, take);
+                    choice[at] = (sym as u8, (take - min) as u8, take as u8);
                 }
             }
         }
@@ -378,7 +406,7 @@ fn reprice_header(lens: &[u8], model: &[u8]) -> Header {
     while at < lens.len() {
         let (sym, extra, take) = choice[at];
         items.push((sym, extra));
-        at += take;
+        at += usize::from(take);
     }
     Header::new(items)
 }
@@ -504,7 +532,9 @@ impl Dynamic {
         }
         let mut best = Self::new(lit, dist, mode, 15);
         if max_bits == 0 || max_bits == 2 {
-            for limit in 10..15 {
+            // Larger limits reproduce the original tree.
+            let max_depth = *best.lit.iter().chain(&best.dist).max().unwrap();
+            for limit in 10..max_depth {
                 let trial = Self::new(lit, dist, mode, limit);
                 if trial.bits < best.bits {
                     best = trial;

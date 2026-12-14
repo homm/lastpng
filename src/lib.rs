@@ -1175,15 +1175,33 @@ fn stream_rows(
 
     let mut filtered = Vec::with_capacity(stride + 1);
     let mut previous = 0;
+    let distributed = fast
+        && matches!(strategy, RowFilter::Adaptive)
+        && matches!(image.color, ColorType::Rgb | ColorType::Rgba)
+        && stride > 256;
     let mut repair = TransparentRows::default();
     row_ops::with_paeth!(|filter_paeth| {
         image
             .layout
             .try_visit_rows(image.rows, &above, |y, row, prev| {
-                filtered.clear();
+                if !distributed {
+                    filtered.clear();
+                }
                 match &mut strategy {
                     RowFilter::Fixed(filter) => {
                         append_fixed_row(&mut filtered, row, prev, bpp, *filter)
+                    }
+                    RowFilter::Adaptive if distributed => {
+                        filtered.resize(stride + 1, 0);
+                        row_ops::filter_ultrafast(
+                            &mut filtered,
+                            row,
+                            prev,
+                            bpp,
+                            2,
+                            &above,
+                            row_ops::UltrafastFilters::Fast,
+                        );
                     }
                     RowFilter::Adaptive if fast => append_scored_row::<true>(
                         &mut filtered,
@@ -1363,6 +1381,15 @@ fn compress(
             fixed.map_or(RowFilter::Adaptive, RowFilter::Fixed)
         };
         compressor = Compressor::new(out, deflate_level, options);
+        if matches!(
+            level,
+            Level::Fast | Level::Balance | Level::High | Level::Extra
+        ) && bpp > 1
+        {
+            let rgb8 = image.depth == BitDepth::Eight
+                && matches!(image.color, ColorType::Rgb | ColorType::Rgba);
+            compressor.pixel_layout(row_len, bpp, rgb8);
+        }
         stream_rows(image, stride, bpp, level, strategy, |row| {
             compressor.write(row)
         })?;

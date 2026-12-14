@@ -1,4 +1,4 @@
-//! Low-latency DEFLATE for filtered scanlines, with distance-one zero runs.
+//! Low-latency DEFLATE for filtered scanlines, with distance-one byte runs.
 use super::{Adler32, bitstream};
 use std::collections::VecDeque;
 use std::io::{self, Write};
@@ -19,6 +19,7 @@ struct Tree {
     ))]
     lut: [[u8; 32]; 2],
     runs: [u32; 259],
+    zero_runs: [u32; 259],
     lengths: Vec<u8>,
     codes: Vec<u16>,
     // The upper word holds the length. Adding up to four 14-bit codes
@@ -109,6 +110,19 @@ impl Tree {
                 })
             }),
             runs,
+            zero_runs: {
+                let mut entries = runs;
+                let bits = u32::from(lengths[0]);
+                let mut value = 0;
+                for n in 1..20 {
+                    value = (value << bits) | u32::from(codes[0]);
+                    let cost = bits * n as u32;
+                    if cost < entries[n] >> 24 {
+                        entries[n] = (cost << 24) | value;
+                    }
+                }
+                entries
+            },
             lengths,
             codes,
             literals,
@@ -116,7 +130,7 @@ impl Tree {
     }
 
     // In 16-bit residuals the high byte is often -4..=3. Store both
-    // byte orders because zero runs and row tags can change alignment.
+    // byte orders because runs and row tags can change alignment.
     #[cfg(all(target_arch = "x86_64", any(feature = "internals", test)))]
     fn prepare_pairs(&mut self) {
         self.pairs = (0usize..4096)
@@ -183,7 +197,7 @@ impl Bits<'_> {
     }
 
     // Keep the hot loop independent of the output writer so the literal
-    // and zero-run paths can be compiled together inside this crate.
+    // and run paths can be compiled together inside this crate.
     #[cfg_attr(target_arch = "x86_64", inline(always))]
     #[cfg_attr(not(target_arch = "x86_64"), inline(never))]
     // SAFETY: FAST on x86_64 requires AVX2, BMI2 and POPCNT.
@@ -208,22 +222,38 @@ impl Bits<'_> {
             .each_ref()
             .map(|a| unsafe { vld1q_u8_x2(a.as_ptr()) });
         while let Some(bytes) = input.first_chunk::<8>() {
-            if *bytes == [0; 8] {
-                #[cfg(target_arch = "x86_64")]
-                let n = if FAST {
-                    // SAFETY: Only encode_avx2 instantiates FAST on x86.
-                    unsafe { Self::zero_run_avx2(input) }
-                } else {
+            let byte = bytes[0];
+            if *bytes == [byte; 8] {
+                let n = if byte == 0 {
+                    #[cfg(target_arch = "x86_64")]
+                    if FAST {
+                        // SAFETY: Only encode_avx2 instantiates FAST on x86.
+                        unsafe { Self::zero_run_avx2(input) }
+                    } else {
+                        Self::zero_run(input)
+                    }
+                    #[cfg(not(target_arch = "x86_64"))]
                     Self::zero_run(input)
+                } else {
+                    8 + input[8..].iter().take_while(|&&x| x == byte).count()
                 };
-                #[cfg(not(target_arch = "x86_64"))]
-                let n = Self::zero_run(input);
                 let len = (n - 1).min(258);
-                let first = tree.runs[len];
-                let zero = tree.literals[0];
-                let bits = (zero >> 32) as u32;
+                let first = if byte == 0 {
+                    tree.zero_runs[len]
+                } else {
+                    tree.runs[len]
+                };
+                let literal = tree.literals[byte as usize];
+                let bits = (literal >> 32) as u32;
+                if byte != 0 && len as u32 * bits < first >> 24 {
+                    for _ in 0..n {
+                        self.put(u64::from(literal as u32), bits);
+                    }
+                    input = &input[n..];
+                    continue;
+                }
                 self.put(
-                    u64::from(zero as u32) | (u64::from(first & 0xffffff) << bits),
+                    u64::from(literal as u32) | (u64::from(first & 0xffffff) << bits),
                     bits + (first >> 24),
                 );
                 let mut left = n - 1 - len;
@@ -244,7 +274,7 @@ impl Bits<'_> {
                     left = 0;
                 }
                 for _ in 0..left {
-                    self.symbol(0);
+                    self.symbol(byte as usize);
                 }
                 input = &input[n..];
             } else {
@@ -253,7 +283,7 @@ impl Bits<'_> {
                     target_feature = "neon",
                     target_endian = "little"
                 ))]
-                if FAST && input.len() >= 16 && input[8..16] != [0; 8] {
+                if FAST && input.len() >= 16 && input[8..16] != [input[8]; 8] {
                     // SAFETY: Both eight-byte groups are present. TBL returns zero
                     // outside [-16, 15], and long codes have zero length in the table.
                     // USHL uses the low byte of each lane for the shift count.
@@ -298,7 +328,7 @@ impl Bits<'_> {
                     continue;
                 }
                 #[cfg(target_arch = "x86_64")]
-                if FAST && input.len() >= 16 && input[8..16] != [0; 8] {
+                if FAST && input.len() >= 16 && input[8..16] != [input[8]; 8] {
                     use std::arch::x86_64::*;
                     // Short residual lookup inspired by fpnge.
                     // https://github.com/veluca93/fpnge/blob/d7c0810f2d7029c58a054740c46ca131a6281410/fpnge.cc#L2945
@@ -671,9 +701,17 @@ impl<W: Write> Encoder<W> {
 mod tests {
     use super::super::{Level, Options, compress};
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(
+        target_arch = "x86_64",
+        all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little"
+        )
+    ))]
     #[test]
-    fn avx2_matches_portable_stream_at_every_initial_bit_offset() {
+    fn simd_matches_portable_stream_at_every_initial_bit_offset() {
+        #[cfg(target_arch = "x86_64")]
         if !(is_x86_feature_detected!("avx2")
             && is_x86_feature_detected!("bmi2")
             && is_x86_feature_detected!("popcnt"))
@@ -682,6 +720,8 @@ mod tests {
         }
         let short = [1, 0, 255, 2, 254, 3, 253, 4];
         let mut input = short.repeat(2);
+        input.extend(short);
+        input.extend([9; 16]);
         for n in [
             0, 1, 4, 7, 8, 9, 15, 16, 31, 32, 39, 40, 41, 258, 259, 516, 777,
         ] {
@@ -692,8 +732,13 @@ mod tests {
         }
         let mut sample = short.repeat(1024);
         sample.extend([5; 16]);
-        let mut tree = super::Tree::new(&sample);
-        tree.prepare_pairs();
+        let tree = super::Tree::new(&sample);
+        #[cfg(target_arch = "x86_64")]
+        let tree = {
+            let mut tree = tree;
+            tree.prepare_pairs();
+            tree
+        };
         // The last zero run ends at the first nonzero byte below. Eight
         // 8-bit codes fill the second word, but must fall back in the first.
         assert_eq!(tree.lengths[5], 8);
@@ -716,7 +761,10 @@ mod tests {
                 // SAFETY: CPU features were checked above. The buffer starts initialized.
                 unsafe {
                     if fast {
-                        bits.encode_avx2(&input)
+                        #[cfg(target_arch = "x86_64")]
+                        bits.encode_avx2(&input);
+                        #[cfg(target_arch = "aarch64")]
+                        bits.encode::<true>(&input);
                     } else {
                         bits.encode::<false>(&input)
                     }
@@ -799,7 +847,8 @@ mod tests {
         use super::super::bitstream::{Token, tests::decode_zlib};
         let block = super::BLOCK_BYTES;
         let mut data = vec![0; 2 * block];
-        data.resize(4 * block, b'a');
+        // Alternate unseen bytes so the middle chunks cannot use distance-one runs.
+        data.extend_from_slice(&[b'a', b'b'].repeat(block));
         data.resize(6 * block, 0);
 
         let stream = compress(&data, Level::Ultrafast, Options::default());
@@ -813,7 +862,15 @@ mod tests {
             [2 * block, block, block, 2 * block, 0]
         );
         for b in &blocks[1..3] {
-            assert!(b.tokens.iter().all(|&token| token == Token::Literal(b'a')));
+            assert!(
+                b.tokens
+                    .iter()
+                    .copied()
+                    .eq([Token::Literal(b'a'), Token::Literal(b'b')]
+                        .into_iter()
+                        .cycle()
+                        .take(block))
+            );
         }
 
         // Equal literal frequencies leave no room for header savings.
@@ -863,7 +920,7 @@ mod tests {
     }
 
     #[test]
-    fn literals_zero_runs_and_chunk_boundaries_round_trip() {
+    fn literals_and_byte_runs_round_trip_across_chunk_boundaries() {
         let mut data = Vec::new();
         for pair in 0..=u16::MAX {
             data.extend_from_slice(&pair.to_le_bytes());
@@ -871,6 +928,10 @@ mod tests {
         for n in 0..=521 {
             data.push(255);
             data.resize(data.len() + n, 0);
+        }
+        for n in 0..=521 {
+            data.resize(data.len() + n, 255);
+            data.push(0);
         }
         let block = super::BLOCK_BYTES;
         for n in [

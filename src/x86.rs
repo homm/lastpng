@@ -68,7 +68,7 @@ unsafe fn scores_sse41<const AVERAGE: bool>(row: &[u8], above: &[u8], bpp: usize
     let low = _mm_setr_epi8(8, 7, 6, 6, 5, 5, 5, 5, 4, 4, 4, 4, 4, 4, 4, 4);
     let high = _mm_setr_epi8(8, 3, 2, 2, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0);
     let mask = _mm_set1_epi8(15);
-    let step = if row.len() >= 4096 { 128 } else { 64 };
+    let step = super::sample_step(row.len());
     let count = 1 + (row.len() - 16 - bpp) / step;
     for j in 0..count {
         let i = bpp + j * step;
@@ -107,7 +107,7 @@ unsafe fn scores_avx2<const AVERAGE: bool>(row: &[u8], above: &[u8], bpp: usize)
     let low = _mm256_broadcastsi128_si256(low);
     let high = _mm256_broadcastsi128_si256(high);
     let mask = _mm256_set1_epi8(15);
-    let step = if row.len() >= 4096 { 128 } else { 64 };
+    let step = super::sample_step(row.len());
     let count = 1 + (row.len() - 16 - bpp) / step;
     for j in (0..count).step_by(2) {
         let i = bpp + j * step;
