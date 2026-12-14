@@ -172,7 +172,7 @@ pub fn code_lengths(freqs: &[u32], max_bits: u8) -> Vec<u8> {
 }
 
 // Deflate emits canonical codes most significant bit first into a little-endian stream.
-fn canonical(lens: &[u8]) -> Vec<u16> {
+pub(super) fn canonical(lens: &[u8]) -> Vec<u16> {
     let mut next = [0u32; 16];
     for &len in lens {
         if len != 0 {
@@ -195,6 +195,20 @@ fn canonical(lens: &[u8]) -> Vec<u16> {
             ((*code - 1).reverse_bits() >> (32 - len)) as u16
         })
         .collect()
+}
+
+pub(super) fn run_header(bytes: &mut Vec<u8>, pending: &mut u64, count: &mut u32, lens: &[u8]) {
+    let mut writer = Writer {
+        bytes: std::mem::take(bytes),
+        pending: *pending,
+        count: *count as u8,
+    };
+    writer.put(4, 3);
+    header(lens, &[1], 0).write(&mut writer, lens.len(), 1);
+    writer.align_prefix();
+    *bytes = writer.bytes;
+    *pending = writer.pending;
+    *count = writer.count.into();
 }
 
 fn fixed_lengths() -> ([u8; 288], [u8; 32]) {
@@ -1082,6 +1096,42 @@ pub(crate) mod tests {
         let stream = encode_zlib(&raw, &blocks, 2, 15);
         assert_eq!(stream[2] & 6, 2);
         assert_eq!(decompress_to_vec_zlib(&stream).unwrap(), raw);
+    }
+
+    #[test]
+    fn literal_runs_match_scalar_output_at_every_bit_offset() {
+        let mut lit = [0u8; 257];
+        for (i, bits) in lit[..=15].iter_mut().enumerate() {
+            *bits = i as u8;
+        }
+        lit[256] = 15;
+        let codes = canonical(&lit);
+        let raw = [
+            15, 15, 15, 15, 14, 13, 12, 11, 1, 1, 1, 1, 1, 1, 1, 1, 15, 1, 15, 1, 15, 1, 15,
+        ];
+        for offset in 0..8 {
+            for n in 0..=raw.len() {
+                let mut expected = Writer::default();
+                let mut actual = Writer::default();
+                expected.put((1 << offset) - 1, offset);
+                actual.put((1 << offset) - 1, offset);
+                for &byte in &raw[..n] {
+                    expected.put(codes[byte as usize], lit[byte as usize]);
+                }
+                expected.put(codes[256], lit[256]);
+                expected.align();
+                write_sequences(
+                    &mut actual,
+                    &[],
+                    &raw[..n],
+                    expected.bytes.len() * 8,
+                    &lit,
+                    &[1, 1],
+                );
+                actual.align();
+                assert_eq!(actual.bytes, expected.bytes, "offset={offset}, n={n}");
+            }
+        }
     }
 
     #[test]

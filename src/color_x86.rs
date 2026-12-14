@@ -2,6 +2,21 @@ use super::Analysis;
 use crate::row_ops::{Backend, backend};
 use std::arch::x86_64::*;
 
+#[target_feature(enable = "avx2")]
+pub(super) unsafe fn pack_bilevel<const INVERT: bool>(row: &[u8], out: &mut [u8]) -> usize {
+    // PNG writes the leftmost pixel into the high bit of each byte.
+    let order = _mm256_broadcastsi128_si256(_mm_setr_epi8(
+        7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8,
+    ));
+    for (src, dst) in row.as_chunks::<32>().0.iter().zip(out.chunks_exact_mut(4)) {
+        // SAFETY: One full 32-byte chunk.
+        let data = unsafe { _mm256_loadu_si256(src.as_ptr().cast()) };
+        let mask = _mm256_movemask_epi8(_mm256_shuffle_epi8(data, order));
+        dst.copy_from_slice(&(if INVERT { !mask } else { mask }).to_le_bytes());
+    }
+    row.len() / 32 * 4
+}
+
 pub(super) fn alpha(row: &[u8]) -> u64 {
     for pixel in row[..row.len().min(16)].as_chunks::<4>().0 {
         if pixel[3] != 0 && pixel[3] != 255 {

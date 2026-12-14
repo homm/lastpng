@@ -35,7 +35,7 @@ impl Adler32 {
         // contains whole vectors, leaving only the tail for scalar code.
         match backend() {
             Backend::Avx2 if bytes.len() >= 256 => {
-                let (body, tail) = bytes.split_at(bytes.len() & !31);
+                let (body, tail) = bytes.split_at(bytes.len() & !63);
                 unsafe { self.write_avx2(body) };
                 tail
             }
@@ -58,22 +58,26 @@ impl Adler32 {
         );
         let zero = _mm256_setzero_si256();
         let ones = _mm256_set1_epi16(1);
-        // The largest weighted byte pair is 255 * (32 + 31), within i16.
+        let high = _mm256_add_epi8(weights, _mm256_set1_epi8(32));
+        // The largest weighted byte pair is 255 * (64 + 63), within i16.
         // Reduce before the Adler bound of 5552 bytes to keep all sums in u32.
-        for batch in body.chunks(5536) {
+        for batch in body.chunks(5504) {
             let mut sums = zero;
             let mut prior = zero;
             let mut weighted = zero;
-            for chunk in batch.as_chunks::<32>().0 {
-                // SAFETY: Each chunk contains exactly one unaligned vector.
-                let x = unsafe { _mm256_lddqu_si256(chunk.as_ptr().cast()) };
+            for chunk in batch.as_chunks::<64>().0 {
+                // SAFETY: Each chunk contains two complete vectors.
+                let x = unsafe { _mm256_loadu_si256(chunk.as_ptr().cast()) };
+                let y = unsafe { _mm256_loadu_si256(chunk.as_ptr().add(32).cast()) };
                 prior = _mm256_add_epi32(prior, sums);
-                sums = _mm256_add_epi32(sums, _mm256_sad_epu8(x, zero));
-                let pairs = _mm256_maddubs_epi16(x, weights);
-                weighted = _mm256_add_epi32(weighted, _mm256_madd_epi16(pairs, ones));
+                let bytes = _mm256_add_epi32(_mm256_sad_epu8(x, zero), _mm256_sad_epu8(y, zero));
+                sums = _mm256_add_epi32(sums, bytes);
+                let p = _mm256_madd_epi16(_mm256_maddubs_epi16(x, high), ones);
+                let q = _mm256_madd_epi16(_mm256_maddubs_epi16(y, weights), ones);
+                weighted = _mm256_add_epi32(weighted, _mm256_add_epi32(p, q));
             }
-            // Each later vector adds another 32 to all earlier byte weights.
-            let total = _mm256_add_epi32(weighted, _mm256_slli_epi32::<5>(prior));
+            // Each later chunk adds another 64 to all earlier byte weights.
+            let total = _mm256_add_epi32(weighted, _mm256_slli_epi32::<6>(prior));
             let sum = |v: __m256i| {
                 // SAFETY: The vector contains exactly eight u32 lanes.
                 unsafe { std::mem::transmute::<__m256i, [u32; 8]>(v) }

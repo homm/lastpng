@@ -1,4 +1,33 @@
 pub(crate) mod scalar {
+    #[cfg(any(test, not(all(target_arch = "aarch64", target_feature = "neon"))))]
+    pub(super) fn ultrafast_scores<const AVERAGE: bool>(
+        row: &[u8],
+        above: &[u8],
+        bpp: usize,
+    ) -> [u64; 4] {
+        let mut scores = [0u64; 4];
+        for start in (bpp..=row.len() - 16).step_by(if row.len() >= 4096 { 128 } else { 64 }) {
+            for i in start..start + 16 {
+                let a = row[i - bpp];
+                let b = above[i];
+                let c = above[i - bpp];
+                let avg = ((u16::from(a) + u16::from(b)) / 2) as u8;
+                for (k, (score, pred)) in scores
+                    .iter_mut()
+                    .zip([a, b, avg, crate::paeth(a, b, c)])
+                    .enumerate()
+                {
+                    if !AVERAGE && k == 2 {
+                        continue;
+                    }
+                    let diff = (row[i].wrapping_sub(pred) as i8).unsigned_abs();
+                    *score += u64::from(diff.leading_zeros());
+                }
+            }
+        }
+        scores
+    }
+
     #[cfg_attr(target_arch = "x86_64", inline(always))]
     #[cfg_attr(not(target_arch = "x86_64"), inline)]
     pub(crate) fn filter_paeth(
@@ -94,6 +123,109 @@ pub(crate) fn all_bilevel(rows: &[&[u8]]) -> bool {
     rows.iter().all(|row| is_bilevel(row))
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum UltrafastFilters {
+    All,
+    WithoutAverage,
+    Paeth,
+}
+
+pub(crate) fn filter_ultrafast(
+    dst: &mut [u8],
+    row: &[u8],
+    above: &[u8],
+    bpp: usize,
+    fallback: u8,
+    zero: &[u8],
+    mode: UltrafastFilters,
+) {
+    if row == above {
+        dst[0] = 2;
+        dst[1..].fill(0);
+        return;
+    }
+    let filter = ultrafast_filter(row, above, bpp, fallback, mode);
+    dst[0] = filter;
+    let above = if above.is_empty() { zero } else { above };
+    with_paeth!(|paeth| {
+        crate::filter_span(row, above, bpp, filter, 0, &mut dst[1..], &paeth);
+    });
+}
+
+// Inspired by fpnge's per-row predictor selection (https://github.com/veluca93/fpnge).
+// Sample 16 bytes every 64 bytes, or every 128 for rows of at least 4 KiB.
+// Leading zeros reward small signed residuals.
+fn ultrafast_filter(
+    row: &[u8],
+    above: &[u8],
+    bpp: usize,
+    fallback: u8,
+    mode: UltrafastFilters,
+) -> u8 {
+    if above.is_empty() || row.len() < bpp + 16 {
+        return fallback;
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    use neon::ultrafast_scores;
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        all(target_arch = "aarch64", target_feature = "neon")
+    )))]
+    use scalar::ultrafast_scores;
+    #[cfg(target_arch = "x86_64")]
+    use x86::ultrafast_scores;
+    let totals = match mode {
+        UltrafastFilters::Paeth => return 4,
+        UltrafastFilters::WithoutAverage => ultrafast_scores::<false>(row, above, bpp),
+        UltrafastFilters::All => ultrafast_scores::<true>(row, above, bpp),
+    };
+    let mut best = usize::from(fallback - 1);
+    for k in 0..4 {
+        if totals[k] > totals[best] {
+            best = k;
+        }
+    }
+    best as u8 + 1
+}
+
+#[test]
+fn ultrafast_selects_predictors_for_mixed_rows() {
+    for bpp in [1, 2, 3, 4, 6, 8] {
+        // Paeth predicts the flat prefix from the left and the textured suffix from above.
+        let above: Vec<_> = (0..257)
+            .map(|i| if i < 32 { 0 } else { (i * 73 + 17) as u8 })
+            .collect();
+        for filter in 1..=4 {
+            let mut row = vec![0u8; above.len()];
+            for i in 0..row.len() {
+                let a = i.checked_sub(bpp).map_or(0, |x| row[x]);
+                let b = above[i];
+                row[i] = match filter {
+                    1 => 91,
+                    2 => b,
+                    3 => ((u16::from(a) + u16::from(b)) / 2) as u8,
+                    _ if i < 32 => 1,
+                    _ => b,
+                };
+            }
+            let encode = |mode| {
+                let mut encoded = vec![0; row.len() + 1];
+                filter_ultrafast(&mut encoded, &row, &above, bpp, 2, &[], mode);
+                encoded
+            };
+            let encoded = encode(UltrafastFilters::All);
+            assert_eq!(encoded[0], filter, "bpp={bpp}");
+            assert!(encoded[1 + bpp..].iter().all(|&v| v == 0));
+            assert_ne!(encode(UltrafastFilters::WithoutAverage)[0], 3);
+            // Identical rows still use Up even when the band selects Paeth.
+            assert_eq!(
+                encode(UltrafastFilters::Paeth)[0],
+                if filter == 2 { 2 } else { 4 }
+            );
+        }
+    }
+}
+
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 mod neon {
     use super::scalar;
@@ -113,6 +245,48 @@ mod neon {
                 hi,
                 vbslq_u8(vcleq_u8(h, vshrq_n_u8::<1>(l)), lo, c),
             )
+        }
+    }
+
+    pub(super) fn ultrafast_scores<const AVERAGE: bool>(
+        row: &[u8],
+        above: &[u8],
+        bpp: usize,
+    ) -> [u64; 4] {
+        assert_eq!(row.len(), above.len());
+        assert!(row.len() >= bpp + 16);
+        // SAFETY: Each vector fits both rows, including the loads shifted by bpp.
+        unsafe {
+            let mut scores = [vdupq_n_u32(0); 4];
+            let step = if row.len() >= 4096 { 128 } else { 64 };
+            let count = 1 + (row.len() - 16 - bpp) / step;
+            for j in 0..count {
+                let i = bpp + j * step;
+                let x = vld1q_u8(row.as_ptr().add(i));
+                let a = vld1q_u8(row.as_ptr().add(i - bpp));
+                let b = vld1q_u8(above.as_ptr().add(i));
+                let c = vld1q_u8(above.as_ptr().add(i - bpp));
+                for (k, (score, pred)) in scores
+                    .iter_mut()
+                    .zip([a, b, vhaddq_u8(a, b), paeth_neon(a, b, c)])
+                    .enumerate()
+                {
+                    if !AVERAGE && k == 2 {
+                        continue;
+                    }
+                    let diff = vabsq_s8(vreinterpretq_s8_u8(vsubq_u8(x, pred)));
+                    let weight = vclzq_u8(vreinterpretq_u8_s8(diff));
+                    #[cfg(target_feature = "dotprod")]
+                    {
+                        *score = vdotq_u32(*score, weight, vdupq_n_u8(1));
+                    }
+                    #[cfg(not(target_feature = "dotprod"))]
+                    {
+                        *score = vpadalq_u16(*score, vpaddlq_u8(weight));
+                    }
+                }
+            }
+            scores.map(|s| vaddlvq_u32(s))
         }
     }
 
@@ -166,6 +340,24 @@ mod neon {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn ultrafast_scores_match_scalar_across_sample_boundaries() {
+            let row = std::array::from_fn::<_, 4120, _>(|i| (i * 71 + 128) as u8);
+            let above = std::array::from_fn::<_, 4120, _>(|i| (i * 23) as u8);
+            for bpp in [1, 2, 3, 4, 6, 8] {
+                for n in (bpp + 16..=273).chain(4095..=row.len()) {
+                    assert_eq!(
+                        ultrafast_scores::<true>(&row[..n], &above[..n], bpp),
+                        scalar::ultrafast_scores::<true>(&row[..n], &above[..n], bpp)
+                    );
+                    assert_eq!(
+                        ultrafast_scores::<false>(&row[..n], &above[..n], bpp),
+                        scalar::ultrafast_scores::<false>(&row[..n], &above[..n], bpp)
+                    );
+                }
+            }
+        }
 
         #[test]
         fn paeth_preserves_unaligned_vectors_and_every_tail_length() {

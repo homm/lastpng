@@ -266,7 +266,7 @@ impl FilterImage<'_> {
 }
 
 // Compare exact horizontal and vertical matches in bounded windows. Runs of
-// equal predictor bytes become zeros, the matches that fdeflate can encode.
+// equal predictor bytes become zeros, which Ultrafast encodes as runs.
 fn prefer_sub(layout: RowLayout, data: &[&[u8]], stride: usize, height: usize, bpp: usize) -> bool {
     let mut horizontal = 0;
     let mut vertical = 0;
@@ -523,34 +523,31 @@ fn append_fixed_row(out: &mut Vec<u8>, row: &[u8], prev: &[u8], bpp: usize, filt
 fn compress_ultrafast(
     image: &FilterImage<'_>,
     stride: usize,
-    bpp: usize,
-    filter: u8,
-    out: &mut impl std::io::Write,
+    mut filter_row: impl FnMut(usize, &mut [u8], &[u8], &[u8]),
+    mut compressor: deflate::filtered::Compressor<impl std::io::Write>,
 ) -> std::io::Result<()> {
     use lastpng_deflate::internals::ULTRAFAST_BLOCK_BYTES as BLOCK;
 
     let row_len = stride + 1;
-    let mut compressor = deflate::filtered::Compressor::new(
-        out,
-        deflate::filtered::Level::Ultrafast,
-        Default::default(),
-    );
     // Whole blocks can be borrowed directly by the compressor. Keep only
     // the partial block when a row crosses a boundary.
     let capacity = (BLOCK - 1 + row_len).min(row_len * image.rows.len());
-    let mut filtered = Vec::with_capacity(capacity);
+    let mut filtered = vec![0; capacity];
+    let mut used = 0;
     image
         .layout
-        .try_visit_rows(image.rows, &[], |_, row, prev| {
-            append_fixed_row(&mut filtered, row, prev, bpp, filter);
-            let ready = filtered.len() / BLOCK * BLOCK;
+        .try_visit_rows(image.rows, &[], |y, row, prev| {
+            filter_row(y, &mut filtered[used..used + row_len], row, prev);
+            used += row_len;
+            let ready = used / BLOCK * BLOCK;
             if ready != 0 {
                 compressor.write(&filtered[..ready])?;
-                filtered.drain(..ready);
+                filtered.copy_within(ready..used, 0);
+                used -= ready;
             }
             Ok(())
         })?;
-    compressor.write(&filtered)?;
+    compressor.write(&filtered[..used])?;
     compressor.finish()?;
     Ok(())
 }
@@ -908,6 +905,13 @@ fn refine_filters(
 }
 
 fn exact_scores(row: &[u8], prev: &[u8], bpp: usize) -> [u64; 5] {
+    #[cfg(target_arch = "x86_64")]
+    if row.len() >= 32 && matches!(row_ops::backend(), row_ops::Backend::Avx2) {
+        assert_eq!(row.len(), prev.len());
+        assert!(bpp <= 8);
+        // SAFETY: The backend checks AVX2 and the prefix fits in one vector.
+        return unsafe { row_ops::exact_scores_avx2(row, prev, bpp) };
+    }
     let mut total = [0; 5];
     let first = row.len().min(bpp);
     let zeros = [0; 8];
@@ -1246,7 +1250,74 @@ fn compress(
         } else {
             2
         };
-        return Ok(compress_ultrafast(image, stride, bpp, filter, out)?);
+        let zero = vec![0; stride];
+        use row_ops::UltrafastFilters;
+        let mut modes = [(0, UltrafastFilters::All); 8];
+        let compressor = {
+            // Sample evenly spaced rows per band as in fpnge L4 (https://github.com/veluca93/fpnge).
+            let raw = height * (stride + 1);
+            let bands = if height >= 256 && raw >= 4 << 20 {
+                (raw >> 21).min(modes.len())
+            } else {
+                1
+            };
+            let mut current = Vec::new();
+            let mut previous = Vec::new();
+            lastpng_deflate::internals::adaptive(
+                out,
+                image.depth == BitDepth::Eight,
+                (0..bands).map(|i| {
+                    let start = height * i / bands;
+                    let end = height * (i + 1) / bands;
+                    let h = end - start;
+                    let rows = h as u64;
+                    let count = ((rows * 130 / 256 - rows * 126 / 256) as usize)
+                        .max(if h >= 4 { 4 } else { 1 })
+                        .min(h);
+                    let step = h / count;
+                    let mut sample = vec![0; count * (stride + 1)];
+                    for (dst, y) in sample
+                        .chunks_exact_mut(stride + 1)
+                        .zip((start + step / 2..end).step_by(step))
+                    {
+                        let row = image.layout.pack(image.rows[y], &mut current);
+                        let above = image.preceding_row(y, &[], &mut previous);
+                        row_ops::filter_ultrafast(
+                            dst,
+                            row,
+                            above,
+                            bpp,
+                            filter,
+                            &zero,
+                            UltrafastFilters::All,
+                        );
+                    }
+                    // Reuse the predictors selected for the Huffman sample.
+                    let mut filters = sample.chunks_exact(stride + 1).map(|row| row[0]);
+                    let mode = if count >= 4 && filters.clone().all(|f| f == 4) {
+                        UltrafastFilters::Paeth
+                    } else if count >= 8 && filters.all(|f| f != 3) {
+                        UltrafastFilters::WithoutAverage
+                    } else {
+                        UltrafastFilters::All
+                    };
+                    modes[i] = (end, mode);
+                    (end * (stride + 1), sample)
+                }),
+            )
+        };
+        let mut band = 0;
+        return Ok(compress_ultrafast(
+            image,
+            stride,
+            |y, dst, row, above| {
+                if y == modes[band].0 {
+                    band += 1;
+                }
+                row_ops::filter_ultrafast(dst, row, above, bpp, filter, &zero, modes[band].1);
+            },
+            compressor,
+        )?);
     }
 
     let row_len = stride + 1;
@@ -1332,7 +1403,21 @@ mod tests {
             for filter in [1, 2] {
                 let filtered = fixed_rows(image.layout, &rows, stride, 1, filter, None);
                 let mut stream = Vec::new();
-                compress_ultrafast(&image, stride, 1, filter, &mut stream).unwrap();
+                compress_ultrafast(
+                    &image,
+                    stride,
+                    |_, dst, row, prev| {
+                        let mut encoded = Vec::new();
+                        append_fixed_row(&mut encoded, row, prev, 1, filter);
+                        dst.copy_from_slice(&encoded);
+                    },
+                    deflate::filtered::Compressor::new(
+                        &mut stream,
+                        deflate::filtered::Level::Ultrafast,
+                        Default::default(),
+                    ),
+                )
+                .unwrap();
                 assert_eq!(
                     stream,
                     deflate::filtered::compress(
@@ -2994,7 +3079,20 @@ mod tests {
             (state >> 24) as u8
         };
         for bpp in [1usize, 2, 3, 4, 6, 8] {
-            for len in [bpp, bpp * 3, bpp + 32768, bpp + 32769] {
+            for len in [
+                bpp,
+                bpp * 3,
+                31,
+                32,
+                33,
+                63,
+                64,
+                127,
+                128,
+                129,
+                bpp + 32768,
+                bpp + 32769,
+            ] {
                 let row: Vec<_> = (0..len).map(|_| byte()).collect();
                 let prev: Vec<_> = (0..len).map(|_| byte()).collect();
                 let mut expected = [0u64; 5];

@@ -460,7 +460,11 @@ fn price_inner<const FLAT: bool, const DENSE: bool, const AVX2: bool>(
     // All distances share length and suffix costs. Cache the minimum up to
     // each limit so overlapping candidates only scan it once.
     let mut prefix = [u32::MAX; 259];
-    let matches = &matches[..raw.len()];
+    let matches = if FLAT && !DENSE {
+        matches
+    } else {
+        &matches[..raw.len()]
+    };
     let extra = extra.map(|m| &m[..raw.len()]);
     let alternatives =
         alternatives.map(|(a, start)| (&a.items, &a.offsets[start..=start + raw.len()]));
@@ -952,7 +956,7 @@ impl Parser {
             let candidate = at.saturating_sub(distance);
             let a = load(front);
             let b = load(&raw[candidate..]);
-            let diff = (a ^ b) | u64::from(distance == 0 || distance > at.min(32768));
+            let diff = (a ^ b) | u64::from(distance.wrapping_sub(1) >= at.min(32768));
             if diff as u32 != 0 {
                 lit[usize::from(a as u8)] += 1;
                 at += 1;
@@ -1041,6 +1045,13 @@ impl Parser {
         last: bool,
         extra_distances: &[usize],
     ) -> Option<Vec<Block>> {
+        // Only High uses the long hash. Keep its preset constant so the
+        // search loop can discard the Extra and MaxEffort branches.
+        let preset = if LONG_HASH {
+            super::Level::High
+        } else {
+            self.preset
+        };
         let Options {
             depth,
             nice,
@@ -1055,7 +1066,7 @@ impl Parser {
         // The caller may have lowered the block limit for any preset.
         let block_size = self.options.block_size;
         let base = self.base;
-        let (depth, nice, skip_length) = match self.preset {
+        let (depth, nice, skip_length) = match preset {
             super::Level::High => {
                 // Many short copies justify looking farther down the chain.
                 // Symbols 258..261 encode lengths 4..7. The previous block's
@@ -1116,7 +1127,12 @@ impl Parser {
         };
         let (mut run_end, mut next_token, mut skip_until) =
             (self.run_end, self.next_token, self.skip_until);
-        matches.resize(stop - base, Match::default());
+        // Extra prices only the alternatives and never reads the per-byte
+        // best match array. The other levels also use it for seeding or runs.
+        let save_best = !matches!(preset, super::Level::Extra);
+        if save_best {
+            matches.resize(stop - base, Match::default());
+        }
         if let Some(n) = near.as_mut() {
             n.resize(stop - base, Match::default());
         }
@@ -1154,10 +1170,7 @@ impl Parser {
             // Extra keeps the short index throughout a skipped match, but
             // only inserts its last four skipped positions into the tree.
             // Full runs use the batched dictionary update below.
-            if matches!(self.preset, super::Level::Extra)
-                && at + 4 < skip_until
-                && run_end != at + 258
-            {
+            if matches!(preset, super::Level::Extra) && at + 4 < skip_until && run_end != at + 258 {
                 continue;
             }
             let mut candidate = heads[hash];
@@ -1283,7 +1296,18 @@ impl Parser {
             let limit = (end - at).min(258);
             let mut best = Match::default();
             if closest < at && at - closest <= 32768 {
-                let len = match_len(raw, at - origin, at - closest, limit);
+                // The dense tree search already extended this candidate.
+                // Keep the current block boundary and the original tie order.
+                let len = if DENSE
+                    && tree
+                    && found
+                        .first()
+                        .is_some_and(|m| usize::from(m.distance) == at - closest)
+                {
+                    usize::from(found[0].len).min(limit)
+                } else {
+                    match_len(raw, at - origin, at - closest, limit)
+                };
                 if len >= 3 {
                     best = Match {
                         len: len as u16,
@@ -1313,7 +1337,11 @@ impl Parser {
                 if limit < 3 || prefix & 0x00ff_ffff != word {
                     continue;
                 }
-                let len = 3 + match_len(raw, at - origin + 3, distance, limit - 3);
+                let len = if DENSE && closest_len >= 3 && distance == at - closest {
+                    closest_len
+                } else {
+                    3 + match_len(raw, at - origin + 3, distance, limit - 3)
+                };
                 if refine & SPECIAL != 0 && len >= 3 {
                     alternatives.as_mut().unwrap().items.push(Match {
                         len: len as u16,
@@ -1401,8 +1429,10 @@ impl Parser {
                     };
                 }
             }
-            matches[at - base] = best;
-            if matches!(self.preset, super::Level::MaxEffort | super::Level::Insane) {
+            if save_best {
+                matches[at - base] = best;
+            }
+            if matches!(preset, super::Level::MaxEffort | super::Level::Insane) {
                 // Keep the last occurrence, which wins ties in the backward parse.
                 let a = alternatives.as_mut().unwrap();
                 let start = a.offsets[at - base];
