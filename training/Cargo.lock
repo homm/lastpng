@@ -51,11 +51,11 @@ dependencies = [
 
 [[package]]
 name = "lastpng-deflate"
-version = "0.4.3"
+version = "0.5.0"
 
 [[package]]
 name = "lastpng-training"
-version = "0.4.3"
+version = "0.5.0"
 dependencies = [
  "crc32fast",
  "lastpng-deflate",
