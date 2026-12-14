@@ -7,3 +7,9 @@ Run your own benchmarks in a separate temporary database outside the repository 
 # Code style
 
 Run `cargo fmt` after any changes.
+
+# Editing LastPNG's root `README.md` only
+
+Treat existing prose as deliberate. Read the surrounding text to understand what the author wants the reader to take away. Preserve the author's voice, emphasis, and choice of comparisons. When updating facts or figures, keep the wording unless the new evidence changes the conclusion.
+
+Review the diff from the reader's perspective. For each edit, ask what it improves. If you can't give a specific answer, keep the original wording.

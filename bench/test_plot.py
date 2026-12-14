@@ -173,6 +173,34 @@ class PlotTests(unittest.TestCase):
                 plot.render(comparison, Path(tempfile.gettempdir()) / 'boundary-check.svg')
 
     @unittest.skipUnless(find_spec('matplotlib'), 'requires the plot extra')
+    def test_ymax_extends_curve_and_labels_preset_above_plot(self):
+        import matplotlib
+        matplotlib.use('Agg')
+
+        comparison = plot.Comparison([plot.Point('webp', '1', 1, 180),
+                                      plot.Point('webp', '2', 10, 80)], 2, 'CPU', 'linux/amd64')
+
+        def check_figure(fig, *args, **kwargs):
+            fig.canvas.draw()
+            ax, = fig.axes
+            self.assertEqual(ax.get_ylim()[1], 130)
+            line, = ax.lines
+            self.assertGreaterEqual(line.get_tightbbox(fig.canvas.get_renderer()).y1, fig.bbox.y1)
+            label, = [text for text in ax.texts if text.get_text().strip() == '1']
+            triangle, = [text for text in ax.texts if text.get_text() == '▴']
+            badge = label.get_bbox_patch().get_window_extent()
+            self.assertTrue(badge.contains(*triangle.get_window_extent().get_points().mean(axis=0)))
+            self.assertGreater(badge.y0, ax.bbox.y1)
+            self.assertGreaterEqual(fig.bbox.y1 - badge.y1, 0)
+            self.assertLess(fig.bbox.y1 - badge.y1, fig.dpi * .1)
+            curve = line.get_path().transformed(line.get_transform())
+            self.assertFalse(curve.intersects_bbox(badge, filled=False))
+            self.assertTrue(curve.intersects_bbox(badge.padded(fig.dpi * .1), filled=False))
+
+        with patch('matplotlib.figure.Figure.savefig', check_figure):
+            plot.render(comparison, Path(tempfile.gettempdir()) / 'limit.png', ymax=130)
+
+    @unittest.skipUnless(find_spec('matplotlib'), 'requires the plot extra')
     def test_coincident_presets_skip_labels_that_do_not_fit_near_the_point(self):
         import matplotlib
         matplotlib.use('Agg')

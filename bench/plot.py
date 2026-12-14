@@ -123,15 +123,18 @@ def load_comparison(database, selectors, speed=False, report=False):
     return Comparison(points, counts.pop(), cpu, f'{operating_system}/{architecture}')
 
 
-def size_limits(sizes):
+def size_limits(sizes, ymax=None):
     low, high = min(sizes), max(sizes)
+    if ymax is not None and (not math.isfinite(ymax) or ymax <= low):
+        raise ValueError('--ymax must be finite and greater than the smallest plotted size')
     padding = (high - low if high > low else high) * .08
-    upper = high + padding
+    upper = high + padding if ymax is None else ymax
     lower = 0 if low <= upper * .33 else low
     return lower, upper
 
 
 def place_labels(fig, ax, groups, colors, speed=False):
+    from matplotlib.patches import BoxStyle
     from matplotlib.path import Path as PlotPath
     from matplotlib.transforms import Bbox
 
@@ -210,8 +213,31 @@ def place_labels(fig, ax, groups, colors, speed=False):
         else:
             raise ValueError(f'cannot place the {encoder} title without overlap; select fewer presets')
 
+    def badge_box(x, y, width, height, em):
+        # Center the frame on the triangle and digits, excluding the font's descender space.
+        return BoxStyle.Round(pad=.10, rounding_size=.22)(x, y + .12 * em, width, height, em)
+
     for encoder, points in groups.items():
         for index, point in enumerate(points):
+            if yvalue(point) > ax.get_ylim()[1]:
+                # Intersect in display space so the extension follows the line even on a log axis.
+                x, y = vertices[encoder][index]
+                slope = 0
+                for neighbor in (index - 1, index + 1):
+                    if 0 <= neighbor < len(points) and yvalue(points[neighbor]) <= ax.get_ylim()[1]:
+                        nx, ny = vertices[encoder][neighbor]
+                        slope = (x - nx) / (y - ny)
+                        break
+                top = fig.bbox.y1 - renderer.points_to_pixels(13)
+                left = x + (top - y) * slope + renderer.points_to_pixels(8 + 8 * abs(slope))
+                position = fig.transFigure.inverted().transform((left, top))
+                ax.text(*position, f'\u2003\u2009{point.preset}\u2009', transform=fig.transFigure, zorder=4,
+                        va='center', fontsize=11, weight='bold', color='white',
+                        bbox=dict(boxstyle=badge_box, fc=colors[encoder], ec='none'))
+                # Center the smaller triangle vertically against the digits.
+                ax.annotate('▴', position, xycoords=fig.transFigure, xytext=(3, 1.3), textcoords='offset points',
+                            va='center', fontsize=13, weight='bold', color='white', zorder=5)
+                continue
             label = ax.annotate(point.preset, (xvalue(point), yvalue(point)), xytext=(0, 0),
                                 textcoords='offset points', ha='center', va='center',
                                 fontsize=12, color=colors[encoder],
@@ -264,7 +290,7 @@ def encoder_colors(encoders):
     return {name: colors[name] for name in encoders}
 
 
-def render(comparison, output, speed=False, linear=False, title_prefix=None):
+def render(comparison, output, speed=False, linear=False, title_prefix=None, ymax=None):
     import matplotlib
     matplotlib.use('Agg')
     from matplotlib import pyplot as plt
@@ -294,8 +320,9 @@ def render(comparison, output, speed=False, linear=False, title_prefix=None):
     logarithmic = speed or not linear
     xlimits = (min(times) / 1.45, max(times) * 1.5) if logarithmic else (0, max(times) * 1.08)
     sizes = [yvalue(p) for p in comparison.points]
+    limits = size_limits(sizes, ymax)
     ax.set(xscale='log' if logarithmic else 'linear', xlim=xlimits,
-           ylim=size_limits(sizes),
+           ylim=limits,
            xlabel=('Median encoding speed (MPx/s, log scale)' if speed else
                    'Total encoding time (seconds)' if linear else 'Total encoding time (seconds, log scale)'),
            ylabel='Median encoded size (% of source raster)' if speed else 'Total encoded size (MB)')
@@ -342,7 +369,7 @@ def render(comparison, output, speed=False, linear=False, title_prefix=None):
         points = groups[name]
         ax.plot([xvalue(p) for p in points], [yvalue(p) for p in points],
                 color=colors[name], linewidth=.25, linestyle='-',
-                marker='o', markersize=5.7, markeredgewidth=0, zorder=3)
+                marker='o', markersize=5.7, markeredgewidth=0, zorder=3, clip_on=ymax is None)
     place_labels(fig, ax, groups, colors, speed)
     output.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(output, dpi=export_dpi, facecolor='white', metadata={'Date': None} if output.suffix == '.svg' else None)
@@ -391,6 +418,7 @@ def main():
     parser.add_argument('database', type=Path)
     parser.add_argument('--speed', action='store_true', help='plot per-image median MPx/s and encoded size as a percentage of source raster')
     parser.add_argument('--linear', action='store_true', help='use a linear time axis (does not affect --speed)')
+    parser.add_argument('--ymax', type=float, help='mark sizes above this limit with triangles (MB or percent with --speed)')
     parser.add_argument('--title-prefix', help='replace the title text before "size and encoding time/speed"')
     parser.add_argument('--encoder', nargs='+', action='extend', default=[], metavar=ENCODER_METAVAR,
                         help='encoders and optional presets; default: PNG libraries with their default presets\n' + PRESET_HELP)
@@ -401,7 +429,7 @@ def main():
         parser.error('--output must end in .svg or .png')
     try:
         comparison = load_comparison(args.database, args.encoder, args.speed, report=True)
-        render(comparison, args.output, args.speed, args.linear, args.title_prefix)
+        render(comparison, args.output, args.speed, args.linear, args.title_prefix, args.ymax)
     except (ValueError, sqlite3.Error) as error:
         parser.error(str(error))
     print(f'{comparison.images:,} shared images, {len(comparison.points)} presets -> {args.output}')

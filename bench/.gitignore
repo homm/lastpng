@@ -2,3 +2,6 @@
 /target/
 *.sqlite
 *.sqlite.lock
+*.sqlite-journal
+*.sqlite-wal
+*.sqlite-shm

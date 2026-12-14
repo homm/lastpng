@@ -1,15 +1,17 @@
-LastPNG is a high-performance optimizing lossless PNG encoder in Rust, with six compression levels, a C API, and a Pillow plugin. It encodes 22 times faster than `libpng` with `zlib` at its default compression level of 6 and 14 times faster than Rust's `png` crate at its default `balanced` preset, while producing files about 2.5% smaller. The fastest preset achieves a throughput of 6 GB/s on a single Apple M4 Pro core, with an 8.3:1 compression ratio. [See the full benchmark results below.](#encoding-benchmarks)
+LastPNG is a high-performance optimizing lossless PNG encoder in Rust, with six compression levels, a C API, and a Pillow plugin.
+
+The `Fast` preset encodes 22 times faster than `libpng` with `zlib` at its default compression level of 6 and 14 times faster than Rust's `png` crate at its default `balanced` preset, while producing files about 3–4% smaller. The fastest preset reaches 5.2 GB/s per thread on an Apple M4 Pro with a 10.8:1 compression ratio and still produces smaller files than `libpng` with `zlib` at level 3. [See the full benchmark results below.](#encoding-benchmarks)
 
 LastPNG automatically chooses the palette, bit depth, and color type to save space. Alpha and visible colors are preserved.
 
 | Preset | Rust level | When to use it |
 |---:|---|---|
-| 1 | `Ultrafast` | 3.9 times faster than QOI (another image format), with the same output size on QOI's own benchmark corpus. |
-| 2 | `Fast` | Smaller average output size than Rust's `png` crate and than `libpng` and `libspng` with `zlib-ng`, all at their slowest presets. Still 8 times faster than `libpng` with `zlib` at its fastest compression level of 1. |
-| 3 | `Balance` | Nearly the same output size as OxiPNG at level 0, but 4.5 times faster. |
-| 4 | `High` | Files 4% smaller than `Balance`, taking 3.7 times longer to encode. |
-| 5 | `Extra` | Files 3% smaller than `High`, taking 3.3 times longer to encode. |
-| 6 | `MaxEffort` | Output size on par with OxiPNG using Zopfli at level 4, but 20 times faster. |
+| 1 | `Ultrafast` | Encodes 30 times faster than `libpng` with `zlib` at level 3 and produces 2% smaller files. |
+| 2 | `Fast` | Smaller average output size than Rust's `png` crate and than `libpng` and `libspng` with `zlib-ng`, all at their slowest presets. Still 7 times faster than `libpng` with `zlib` at its fastest compression level of 1. |
+| 3 | `Balance` | Matches OxiPNG level 0 in compression while encoding 4.6 times faster. |
+| 4 | `High` | 4% smaller files than `Balance`, taking 3.5 times longer to encode. |
+| 5 | `Extra` | 3% smaller files than `High`, taking 3.2 times longer to encode. |
+| 6 | `MaxEffort` | Output size on par with OxiPNG using Zopfli at level 4, but 22 times faster. |
 
 ## Why LastPNG is so fast
 
@@ -27,11 +29,11 @@ The **Practical frontier** consists of Pareto-optimal presets that reduce file s
 
 ### Competing PNG libraries
 
-The benchmark measures in-memory PNG encoding on an Apple M4 Pro using a [1 GB test corpus](corpus/) of 4,079 images. Each encoded image is decoded and verified against the original.
+The benchmark uses an Apple M4 Pro and a [1 GB test corpus](corpus/) of 4,079 PNG images. Most encoders take decoded pixels as input. ZopfliPNG, OptiPNG, and ECT accept only PNG files. Each output is decoded and verified against the original.
 
-- LastPNG 0.4.3. This library.
+- LastPNG 0.5.0. This library.
 - Rust's `png` crate 0.18.1.
-- `libpng` 1.6.59 built with `zlib` 1.4. Preset 6 selects zlib compression level 6.
+- `libpng` 1.6.59 built with `zlib` 1.4. Preset 6 selects `zlib` compression level 6.
 - `libpng` 1.6.59 built with `zlib-ng` 2.3.3 for DEFLATE compression.
 - `libspng` 0.7.4 built with `miniz` 3.1.2.
 - `libspng` 0.7.4 built with `zlib-ng` 2.3.3.
@@ -39,43 +41,45 @@ The benchmark measures in-memory PNG encoding on an Apple M4 Pro using a [1 GB t
 - OxiPNG 10.2.1 using Zopfli for DEFLATE compression.
 - OptiPNG 7.9.1, a long-established PNG optimizer and the original basis for OxiPNG.
 - ZopfliPNG 1.0.3, Google's PNG optimizer built around Zopfli compression.
+- Efficient Compression Tool (ECT) 0.9.6 (commit `70cd6502`), with metadata stripping and hidden-color optimization enabled.
 
 <img src="docs/m4pro-default.png"/>
 
-On this corpus, LastPNG level 1 is 2.3 times faster than Rust's `png` fastest preset and produces files that are 10% smaller. Level 2 produces smaller average output size than Rust's `png` crate and than `libpng` and `libspng` with `zlib-ng`, all at their slowest presets.
+On this corpus, LastPNG level 1 encodes 1.9 times faster than the `fastest` preset of Rust's `png` crate and produces 31% smaller files. At their highest compression settings, Rust's `png` crate, `libpng` with `zlib-ng`, and `libspng` with `zlib-ng` all produce slightly larger files than LastPNG level 2 and take 36 to 52 times longer to encode.
 
 Practical frontier:
 
 | Encoder | Preset | time, s | size, MB |
 | ------- | ------ | ------: | -------: |
-| LastPNG | 1      |    1.80 |     1269 |
-| LastPNG | 2      |    6.54 |    878.6 |
-| LastPNG | 3      |    20.7 |    826.6 |
-| LastPNG | 4      |    74.2 |    793.8 |
-| LastPNG | 5      |     248 |    769.8 |
-| LastPNG | 6      |    1015 |    749.9 |
+| LastPNG | 1      |    2.02 |    973.5 |
+| LastPNG | 2      |    6.60 |    878.6 |
+| LastPNG | 3      |    20.9 |    826.6 |
+| LastPNG | 4      |    73.9 |    793.8 |
+| LastPNG | 5      |     240 |    769.8 |
+| LastPNG | 6      |     953 |    749.9 |
 
 For offline encoding, where minimizing file size matters more than encoding speed, the following chart compares LastPNG levels 4–6 with dedicated PNG optimizers.
 
 <img src="docs/m4pro-default-heavy.png"/>
 
-LastPNG level 6 produces smaller files than the best PNG optimizers in this comparison while encoding 10 to 20 times faster.
+LastPNG level 6 produces slightly smaller files than the two best competing PNG optimizers while encoding 12 times faster than ECT at level 9 and 22 times faster than OxiPNG with Zopfli at level 4.
 
 The table compares LastPNG levels 4–6 with the highest compression preset shown for each optimizer.
 
 <!--
-uv run ./benchmark.py m4pro-default.sqlite --table --encoder lastpng:4,5,6 oxipng:6 oxipng-zopfli:4 optipng:2 zopflipng:default
+uv run ./benchmark.py m4pro-default.sqlite --table --encoder lastpng:4,5,6 oxipng:6 oxipng-zopfli:4 optipng:2 zopflipng:default ect:9
 -->
 
 | Encoder       | Preset  | time, s | size, MB |
 | ------------- | ------- | ------: | -------: |
-| OptiPNG       | 2       |    2644 |    803.0 |
-| LastPNG       | 4       |    74.2 |    793.8 |
-| LastPNG       | 5       |     248 |    769.8 |
+| OptiPNG       | 2       |    2639 |    803.0 |
+| LastPNG       | 4       |    73.9 |    793.8 |
+| LastPNG       | 5       |     240 |    769.8 |
 | ZopfliPNG     | default |   14297 |    759.0 |
 | OxiPNG        | 6       |   10408 |    755.8 |
-| OxiPNG+Zopfli | 4       |   20873 |    751.1 |
-| LastPNG       | 6       |    1015 |    749.9 |
+| ECT           | 9       |   11300 |    751.5 |
+| OxiPNG+Zopfli | 4       |   20874 |    751.1 |
+| LastPNG       | 6       |     953 |    749.9 |
 
 ### QOI image corpus
 
@@ -86,19 +90,18 @@ The comparison covers 2,847 images from the [QOI benchmark suite](https://qoifor
 
 <img src="docs/m4pro-qoi-benchmark.png"/>
 
-LastPNG level 1 encodes these images 3.9 times faster than the reference QOI encoder, with less than 0.2% difference in total size. Level 2 produces 18% smaller files than QOI and takes 6.15 seconds, compared with 4.67 seconds for QOI.
+On QOI's own benchmark suite, LastPNG level 1 encodes 3.3 times faster than the reference QOI encoder and produces 15.9% smaller files. Level 2 matches the compression of `libpng` with `zlib-ng` at level 7 while encoding 12.5 times faster. All six presets on the practical frontier belong to LastPNG.
 
 Practical frontier:
 
-| Encoder  | Preset | time, s | size, MB |
-| -------- | ------ | ------: | -------: |
-| LastPNG  | 1      |    1.24 |     1345 |
-| rust-png | fast   |    4.56 |     1276 |
-| LastPNG  | 2      |    6.15 |     1107 |
-| LastPNG  | 3      |    23.4 |     1058 |
-| LastPNG  | 4      |    79.5 |     1015 |
-| LastPNG  | 5      |     271 |    993.9 |
-| LastPNG  | 6      |     805 |    976.0 |
+| Encoder | Preset | time, s | size, MB |
+| ------- | ------ | ------: | -------: |
+| LastPNG | 1      |    1.43 |     1138 |
+| LastPNG | 2      |    6.14 |     1107 |
+| LastPNG | 3      |    23.4 |     1058 |
+| LastPNG | 4      |    77.6 |     1015 |
+| LastPNG | 5      |     262 |    993.9 |
+| LastPNG | 6      |     762 |    976.0 |
 
 </details>
 
@@ -107,38 +110,42 @@ Practical frontier:
 <details>
 <summary>AWS EC2 C8a results on the LastPNG and Imazen corpora</summary>
 
-The first comparison uses the same 4,079 images as the Apple M4 Pro benchmark.
+The first comparison uses the same 4,079 images as the Apple M4 Pro benchmark. On the AMD EPYC we also tested levels 1–5 of [`fpnge`](https://github.com/veluca93/fpnge) (commit `d7c0810`). This high-speed PNG encoder requires an x86 processor with SSE4.1 support, so it cannot run natively on Apple silicon.
 
 <img src="docs/ec2.c8a-default.png"/>
 
-LastPNG level 2 is about 20 times faster than `libpng` with `zlib` at level 6 and 14 times faster than Rust's `png` crate at its `balanced` preset. Its output is 4.1% and 2.8% smaller, respectively.
+Only `fpnge` and LastPNG reach the practical frontier. On x86, `fpnge` is the fastest encoder, though its presets span a narrow range of compression ratios. LastPNG level 2 encodes 21.5 times faster than `libpng` with `zlib` at level 6 and 15 times faster than Rust's `png` crate at `balanced`. Its output is 4.1% and 2.8% smaller, respectively.
 
 Practical frontier:
 
-| Encoder  | Preset | time, s | size, MB |
-| -------- | ------ | ------: | -------: |
-| LastPNG  | 1      |    2.76 |     1269 |
-| rust-png | fast   |    6.70 |     1167 |
-| LastPNG  | 2      |    8.37 |    878.6 |
-| LastPNG  | 3      |    27.8 |    826.6 |
-| LastPNG  | 4      |    96.8 |    793.8 |
-| LastPNG  | 5      |     316 |    769.8 |
-| LastPNG  | 6      |    1136 |    749.9 |
+| Encoder | Preset | time, s | size, MB |
+| ------- | ------ | ------: | -------: |
+| fpnge   | 1      |    1.61 |     1363 |
+| fpnge   | 2      |    1.84 |     1136 |
+| fpnge   | 3      |    2.15 |     1112 |
+| fpnge   | 4      |    2.39 |     1070 |
+| LastPNG | 1      |    2.66 |    973.5 |
+| LastPNG | 2      |    7.91 |    878.6 |
+| LastPNG | 3      |    25.0 |    826.6 |
+| LastPNG | 4      |    93.9 |    793.8 |
+| LastPNG | 5      |     296 |    769.8 |
+| LastPNG | 6      |    1042 |    749.9 |
 
 The second comparison covers 2,233 images from the [Imazen codec corpus](https://github.com/imazen/codec-corpus). It includes many photographs and other images more commonly stored in lossy formats, so it represents a less typical workload for PNG.
 
 <img src="docs/ec2.c8a-imazen-26.png"/>
 
+On this corpus, LastPNG level 1 encodes 8.6 times faster than Rust's `png` crate at level 1, with just 0.7% larger output. LastPNG level 2 encodes 8.3 times faster than `libpng` with `zlib` at level 3 and produces 1.3% smaller files.
+
 Practical frontier:
 
-| Encoder  | Preset | time, s | size, MB |
-| -------- | ------ | ------: | -------: |
-| LastPNG  | 1      |    22.5 |    19959 |
-| rust-png | fast   |    62.6 |    18160 |
-| LastPNG  | 2      |     101 |    15284 |
-| LastPNG  | 3      |     408 |    14731 |
-| OxiPNG   | 0      |     847 |    14538 |
-| LastPNG  | 4      |    1333 |    14249 |
+| Encoder | Preset | time, s | size, MB |
+| ------- | ------ | ------: | -------: |
+| LastPNG | 1      |    21.6 |    16980 |
+| LastPNG | 2      |    98.4 |    15284 |
+| LastPNG | 3      |     379 |    14731 |
+| OxiPNG  | 0      |     844 |    14538 |
+| LastPNG | 4      |    1280 |    14249 |
 
 </details>
 
@@ -151,8 +158,9 @@ This comparison shows where PNG remains competitive when the output format is un
 
 The benchmark measures in-memory encoding on an Apple M4 Pro using the 4,035 images from the [main corpus](corpus/) supported by all five formats.
 
-- LastPNG 0.4.3. This library.
+- LastPNG 0.5.0. This library.
 - `libwebp` 1.6.0 in lossless mode, using presets equivalent to `cwebp -z N`.
+- NovelAI's `wll` (commit `62546cf`), a lossless WebP encoder shown as `webp:wll`. The benchmark uses the same `libwebp` decoder for both WebP encoders.
 - QOI, the reference Quite OK Image encoder (commit `ffb2d2c`).
 - `libjxl` 0.13.0 in lossless JPEG XL mode, preserving the original color space and sample depth.
 - `jixel` 0.5.14, a single-threaded Rust encoder for lossless JPEG XL.
@@ -161,28 +169,26 @@ The benchmark measures in-memory encoding on an Apple M4 Pro using the 4,035 ima
 
 <img src="docs/m4pro-default-formats.png"/>
 
-LastPNG leads in encoding speed, beating QOI at a similar file size. WebP offers better compression at moderate encoding speeds, and JPEG XL produces the smallest files. Lossless AVIF at preset 3 takes 9.2 times as long to encode as LastPNG level 6 and produces 23% larger files. None of the AVIF presets shown reaches the practical frontier.
+LastPNG levels 1 and 2 both encode faster than every other encoder in this comparison. WebP offers better compression at moderate encoding speeds, and JPEG XL produces the smallest files. Lossless AVIF at preset 3 takes 9.8 times as long to encode as LastPNG level 6 and produces 23.5% larger files. None of the AVIF presets shown reaches the practical frontier.
 
 Practical frontier:
 
-| Encoder | Preset      | time, s | size, MB |
-| ------- | ----------- | ------: | -------: |
-| LastPNG | 1           |    1.70 |     1119 |
-| LastPNG | 2           |    6.04 |    755.2 |
-| jxl     | 1           |    15.5 |    709.8 |
-| LastPNG | 3           |    18.2 |    705.6 |
-| LastPNG | 4           |    66.6 |    676.1 |
-| webp    | 1           |     127 |    548.7 |
-| webp    | 2           |     176 |    530.5 |
-| webp    | 3           |     221 |    514.3 |
-| webp    | 4           |     234 |    513.6 |
-| webp    | 5           |     254 |    512.3 |
-| webp    | 6           |     320 |    509.5 |
-| jxl     | 7           |     914 |    486.9 |
-| jxl     | 8           |    1878 |    476.4 |
-| jixel   | medium      |    2840 |    414.1 |
-| jixel   | medium-slow |    3709 |    407.3 |
-| jixel   | slow        |    9114 |    395.5 |
+| Encoder  | Preset      | time, s | size, MB |
+| -------- | ----------- | ------: | -------: |
+| LastPNG  | 1           |    1.91 |    848.9 |
+| LastPNG  | 2           |    6.10 |    755.2 |
+| webp:wll | fast        |    15.4 |    678.8 |
+| webp:wll | default     |    87.6 |    547.7 |
+| webp     | 2           |     178 |    530.5 |
+| webp     | 3           |     221 |    514.3 |
+| webp     | 4           |     235 |    513.6 |
+| webp     | 5           |     254 |    512.3 |
+| webp     | 6           |     320 |    509.5 |
+| jxl      | 7           |     914 |    486.9 |
+| jxl      | 8           |    1878 |    476.4 |
+| jixel    | medium      |    2841 |    414.1 |
+| jixel    | medium-slow |    3709 |    407.3 |
+| jixel    | slow        |    9115 |    395.5 |
 
 </details>
 
