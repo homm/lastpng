@@ -10,6 +10,8 @@ struct Tree {
     #[cfg(target_arch = "x86_64")]
     short_codes: [[u8; 16]; 4],
     short_literals: bool,
+    #[cfg(target_arch = "x86_64")]
+    pairs: Vec<u64>,
     #[cfg(all(
         target_arch = "aarch64",
         target_feature = "neon",
@@ -19,7 +21,16 @@ struct Tree {
     runs: [u32; 259],
     lengths: Vec<u8>,
     codes: Vec<u16>,
-    literals: [u32; 256],
+    // The upper word holds the length. Adding up to four 14-bit codes
+    // cannot carry into it, so one sum gives the combined length.
+    literals: [u64; 256],
+}
+
+#[cfg(target_arch = "x86_64")]
+fn fast_available() -> bool {
+    matches!(super::x86::backend(), super::x86::Backend::Avx2)
+        && is_x86_feature_detected!("bmi2")
+        && is_x86_feature_detected!("popcnt")
 }
 
 impl Tree {
@@ -62,7 +73,7 @@ impl Tree {
                 | u32::from(codes[257 + slot])
                 | (u32::from(extra) << bits)
         });
-        let literals = std::array::from_fn(|i| (u32::from(lengths[i]) << 16) | u32::from(codes[i]));
+        let literals = std::array::from_fn(|i| (u64::from(lengths[i]) << 32) | u64::from(codes[i]));
         Self {
             // Index positive residuals by x and negative ones by !x.
             // A zero mask sends the whole group to the full-width encoder.
@@ -70,7 +81,7 @@ impl Tree {
             short_codes: std::array::from_fn(|table| {
                 std::array::from_fn(|i| {
                     let x = if table % 2 == 0 { i } else { 255 - i };
-                    if lengths[x] > 7 {
+                    if lengths[x] > 8 {
                         0
                     } else if table < 2 {
                         ((1u16 << lengths[x]) - 1) as u8
@@ -80,6 +91,8 @@ impl Tree {
                 })
             }),
             short_literals: false,
+            #[cfg(target_arch = "x86_64")]
+            pairs: Vec::new(),
             #[cfg(all(
                 target_arch = "aarch64",
                 target_feature = "neon",
@@ -102,13 +115,34 @@ impl Tree {
         }
     }
 
+    // In 16-bit residuals the high byte is often -4..=3. Store both
+    // byte orders because zero runs and row tags can change alignment.
+    #[cfg(all(target_arch = "x86_64", any(feature = "internals", test)))]
+    fn prepare_pairs(&mut self) {
+        self.pairs = (0usize..4096)
+            .map(|i| {
+                let high = (i >> 8) & 7;
+                let high = if high < 4 { high } else { high + 248 };
+                let low = i & 255;
+                let (a, b) = if i < 2048 { (low, high) } else { (high, low) };
+                let a = self.literals[a];
+                let b = self.literals[b];
+                let codes = u64::from(a as u32) | (u64::from(b as u32) << (a >> 32));
+                ((a + b) & !0xffff_ffff) | codes
+            })
+            .collect();
+    }
+
     #[inline(always)]
     fn four(&self, bytes: &[u8; 4]) -> (u64, u32) {
         let [a, b, c, d] = bytes.map(|x| self.literals[x as usize]);
-        let lo = (a & 65535) | ((b & 65535) << (a >> 16));
-        let hi = (c & 65535) | ((d & 65535) << (c >> 16));
-        let n = (a + b) >> 16;
-        (u64::from(lo) | (u64::from(hi) << n), n + ((c + d) >> 16))
+        let lo = a as u32 | ((b as u32) << (a >> 32));
+        let hi = c as u32 | ((d as u32) << (c >> 32));
+        let n = (a + b) >> 32;
+        (
+            u64::from(lo) | (u64::from(hi) << n),
+            ((a + b + c + d) >> 32) as u32,
+        )
     }
 }
 
@@ -123,6 +157,10 @@ pub fn adaptive<W: Write>(
         .map(|(end, bytes)| {
             let mut tree = Tree::new(&bytes);
             tree.short_literals = short_literals;
+            #[cfg(target_arch = "x86_64")]
+            if !short_literals && bytes.len() >= 4096 && fast_available() {
+                tree.prepare_pairs();
+            }
             (end, tree)
         })
         .collect();
@@ -183,9 +221,10 @@ impl Bits<'_> {
                 let len = (n - 1).min(258);
                 let first = tree.runs[len];
                 let zero = tree.literals[0];
+                let bits = (zero >> 32) as u32;
                 self.put(
-                    u64::from(zero & 65535) | (u64::from(first & 0xffffff) << (zero >> 16)),
-                    (zero >> 16) + (first >> 24),
+                    u64::from(zero as u32) | (u64::from(first & 0xffffff) << bits),
+                    bits + (first >> 24),
                 );
                 let mut left = n - 1 - len;
                 let full = tree.runs[258];
@@ -280,15 +319,55 @@ impl Bits<'_> {
                         if _mm_movemask_epi8(_mm_cmpeq_epi8(masks, _mm_setzero_si128())) == 0 {
                             let codes =
                                 _mm_or_si128(_mm_shuffle_epi8(cp, pos), _mm_shuffle_epi8(cn, neg));
-                            // PEXT concatenates up to eight 7-bit codes per word.
+                            // PEXT concatenates eight codes into each word.
                             let [a, b]: [u64; 2] = std::mem::transmute(codes);
                             let [m, n]: [u64; 2] = std::mem::transmute(masks);
-                            self.write_pair(
-                                _pext_u64(a, m),
-                                m.count_ones(),
-                                _pext_u64(b, n),
-                                n.count_ones(),
-                            );
+                            // Leave room for up to seven pending bits in the first word.
+                            if m.count_ones() <= 56 {
+                                self.write_pair(
+                                    _pext_u64(a, m),
+                                    m.count_ones(),
+                                    _pext_u64(b, n),
+                                    n.count_ones(),
+                                );
+                                input = &input[16..];
+                                continue;
+                            }
+                        }
+                    }
+                    if let Some(table) = tree.pairs.first_chunk::<4096>() {
+                        // SAFETY: The 16 input bytes are present and AVX2 is enabled.
+                        // Wrapping by four then adding 120 with saturation flags bytes outside -4..=3.
+                        let bad = unsafe {
+                            let x = _mm_loadu_si128(input.as_ptr().cast());
+                            _mm_movemask_epi8(_mm_adds_epu8(
+                                _mm_add_epi8(x, _mm_set1_epi8(4)),
+                                _mm_set1_epi8(120),
+                            ))
+                        };
+                        if bad & 0xaaaa == 0 || bad & 0x5555 == 0 {
+                            for g in input[..16].as_chunks::<8>().0 {
+                                let get = |i: usize| {
+                                    let v = u16::from_le_bytes([g[i], g[i + 1]]);
+                                    let idx = if bad & 0xaaaa == 0 {
+                                        v & 2047
+                                    } else {
+                                        2048 | (v.swap_bytes() & 2047)
+                                    };
+                                    table[idx as usize]
+                                };
+                                let pair = |i| {
+                                    let a = get(i);
+                                    let b = get(i + 2);
+                                    (
+                                        u64::from(a as u32) | (u64::from(b as u32) << (a >> 32)),
+                                        ((a + b) >> 32) as u32,
+                                    )
+                                };
+                                let (a, n) = pair(0);
+                                let (b, m) = pair(4);
+                                self.write_pair(a, n, b, m);
+                            }
                             input = &input[16..];
                             continue;
                         }
@@ -316,7 +395,7 @@ impl Bits<'_> {
     fn write_pair(&mut self, a: u64, n: u32, b: u64, m: u32) {
         let used = self.position / 8;
         let shift = self.position % 8;
-        // Each group holds four 14-bit or eight 7-bit codes at most.
+        // The first group uses at most 56 bits, the second at most 64.
         let split = shift + n as usize;
         let end = split + m as usize;
         let lo = (a << shift) | (b << split);
@@ -483,10 +562,7 @@ impl<W: Write> Encoder<W> {
         self.append_bits((chunk.len() * 14).div_ceil(8) + 16, |bits| {
             #[cfg(target_arch = "x86_64")]
             {
-                if matches!(super::x86::backend(), super::x86::Backend::Avx2)
-                    && is_x86_feature_detected!("bmi2")
-                    && is_x86_feature_detected!("popcnt")
-                {
+                if fast_available() {
                     // SAFETY: All features required by encode_avx2 were checked.
                     unsafe { bits.encode_avx2(chunk) }
                 } else {
@@ -614,7 +690,20 @@ mod tests {
             input.extend(0..=255);
             input.resize(input.len() + n, 0);
         }
-        let tree = super::Tree::new(&short.repeat(1024));
+        let mut sample = short.repeat(1024);
+        sample.extend([5; 16]);
+        let mut tree = super::Tree::new(&sample);
+        tree.prepare_pairs();
+        // The last zero run ends at the first nonzero byte below. Eight
+        // 8-bit codes fill the second word, but must fall back in the first.
+        assert_eq!(tree.lengths[5], 8);
+        input.extend(short);
+        input.extend([5; 24]);
+        // Exercise the paired lookup in both orientations and at its signed limits.
+        for high in [252, 255, 0, 3, 4, 251] {
+            input.extend([high, 123].repeat(8));
+            input.extend([127, high].repeat(8));
+        }
         for shift in 0..8 {
             let encode = |fast| {
                 let mut dst = vec![std::mem::MaybeUninit::new(0u8); 2 * input.len() + 16];
