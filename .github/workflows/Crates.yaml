@@ -1,6 +1,9 @@
 name: Crates
 
-on: [push]
+on:
+  push:
+    branches: ['**']
+    tags: ['v*']
 
 permissions:
   contents: read
@@ -35,7 +38,7 @@ jobs:
 
   publish:
     name: Publish to crates.io
-    if: github.ref == 'refs/heads/main'
+    if: github.ref_type == 'tag' && github.event.created
     needs: [linting, test]
     runs-on: ubuntu-24.04
     timeout-minutes: 15

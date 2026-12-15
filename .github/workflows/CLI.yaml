@@ -3,7 +3,6 @@ name: CLI
 on:
   workflow_dispatch:
   push:
-    branches: [main]
 
 permissions:
   contents: read
@@ -85,9 +84,10 @@ jobs:
           if-no-files-found: error
 
   draft:
+    if: github.event_name == 'workflow_dispatch' || (github.event.created && startsWith(github.ref, 'refs/tags/v'))
     needs: [linux, windows]
     runs-on: ubuntu-24.04
-    concurrency: cli-draft-${{ github.sha }}
+    concurrency: cli-draft-${{ github.ref }}
     permissions:
       contents: write
     steps:
@@ -95,17 +95,21 @@ jobs:
         with:
           merge-multiple: true
           skip-decompress: true
-      - name: Create a draft for this commit
+      - name: Create a draft release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          SHA: ${{ github.sha }}
         run: |
-          tag="cli-${SHA:0:12}"
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            tag="$GITHUB_REF_NAME"
+            target=(--verify-tag)
+          else
+            tag="cli-${GITHUB_SHA:0:12}"
+            target=(--target "$GITHUB_SHA")
+          fi
           if gh release view "$tag" >/dev/null 2>&1; then
             exit 0
           fi
           files=(lastpng-linux-x86_64.tar.gz lastpng-linux-aarch64.tar.gz lastpng-windows-x86_64.zip)
-          subject=$(gh api "repos/$GH_REPO/commits/$SHA" --jq '.commit.message | split("\n")[0]')
-          gh release create "$tag" --draft --target "$SHA" \
-            --title "LastPNG CLI ${SHA:0:12} — $subject" --notes "" "${files[@]}"
+          gh release create "$tag" --draft "${target[@]}" \
+            --title "LastPNG $tag" --notes "" "${files[@]}"

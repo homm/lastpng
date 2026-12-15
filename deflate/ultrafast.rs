@@ -9,6 +9,7 @@ use std::mem::MaybeUninit;
 struct Tree {
     #[cfg(target_arch = "x86_64")]
     short_codes: [[u8; 16]; 4],
+    #[cfg(not(target_arch = "x86_64"))]
     short_literals: bool,
     #[cfg(target_arch = "x86_64")]
     pairs: Vec<u64>,
@@ -91,6 +92,7 @@ impl Tree {
                     }
                 })
             }),
+            #[cfg(not(target_arch = "x86_64"))]
             short_literals: false,
             #[cfg(target_arch = "x86_64")]
             pairs: Vec::new(),
@@ -170,7 +172,10 @@ pub fn adaptive<W: Write>(
     enc.trees = bands
         .map(|(end, bytes)| {
             let mut tree = Tree::new(&bytes);
-            tree.short_literals = short_literals;
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                tree.short_literals = short_literals;
+            }
             #[cfg(target_arch = "x86_64")]
             if !short_literals && bytes.len() >= 4096 && fast_available() {
                 tree.prepare_pairs();

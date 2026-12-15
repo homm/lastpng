@@ -1,6 +1,9 @@
 name: Wheels
 
-on: [push]
+on:
+  push:
+    branches: ['**']
+    tags: ['v*']
 
 permissions:
   contents: read
@@ -366,7 +369,7 @@ jobs:
 
   publish:
     name: Publish to PyPI
-    if: github.ref == 'refs/heads/main'
+    if: github.ref_type == 'tag' && github.event.created
     needs: [test-linux, test-macos, test-windows, test-python, test-legacy-pillow]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
