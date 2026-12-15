@@ -31,7 +31,7 @@ The **Practical frontier** consists of Pareto-optimal presets that reduce file s
 
 The benchmark uses an Apple M4 Pro and a [1 GB test corpus](corpus/) of 4,079 PNG images. Most encoders take decoded pixels as input. ZopfliPNG, OptiPNG, and ECT accept only PNG files. Each output is decoded and verified against the original.
 
-- LastPNG 0.5.0. This library.
+- LastPNG 0.6.0. This library.
 - Rust's `png` crate 0.18.1.
 - `libpng` 1.6.59 built with `zlib` 1.4. Preset 6 selects `zlib` compression level 6.
 - `libpng` 1.6.59 built with `zlib-ng` 2.3.3 for DEFLATE compression.
@@ -158,7 +158,7 @@ This comparison shows where PNG remains competitive when the output format is un
 
 The benchmark measures in-memory encoding on an Apple M4 Pro using the 4,035 images from the [main corpus](corpus/) supported by all five formats.
 
-- LastPNG 0.5.0. This library.
+- LastPNG 0.6.0. This library.
 - `libwebp` 1.6.0 in lossless mode, using presets equivalent to `cwebp -z N`.
 - NovelAI's `wll` (commit `62546cf`), a lossless WebP encoder shown as `webp:wll`. The benchmark uses the same `libwebp` decoder for both WebP encoders.
 - QOI, the reference Quite OK Image encoder (commit `ffb2d2c`).
