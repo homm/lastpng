@@ -3,7 +3,7 @@
 Optimize static PNG files and convert binary PBM, PGM, PPM and PAM images to PNG.
 
 ```sh
-cargo install --path cli
+cargo install lastpng-cli
 lastpng image.png
 lastpng -6 -r assets/ --outdir dist/
 lastpng -n -j 4 -r assets/

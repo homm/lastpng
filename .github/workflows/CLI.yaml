@@ -43,6 +43,8 @@ jobs:
           readelf -d lastpng > dynamic.txt
           if grep -q NEEDED dynamic.txt; then exit 1; fi
           ./lastpng --version
+          ./lastpng -f docs/m4pro-default.png -o smoke.png
+          ./lastpng --dry-run smoke.png
           tar czf "$ARCHIVE" lastpng LICENSE
       - uses: actions/attest@v4
         with:
@@ -56,10 +58,19 @@ jobs:
 
   windows:
     if: ${{ !github.event.deleted }}
-    runs-on: windows-2022
+    strategy:
+      matrix:
+        include:
+          - runner: windows-2022
+            target: x86_64-pc-windows-msvc
+            archive: lastpng-windows-x86_64.zip
+          - runner: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            archive: lastpng-windows-aarch64.zip
+    runs-on: ${{ matrix.runner }}
     env:
-      TARGET: x86_64-pc-windows-msvc
-      ARCHIVE: lastpng-windows-x86_64.zip
+      TARGET: ${{ matrix.target }}
+      ARCHIVE: ${{ matrix.archive }}
       RUSTFLAGS: -C target-feature=+crt-static
     steps:
       - uses: actions/checkout@v7
@@ -70,8 +81,11 @@ jobs:
       - run: cargo build --locked --release -p lastpng-cli --target $env:TARGET
       - name: Package Windows CLI
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           Copy-Item "target/$env:TARGET/release/lastpng.exe" .
           ./lastpng.exe --version
+          ./lastpng.exe -f docs/m4pro-default.png -o smoke.png
+          ./lastpng.exe --dry-run smoke.png
           Compress-Archive -Path lastpng.exe,LICENSE -DestinationPath $env:ARCHIVE
       - uses: actions/attest@v4
         with:
@@ -110,6 +124,6 @@ jobs:
           if gh release view "$tag" >/dev/null 2>&1; then
             exit 0
           fi
-          files=(lastpng-linux-x86_64.tar.gz lastpng-linux-aarch64.tar.gz lastpng-windows-x86_64.zip)
+          files=(lastpng-linux-{x86_64,aarch64}.tar.gz lastpng-windows-{x86_64,aarch64}.zip)
           gh release create "$tag" --draft "${target[@]}" \
             --title "LastPNG $tag" --notes "" "${files[@]}"

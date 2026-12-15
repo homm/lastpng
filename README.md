@@ -194,7 +194,7 @@ Practical frontier:
 
 ## Command line
 
-Run `cargo install --path cli` from the repository root. Use `lastpng -3 image.png` to optimize a PNG in place or `lastpng -6 -r assets/ --outdir dist/` to write a separate directory. See the [CLI documentation](cli/README.md) for options and supported input formats.
+Install the CLI with `cargo install lastpng-cli`. Use `lastpng -3 image.png` to optimize a PNG in place or `lastpng -6 -r assets/ --outdir dist/` to write a separate directory. See the [CLI documentation](cli/README.md) for options and supported input formats.
 
 ## Rust API
 

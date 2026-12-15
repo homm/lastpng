@@ -35,6 +35,19 @@ jobs:
         run: rustup toolchain install stable --profile minimal
       - name: Run library tests
         run: cargo +stable test --workspace --locked
+      - name: Test static and shared C libraries
+        if: runner.os == 'Linux'
+        run: |
+          cargo +stable build --locked --lib --features c-api
+          cc -Iinclude tests/c_api.c target/debug/liblastpng.a -ldl -lpthread -lm -o test-static
+          ./test-static
+
+          abi=$(awk '$2 == "LASTPNG_ABI_VERSION" {print $3}' include/lastpng.h)
+          soname="liblastpng.so.$abi"
+          readelf -d target/debug/liblastpng.so | grep SONAME | grep -F "[$soname]"
+          ln -s liblastpng.so "target/debug/$soname"
+          cc -Iinclude tests/c_api.c -Ltarget/debug -llastpng -o test-shared
+          LD_LIBRARY_PATH=target/debug ./test-shared
 
   publish:
     name: Publish to crates.io
