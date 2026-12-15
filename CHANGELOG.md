@@ -1,5 +1,25 @@
 # LastPNG changelog
 
+## 0.6.0
+
+### Command line
+
+- Added the [LastPNG CLI](cli/README.md) to optimize static PNGs in place and convert binary Netpbm images to PNG. It can process whole directories in parallel and report the savings without writing any files.
+- By default, the CLI keeps the original `IDAT` chunks unless re-encoding produces a smaller PNG. It can still strip metadata even when the original image data compresses better.
+
+### Encoder
+
+- Added an `exact` option to the CLI, the Pillow plugin and the Rust and C APIs to preserve the colors of fully transparent pixels. LastPNG can still switch to a palette if all the colors fit, including the hidden ones.
+- `Ultrafast` and `Fast` now sample 16 bytes every 63 or 127 bytes when choosing a row filter. The previous 64- and 128-byte intervals could miss every edge in an image of 32-pixel-wide RGB stripes.
+- `Fast` now looks one byte ahead before committing to a short DEFLATE match. Encoding the first byte as a literal can uncover a longer match starting in the next color channel.
+- `Extra` resumes the match search at least one pixel before the end of a greedy match to find longer copies that overlap it.
+
+### API changes
+
+- **The C ABI changed.** `lastpng_encoder_from_buffer()` and `lastpng_encoder_from_rows()` now take a `bool exact` argument before the error pointer. Passing `false` retains the previous behavior.
+- The C header defines `LASTPNG_ABI_VERSION`, currently 2. The Linux shared library uses the same number in its SONAME (`liblastpng.so.2`). `lastpng_version()` returns the release version.
+- Rust callers that supply their own palette and transparency chunks can now write just the `IDAT` chunks with `Encoder::write_idat()`.
+
 ## 0.5.0
 
 - To reduce peak memory use on large images, all six levels now convert direct-color input one row at a time. For example, when stripping an opaque alpha channel, the encoder no longer needs a full RGB copy of the source image. `High` and `Extra` also eliminate two full-image buffers by choosing filters on sampled bands and streaming filtered rows directly to DEFLATE.
