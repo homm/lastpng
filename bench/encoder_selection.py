@@ -26,8 +26,9 @@ PRESETS = {
     "fpnge": ("1", "2", "3", "4", "5"),
     "wll": ("fast", "default"),
     "ect": tuple(map(str, range(1, 10))),
+    "heic-x265": ("0", "1", "9"),
 }
-NON_PNG = ("imagezero", "fnbli", "webp", "avif-aom", "jxl", "jixel", "qoi", "wll")
+NON_PNG = ("imagezero", "fnbli", "webp", "avif-aom", "heic-x265", "jxl", "jixel", "qoi", "wll")
 DEFAULT_ENCODERS = tuple(encoder for encoder in PRESETS if encoder not in (*NON_PNG, "fpng", "fpnge"))
 DEFAULT_PRESETS = {
     **PRESETS,

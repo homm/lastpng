@@ -324,6 +324,8 @@ class EncoderSelectionTests(unittest.TestCase):
                          {'oxipng': ('0', '1', '2', '3'), 'webp': tuple(map(str, range(9)))})
         self.assertEqual(benchmark.select_encoders(['avif-aom:9', 'jxl:11']),
                          {'avif-aom': ('9',), 'jxl': ('11',)})
+        for selection in ('heic-x265', 'heic-x265:all', 'heic-x265:0,1,9'):
+            self.assertEqual(benchmark.select_encoders([selection]), {'heic-x265': ('0', '1', '9')})
         self.assertEqual(benchmark.select_encoders(['fnbli']), {'fnbli': ('default',)})
         self.assertEqual(benchmark.select_encoders(['jixel']),
                          {'jixel': ('fast', 'medium')})
@@ -390,7 +392,7 @@ class EncoderSelectionTests(unittest.TestCase):
 
     def test_invalid_selections_fail_before_loading_native_libraries(self):
         for selection in ('unknown', 'lastpng:fastest', 'lastpng:', ':1', ':', ':all,1', ':all,',
-                          'lastpng:1,,2', 'avif-aom:10'):
+                          'lastpng:1,,2', 'avif-aom:10', 'heic-x265:2', 'heic-x265:8'):
             with self.subTest(selection=selection), patch('sys.argv', ['benchmark.py', 'test.sqlite', '--encoder', selection]), \
                     patch('sys.stderr', new_callable=io.StringIO), patch.object(benchmark, 'load_rust') as load:
                 with self.assertRaises(SystemExit) as caught:

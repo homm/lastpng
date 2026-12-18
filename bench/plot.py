@@ -128,7 +128,9 @@ def size_limits(sizes, ymax=None):
     if ymax is not None and (not math.isfinite(ymax) or ymax <= low):
         raise ValueError('--ymax must be finite and greater than the smallest plotted size')
     padding = (high - low if high > low else high) * .08
-    upper = high + padding if ymax is None else ymax
+    upper = high + padding
+    if ymax is not None:
+        upper = min(upper, ymax)
     lower = 0 if low <= upper * .33 else low
     return lower, upper
 
@@ -369,7 +371,7 @@ def render(comparison, output, speed=False, linear=False, title_prefix=None, yma
         points = groups[name]
         ax.plot([xvalue(p) for p in points], [yvalue(p) for p in points],
                 color=colors[name], linewidth=.25, linestyle='-',
-                marker='o', markersize=5.7, markeredgewidth=0, zorder=3, clip_on=ymax is None)
+                marker='o', markersize=5.7, markeredgewidth=0, zorder=3, clip_on=upper != ymax)
     place_labels(fig, ax, groups, colors, speed)
     output.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(output, dpi=export_dpi, facecolor='white', metadata={'Date': None} if output.suffix == '.svg' else None)
@@ -418,7 +420,7 @@ def main():
     parser.add_argument('database', type=Path)
     parser.add_argument('--speed', action='store_true', help='plot per-image median MPx/s and encoded size as a percentage of source raster')
     parser.add_argument('--linear', action='store_true', help='use a linear time axis (does not affect --speed)')
-    parser.add_argument('--ymax', type=float, help='mark sizes above this limit with triangles (MB or percent with --speed)')
+    parser.add_argument('--ymax', type=float, help='cap the automatic Y-axis range and mark larger values with triangles (MB or percent with --speed)')
     parser.add_argument('--title-prefix', help='replace the title text before "size and encoding time/speed"')
     parser.add_argument('--encoder', nargs='+', action='extend', default=[], metavar=ENCODER_METAVAR,
                         help='encoders and optional presets; default: PNG libraries with their default presets\n' + PRESET_HELP)

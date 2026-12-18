@@ -15,7 +15,7 @@ uv sync --project bench --locked
 ./bench/build.sh
 uv run --project bench bench/benchmark.py /tmp/lastpng-linux.sqlite \
     --encoder lastpng png-zlib png-ng spng-miniz spng-ng rust-png oxipng oxipng-zopfli:all \
-    optipng ect zopflipng:all fpng fpnge imagezero fnbli webp wll avif-aom jxl jixel qoi
+    optipng ect zopflipng:all fpng fpnge imagezero fnbli webp wll avif-aom heic-x265 jxl jixel qoi
 ```
 
 On x86_64, the build includes [fpnge](https://github.com/veluca93/fpnge) (requires SSE4.1). Omit `fpnge` on ARM. The build includes fNBLI on Linux x86_64; running it requires AVX2. On other architectures, omit `fnbli` from the benchmark command. Check existing `bench/full-amd64.sqlite` or `bench/full-arm64.sqlite` results with `--list` before measuring. Use a separate database for new results.
@@ -72,6 +72,7 @@ python benchmark.py fnbli-amd64.sqlite --encoder fnbli
 | webp | 0–8; explicit 9 | Lossless `cwebp -z N`; dimensions ≤16,383 |
 | wll | fast, default | [NovelAI wll](https://github.com/NovelAI/wll) lossless WebP, verified and timed with the same libwebp decoder as `webp`. Dimensions ≤16,384 |
 | avif-aom | 7–9; explicit 0–6 | Lossless AOM; 0 slowest. RGB/GBR identity in 8-bit 4:4:4, monochrome for grayscale; dimensions ≤65,536 |
+| heic-x265 | 0, 1, 9 | Lossless HEVC, 8-bit RGB/GBR identity 4:4:4 or monochrome. 0 = ultrafast, 1 = superfast, 9 = placebo. |
 | jxl | 1–7; explicit 8–11 | Lossless JPEG XL; higher effort is slower; supports 16-bit samples |
 | jixel | fast, medium; explicit medium-slow, slow, extra-slow | jixel 0.5.14 lossless JPEG XL; one thread; supports 16-bit samples; verified with libjxl |
 | qoi | default | Fewer than 400 million pixels |
@@ -87,6 +88,9 @@ OptiPNG reads the original PNG and writes a temporary PNG. Its timer includes in
 ```sh
 uv run --project bench bench/benchmark.py bench/full-arm64.sqlite \
     --encoder avif-aom:9 --workers 4
+
+uv run --project bench bench/benchmark.py /tmp/heic.sqlite \
+    --encoder heic-x265:0,1,9 --workers 4
 ```
 
 The database argument is optional: `benchmark.py` defaults to
@@ -105,9 +109,11 @@ Rust `png` decodes all inputs. Lossless conversion is allowed when the target co
 - fpng expands grayscale, palettes and `tRNS` to RGB/RGBA8 outside the timer; Adam7 inputs are decoded before timing. Opaque alpha may be removed. All 16-bit sources are unsupported. Output is noninterlaced RGB/RGBA8, verified with Rust `png`.
 - WebP and QOI expand grayscale and palettes to RGB/RGBA, using their color-correlation and indexing tools.
 - wll receives RGBA8 expanded before timing.
-- AVIF and JPEG XL retain grayscale and expand palettes, using monochrome and palette coding tools. AVIF expands low-depth grayscale to 8 bits. JPEG XL retains its depth.
+- AVIF, HEIC and JPEG XL retain grayscale and expand palettes, using monochrome and palette coding tools. AVIF and HEIC expand low-depth grayscale to 8 bits. JPEG XL retains its depth.
+- HEIC uses one x265 thread for the primary image. libheif creates a separate encoder for nonopaque alpha without forwarding the x265 thread limits, so alpha encoding can use multiple threads. Verification allows RGB changes at zero alpha.
+- When either dimension is below 32 pixels, HEIC level 9 uses `veryslow` instead of `placebo` for images with nonopaque alpha. Opaque images of that size retain `placebo` with transform depth capped at 3 to fit 16×16 coding tree units.
 - jixel retains grayscale and 16-bit samples; low-depth grayscale is expanded to 8 bits. Palettes and `tRNS` are expanded. Its 16-bit byte-order conversion is included in encoding time.
-- WebP, QOI, AVIF and JPEG XL expand `tRNS` to alpha.
+- WebP, QOI, AVIF, HEIC and JPEG XL expand `tRNS` to alpha.
 - ImageZero targets RGB photographs. Grayscale, palette and nonopaque inputs are discarded.
 - fNBLI retains grayscale and expands palettes, including low-depth grayscale expanded to 8 bits. Nonopaque inputs are discarded. The build pins NBLI v0.4 sources (GPLv3); encoding uses AVX2 on eligible images and disables optional CRC32.
 

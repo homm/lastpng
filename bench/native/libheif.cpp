@@ -4,6 +4,8 @@
 #include <stdexcept>
 #include <string>
 
+static constexpr auto format = HEIC ? heif_compression_HEVC : heif_compression_AV1;
+
 static void check_heif(heif_error error) {
     if (error.code != heif_error_Ok) throw std::runtime_error(error.message);
 }
@@ -11,9 +13,9 @@ static void check_heif(heif_error error) {
 extern "C" const char* encoder_version(const char*) {
     static const std::string version = [] {
         const heif_encoder_descriptor* descriptor = nullptr;
-        int count = heif_get_encoder_descriptors(heif_compression_AV1, "aom", &descriptor, 1);
+        int count = heif_get_encoder_descriptors(format, HEIC ? "x265" : "aom", &descriptor, 1);
         return std::string("libheif ") + heif_get_version() + " " +
-            (count ? heif_encoder_descriptor_get_name(descriptor) : "AOM unavailable") + " RGB/GBR";
+            (count ? heif_encoder_descriptor_get_name(descriptor) : HEIC ? "x265 unavailable" : "AOM unavailable") + " RGB/GBR";
     }();
     return version.c_str();
 }
@@ -28,11 +30,27 @@ extern "C" long long encode_native(const char* preset, const ImageView* source,
     const bool alpha = im.color == GrayAlpha || im.color == RGBA;
     auto context = std::unique_ptr<heif_context, decltype(&heif_context_free)>(heif_context_alloc(), heif_context_free);
     heif_encoder* raw_encoder = nullptr;
-    check_heif(heif_context_get_encoder_for_format(context.get(), heif_compression_AV1, &raw_encoder));
+    check_heif(heif_context_get_encoder_for_format(context.get(), format, &raw_encoder));
     auto encoder = std::unique_ptr<heif_encoder, decltype(&heif_encoder_release)>(raw_encoder, heif_encoder_release);
     check_heif(heif_encoder_set_lossless(encoder.get(), 1));
-    check_heif(heif_encoder_set_parameter_integer(encoder.get(), "speed", std::stoi(preset)));
-    check_heif(heif_encoder_set_parameter_integer(encoder.get(), "threads", 1));
+    if (HEIC) {
+        static const char* const presets[] = {"ultrafast", "superfast", "veryfast", "faster", "fast",
+                                              "medium", "slow", "slower", "veryslow", "placebo"};
+        // A 16x16 CTU cannot use placebo's transform depth of 4. libheif
+        // copies the preset to the alpha encoder but drops x265 overrides.
+        const bool small_placebo = preset[0] == '9' && (im.width < 32 || im.height < 32);
+        const char* effort = small_placebo && alpha ? "veryslow" : presets[preset[0] - '0'];
+        check_heif(heif_encoder_set_parameter_string(encoder.get(), "preset", effort));
+        check_heif(heif_encoder_set_parameter_string(encoder.get(), "x265:pools", "none"));
+        check_heif(heif_encoder_set_parameter_string(encoder.get(), "x265:frame-threads", "1"));
+        if (small_placebo && !alpha) {
+            check_heif(heif_encoder_set_parameter_string(encoder.get(), "x265:tu-intra-depth", "3"));
+            check_heif(heif_encoder_set_parameter_string(encoder.get(), "x265:tu-inter-depth", "3"));
+        }
+    } else {
+        check_heif(heif_encoder_set_parameter_integer(encoder.get(), "speed", std::stoi(preset)));
+        check_heif(heif_encoder_set_parameter_integer(encoder.get(), "threads", 1));
+    }
     check_heif(heif_encoder_set_parameter_string(encoder.get(), "chroma", "444"));
     heif_image* raw_image = nullptr;
     check_heif(heif_image_create(im.width, im.height, gray ? heif_colorspace_monochrome : heif_colorspace_RGB,
@@ -108,8 +126,14 @@ extern "C" long long verify_native(const ImageView* source, const unsigned char*
         heif_image_get_height(image.get(), heif_channel_interleaved) != source->height) return -1;
     int stride;
     const auto* actual = heif_image_get_plane_readonly(image.get(), heif_channel_interleaved, &stride);
-    for (unsigned y = 0; y < source->height; ++y)
-        if (std::memcmp(actual + size_t(y) * stride, source->pixels.data + size_t(y) * source->width * 4, source->width * 4)) return -1;
+    for (unsigned y = 0; y < source->height; ++y) {
+        const auto* row = actual + size_t(y) * stride;
+        const auto* expected = source->pixels.data + size_t(y) * source->width * 4;
+        if (!std::memcmp(row, expected, source->width * 4)) continue;
+        if (!HEIC) return -1;
+        for (unsigned x = 0; x < source->width * 4; x += 4)
+            if (row[x + 3] != expected[x + 3] || (expected[x + 3] && std::memcmp(row + x, expected + x, 3))) return -1;
+    }
     return ns;
 } catch (const std::exception&) {
     return -1;

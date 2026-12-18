@@ -67,8 +67,8 @@ RUN bash build/build-fpnge.sh "$BUILD"
 # -------------------------------- bench ---------------------------------------------
 FROM base AS bench
 WORKDIR /opt/bench
-COPY build/common.sh build/build-webp.sh build/build-wll.sh build/build-avif.sh build/build-qoi.sh build/
-COPY native/webp.cpp native/wll.cpp native/avif.cpp native/qoi.cpp native/image.hpp native/
+COPY build/common.sh build/build-webp.sh build/build-wll.sh build/build-libheif.sh build/build-qoi.sh build/
+COPY native/webp.cpp native/wll.cpp native/libheif.cpp native/qoi.cpp native/image.hpp native/
 RUN apt-get update && apt-get install -y --no-install-recommends liblcms2-2 && rm -rf /var/lib/apt/lists/*
 RUN python3 -m pip install --no-cache-dir uv==0.13.3
 COPY pyproject.toml uv.lock ./
@@ -77,7 +77,7 @@ RUN uv sync --locked --python /usr/bin/python3
 RUN --mount=type=cache,id=build-lock,target=/tmp/build-lock,sharing=locked \
     bash build/build-webp.sh "$BUILD" && \
     bash build/build-wll.sh "$BUILD" && \
-    bash build/build-avif.sh "$BUILD" && \
+    bash build/build-libheif.sh "$BUILD" && \
     bash build/build-qoi.sh "$BUILD"
 COPY --from=jxl /opt/bench/.build/jxl/ .build/jxl/
 COPY --from=jxl /opt/bench/.build/bin/ .build/bin/

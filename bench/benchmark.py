@@ -881,7 +881,7 @@ def main():
     profiles = [(e, ffi.string((native[e] if e in native and e != 'jixel' else rust).encoder_version(e.encode())).decode(),
                  {"optipng": "file-to-file", "ect": "file-to-file", "zopflipng": "png-memory-to-png", "imagezero": "pixels-to-iz", "fnbli": "pixels-to-fnbli",
                   "webp": "pixels-to-webp", "wll": "pixels-to-webp", "avif-aom": "pixels-to-avif",
-                  "jxl": "pixels-to-jxl", "jixel": "pixels-to-jxl", "qoi": "pixels-to-qoi"}.get(e, "pixels-to-png"))
+                  "heic-x265": "pixels-to-heic", "jxl": "pixels-to-jxl", "jixel": "pixels-to-jxl", "qoi": "pixels-to-qoi"}.get(e, "pixels-to-png"))
                 for e in encoders]
     selected = [dict(environment, encoder=e, preset=p, version=v, boundary=b)
                 for e,v,b in profiles for p in encoders[e]]

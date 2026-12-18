@@ -419,6 +419,12 @@ class PlotTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'unknown presets for jxl: 11'):
                 plot.load_comparison(database, ['jxl:11'])
 
+    def test_ymax_caps_the_automatic_upper_limit(self):
+        sizes = [800, 1000]
+        self.assertEqual(plot.size_limits(sizes, 1300), plot.size_limits(sizes))
+        self.assertEqual(plot.size_limits(sizes, 1010), (800, 1010))
+        self.assertEqual(plot.size_limits(sizes, 900), (800, 900))
+
     def test_size_axis_starts_at_zero_only_within_33_percent_of_its_height(self):
         self.assertEqual(plot.size_limits([30, 100]), (0, 105.6))
         self.assertGreater(plot.size_limits([40, 100])[0], 0)

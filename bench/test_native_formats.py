@@ -219,6 +219,12 @@ class NativeFormatTests(unittest.TestCase):
                     if path == source:
                         if name == 'wll':
                             self.assertEqual(bytes(data)[8:16], b'WEBPVP8L')
+                        if name == 'heic-x265':
+                            self.assertEqual(bytes(data)[4:12], b'ftypheix')
+                            hidden = self.png(6, 8, bytes([99, 88, 77]) + rgba[3:], width=2)
+                            self.assertGreaterEqual(verify(hidden, data), 0)
+                            alpha = self.png(6, 8, rgba[:3] + bytes([1]) + rgba[4:], width=2)
+                            self.assertLess(verify(alpha, data), 0)
                         self.assertLess(verify(changed, data), 0)
                         self.assertLess(verify(different_shape, data), 0)
                         self.assertLess(verify(source, data[:1]), 0)
@@ -352,6 +358,21 @@ class NativeFormatTests(unittest.TestCase):
 
     def test_avif_native_grayscale_and_rgb(self):
         self.check_encoder('avif-aom', tuple(map(str, range(10))))
+
+    def test_heic_native_grayscale_and_rgb(self):
+        self.check_encoder('heic-x265', ('0', '1', '9'))
+
+    def test_heic_placebo_uses_veryslow_for_small_alpha_images(self):
+        library = self.ffi.dlopen(str(benchmark.BIN / f'heic-x265.{benchmark.LIB_EXT}'))
+        codec = benchmark.NativeAdapter(self.ffi, self.rust, library, 'heic-x265')
+        for width, height in ((31, 32), (32, 31), (32, 32)):
+            with self.subTest(width=width, height=height):
+                pixels = bytes(i % 256 for i in range(width * height * 4))
+                source = self.png(6, 8, pixels, width=width, height=height)
+                _, data = codec.encode('9', source)
+                self.assertGreaterEqual(codec.verify(source, data), 0)
+                if min(width, height) < 32:
+                    self.assertEqual(bytes(data), bytes(codec.encode('8', source)[1]))
 
     def test_avif_concurrent_lossless_encodes_preserve_every_alpha_value(self):
         library = self.ffi.dlopen(str(benchmark.BIN / f'avif-aom.{benchmark.LIB_EXT}'))
